@@ -1,0 +1,10 @@
+[package]
+name = "xe-wire"
+description = "Zero-copy #[repr(C)] POSIX shared-memory IPC layout between xengine master and GPU workers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

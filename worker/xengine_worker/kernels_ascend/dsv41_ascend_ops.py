@@ -1,0 +1,5117 @@
+# Copyright (c) 2026 xengine Contributors
+# SPDX-License-Identifier: MIT
+
+"""DeepSeek-V4.1-Flash compute kernels for Huawei Ascend 910C (`torch_npu` + Ascend C).
+
+Applies verified Ascend 910C optimization patterns:
+- Custom Ascend C (`__aicore__`) operators built via `ascendc.cmake` + `TORCH_LIBRARY`
+  (`dsv41_sparse_mla_fwd`, `dsv41_sparse_mla_splitk`, `dsv41_mhc_post_add`).
+- Zero AiCPU fallbacks: avoids `bool.scatter_`, `int64` `argsort`, and `Pow` on BF16.
+- Strict FP32 accumulation for Sinkhorn, RMSNorm, softmax, and router scoring; BF16 I/O.
+- Optional `FRACTAL_NZ` (`format=29`) weight layout via `torch_npu.npu_format_cast`.
+- Zero `.item()`, `.cpu()`, `.tolist()`, or device synchronization on hot paths.
+"""
+
+from __future__ import annotations
+
+from contextlib import suppress
+import ctypes
+import os
+from pathlib import Path
+import subprocess
+import sys
+from typing import Any
+
+import torch
+import torch.nn.functional as F
+
+_ASCEND_EXT: _AscendCOpsBridge | None = None
+_ASCEND_EXT_TRIED: bool = False
+_ASCEND_EXT_ERROR: str = ""
+_ASCEND_EXT_PATH: str = ""
+_ASCEND_NO_ACLNN: bool = False
+_W8A8_GEMM_WS_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def set_ascend_no_aclnn_mode(enabled: bool) -> None:
+    """Configure whether Ascend hot-path helpers bypass `aclnn`/`torch_npu` via Ascend C."""
+    global _ASCEND_NO_ACLNN
+    _ASCEND_NO_ACLNN = bool(enabled)
+
+
+def is_ascend_no_aclnn_mode() -> bool:
+    """Return True when zero-`aclnn` standalone Ascend C dispatch mode is active."""
+    return _ASCEND_NO_ACLNN
+
+
+class _AscendCOpsBridge:
+    """Thin ctypes wrapper around `libxengine_ascend_ops.so` (pure C ABI, NPUGraph-safe)."""
+
+    def __init__(self, so_path: Path) -> None:
+        lib = ctypes.CDLL(str(so_path))
+        lib.xengine_launch_sparse_mla_fwd.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.xengine_launch_sparse_mla_fwd.restype = None
+
+        lib.xengine_launch_sparse_mla_splitk.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.xengine_launch_sparse_mla_splitk.restype = None
+
+        lib.xengine_launch_mhc_post_add.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.xengine_launch_mhc_post_add.restype = None
+
+        lib.xengine_launch_mhc_pre_rmsnorm.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.xengine_launch_mhc_pre_rmsnorm.restype = None
+
+        lib.xengine_launch_mhc_post_pre_rmsnorm.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.xengine_launch_mhc_post_pre_rmsnorm.restype = None
+
+        lib.xengine_launch_rope_inplace.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.xengine_launch_rope_inplace.restype = None
+
+        lib.xengine_launch_mla_sink_inv_rope.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.xengine_launch_mla_sink_inv_rope.restype = None
+
+        if hasattr(lib, "xengine_launch_mla_sink_inv_rope_quant"):
+            lib.xengine_launch_mla_sink_inv_rope_quant.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_mla_sink_inv_rope_quant.restype = None
+
+        if hasattr(lib, "xengine_launch_inv_rope_quant"):
+            lib.xengine_launch_inv_rope_quant.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_inv_rope_quant.restype = None
+
+        lib.xengine_launch_mhc_sinkhorn.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.xengine_launch_mhc_sinkhorn.restype = None
+
+        lib.xengine_launch_mhc_sinkhorn_bf16_rstd.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_float,
+            ctypes.c_void_p,
+        ]
+        lib.xengine_launch_mhc_sinkhorn_bf16_rstd.restype = None
+
+        lib.xengine_launch_mxfp4_gather_dequant.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_int32,
+            ctypes.c_void_p,
+        ]
+        lib.xengine_launch_mxfp4_gather_dequant.restype = None
+
+        if hasattr(lib, "xengine_launch_qkv_norm_rope_scatter"):
+            lib.xengine_launch_qkv_norm_rope_scatter.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int64,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qkv_norm_rope_scatter.restype = None
+
+        if hasattr(lib, "xengine_launch_qkv_norm_rope_scatter_v2"):
+            lib.xengine_launch_qkv_norm_rope_scatter_v2.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int64,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_qkv_norm_rope_scatter_v2.restype = None
+
+        if hasattr(lib, "xengine_launch_kv_norm_rope_scatter"):
+            lib.xengine_launch_kv_norm_rope_scatter.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int64,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_kv_norm_rope_scatter.restype = None
+
+        if hasattr(lib, "xengine_launch_comp_cr2_pool_norm_rope_scatter"):
+            lib.xengine_launch_comp_cr2_pool_norm_rope_scatter.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int64,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_comp_cr2_pool_norm_rope_scatter.restype = None
+
+        if hasattr(lib, "xengine_launch_mhc_gemv_bf16_f32"):
+            lib.xengine_launch_mhc_gemv_bf16_f32.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_mhc_gemv_bf16_f32.restype = None
+
+        if hasattr(lib, "xengine_launch_router_topk_bf16"):
+            lib.xengine_launch_router_topk_bf16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_router_topk_bf16.restype = None
+
+        if hasattr(lib, "xengine_launch_cube_w8a8_gmm"):
+            lib.xengine_launch_cube_w8a8_gmm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_cube_w8a8_gmm.restype = None
+
+        if hasattr(lib, "xengine_launch_cube_moe_quant_pack_meta"):
+            lib.xengine_launch_cube_moe_quant_pack_meta.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_cube_moe_quant_pack_meta.restype = None
+
+        if hasattr(lib, "xengine_launch_cube_moe_route_plan"):
+            lib.xengine_launch_cube_moe_route_plan.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_cube_moe_route_plan.restype = None
+
+        if hasattr(lib, "xengine_launch_cube_moe_gather_a_zz"):
+            lib.xengine_launch_cube_moe_gather_a_zz.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_cube_moe_gather_a_zz.restype = None
+
+        if hasattr(lib, "xengine_launch_cube_moe_swiglu_quant_a2_zz"):
+            lib.xengine_launch_cube_moe_swiglu_quant_a2_zz.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_cube_moe_swiglu_quant_a2_zz.restype = None
+
+        if hasattr(lib, "xengine_launch_cube_moe_dequant_reduce"):
+            lib.xengine_launch_cube_moe_dequant_reduce.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_cube_moe_dequant_reduce.restype = None
+
+        if hasattr(lib, "xengine_launch_hccs_p2p_allgather"):
+            lib.xengine_launch_hccs_p2p_allgather.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_hccs_p2p_allgather.restype = None
+
+        if hasattr(lib, "xengine_launch_hccs_p2p_reducescatter_bf16"):
+            lib.xengine_launch_hccs_p2p_reducescatter_bf16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_hccs_p2p_reducescatter_bf16.restype = None
+
+        if hasattr(lib, "xengine_launch_hccs_p2p_allreduce_bf16"):
+            lib.xengine_launch_hccs_p2p_allreduce_bf16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_hccs_p2p_allreduce_bf16.restype = None
+
+        if hasattr(lib, "xengine_launch_hccs_p2p_allgather_mc"):
+            lib.xengine_launch_hccs_p2p_allgather_mc.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_hccs_p2p_allgather_mc.restype = None
+
+        if hasattr(lib, "xengine_launch_hccs_p2p_reducescatter_bf16_mc"):
+            lib.xengine_launch_hccs_p2p_reducescatter_bf16_mc.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_hccs_p2p_reducescatter_bf16_mc.restype = None
+
+        if hasattr(lib, "xengine_launch_hccs_p2p_allgather_qx_sx"):
+            lib.xengine_launch_hccs_p2p_allgather_qx_sx.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_hccs_p2p_allgather_qx_sx.restype = None
+
+        if hasattr(lib, "xengine_launch_mix_w8a8_moe"):
+            lib.xengine_launch_mix_w8a8_moe.argtypes = (
+                [ctypes.c_void_p] * 25
+                + [ctypes.c_int32] * 9
+                + [ctypes.c_float, ctypes.c_void_p]
+            )
+            lib.xengine_launch_mix_w8a8_moe.restype = None
+        if hasattr(lib, "xengine_launch_mix_w4a8_moe"):
+            lib.xengine_launch_mix_w4a8_moe.argtypes = (
+                [ctypes.c_void_p] * 25
+                + [ctypes.c_int32] * 9
+                + [ctypes.c_float, ctypes.c_void_p]
+            )
+            lib.xengine_launch_mix_w4a8_moe.restype = None
+        if hasattr(lib, "xengine_launch_swa_mla_kv_gather"):
+            lib.xengine_launch_swa_mla_kv_gather.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int64,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_swa_mla_kv_gather.restype = None
+        if hasattr(lib, "xengine_launch_bf16_top2_pack"):
+            lib.xengine_launch_bf16_top2_pack.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_bf16_top2_pack.restype = None
+        if hasattr(lib, "xengine_launch_mhc_post_pre_rmsnorm_v2"):
+            lib.xengine_launch_mhc_post_pre_rmsnorm_v2.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_mhc_post_pre_rmsnorm_v2.restype = None
+        if hasattr(lib, "xengine_launch_mhc_gemv_sinkhorn"):
+            lib.xengine_launch_mhc_gemv_sinkhorn.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_mhc_gemv_sinkhorn.restype = None
+        if hasattr(lib, "xengine_launch_swiglu_quant_router_topk"):
+            lib.xengine_launch_swiglu_quant_router_topk.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_swiglu_quant_router_topk.restype = None
+        if hasattr(lib, "xengine_launch_bf16_add_top1_pack"):
+            lib.xengine_launch_bf16_add_top1_pack.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_bf16_add_top1_pack.restype = None
+        if hasattr(lib, "xengine_launch_attn_sink_softmax_bf16"):
+            lib.xengine_launch_attn_sink_softmax_bf16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_attn_sink_softmax_bf16.restype = None
+        if hasattr(lib, "xengine_launch_mix_seq_shared_mla"):
+            lib.xengine_launch_mix_seq_shared_mla.argtypes = [
+                ctypes.c_void_p,  # q
+                ctypes.c_void_p,  # kv_arena
+                ctypes.c_void_p,  # swa_rel
+                ctypes.c_void_p,  # mla_slots
+                ctypes.c_void_p,  # valid
+                ctypes.c_void_p,  # sink
+                ctypes.c_void_p,  # cos_sin
+                ctypes.c_void_p,  # positions
+                ctypes.c_void_p,  # out
+                ctypes.c_void_p,  # workspace
+                ctypes.c_int32,   # B
+                ctypes.c_int32,   # W
+                ctypes.c_int32,   # H
+                ctypes.c_int32,   # W_ext
+                ctypes.c_int32,   # C_mla
+                ctypes.c_int64,   # layer_swa_base
+                ctypes.c_float,   # sm_scale
+                ctypes.c_void_p,  # stream
+            ]
+            lib.xengine_launch_mix_seq_shared_mla.restype = None
+        if hasattr(lib, "xengine_launch_mix_sparse_prefill_mla"):
+            lib.xengine_launch_mix_sparse_prefill_mla.argtypes = [
+                ctypes.c_void_p,  # q
+                ctypes.c_void_p,  # kv_arena
+                ctypes.c_void_p,  # topk_idxs
+                ctypes.c_void_p,  # sink
+                ctypes.c_void_p,  # cos_sin
+                ctypes.c_void_p,  # positions
+                ctypes.c_void_p,  # out
+                ctypes.c_void_p,  # workspace
+                ctypes.c_int32,   # S
+                ctypes.c_int32,   # H
+                ctypes.c_int32,   # K_topk
+                ctypes.c_float,   # sm_scale
+                ctypes.c_void_p,  # stream
+            ]
+            lib.xengine_launch_mix_sparse_prefill_mla.restype = None
+        if hasattr(lib, "xengine_launch_indexer_relu_wsum_bf16"):
+            lib.xengine_launch_indexer_relu_wsum_bf16.argtypes = [
+                ctypes.c_void_p,  # raw_sc
+                ctypes.c_void_p,  # w_idx
+                ctypes.c_void_p,  # out_scores
+                ctypes.c_int32,   # rows
+                ctypes.c_int32,   # H_loc
+                ctypes.c_int32,   # N_c
+                ctypes.c_float,   # weight_scale
+                ctypes.c_void_p,  # stream
+            ]
+            lib.xengine_launch_indexer_relu_wsum_bf16.restype = None
+        if hasattr(lib, "xengine_launch_indexer_topk_slots_f32"):
+            lib.xengine_launch_indexer_topk_slots_f32.argtypes = [
+                ctypes.c_void_p,  # scores
+                ctypes.c_void_p,  # cand_mask
+                ctypes.c_void_p,  # comp_lens
+                ctypes.c_void_p,  # row_seq_ids
+                ctypes.c_void_p,  # mla_bt
+                ctypes.c_void_p,  # out_topk
+                ctypes.c_int32,   # rows
+                ctypes.c_int32,   # N_c
+                ctypes.c_int32,   # cand_stride
+                ctypes.c_int32,   # bt_width
+                ctypes.c_int32,   # lat_pp
+                ctypes.c_int32,   # mla_arena_base
+                ctypes.c_int32,   # out_stride
+                ctypes.c_int32,   # out_col_off
+                ctypes.c_int32,   # K
+                ctypes.c_void_p,  # stream
+            ]
+            lib.xengine_launch_indexer_topk_slots_f32.restype = None
+        if hasattr(lib, "xengine_launch_tp_top1_reduce"):
+            lib.xengine_launch_tp_top1_reduce.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_tp_top1_reduce.restype = None
+        if hasattr(lib, "xengine_launch_tp_top2_reduce"):
+            lib.xengine_launch_tp_top2_reduce.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_tp_top2_reduce.restype = None
+        if hasattr(lib, "xengine_launch_engram_lookup_dequant"):
+            lib.xengine_launch_engram_lookup_dequant.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_int64,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_engram_lookup_dequant.restype = None
+        if hasattr(lib, "xengine_launch_engram_gated_residual"):
+            lib.xengine_launch_engram_gated_residual.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_engram_gated_residual.restype = None
+        if hasattr(lib, "xengine_launch_rmsnorm_bf16"):
+            lib.xengine_launch_rmsnorm_bf16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_rmsnorm_bf16.restype = None
+        if hasattr(lib, "xengine_launch_swiglu_limited_bf16"):
+            lib.xengine_launch_swiglu_limited_bf16.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_float,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_swiglu_limited_bf16.restype = None
+        if hasattr(lib, "xengine_launch_dynamic_quant_i8"):
+            lib.xengine_launch_dynamic_quant_i8.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_dynamic_quant_i8.restype = None
+        if hasattr(lib, "xengine_launch_cube_bf16_gemm"):
+            lib.xengine_launch_cube_bf16_gemm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_cube_bf16_gemm.restype = None
+        if hasattr(lib, "xengine_launch_mix_w8a8_gemm"):
+            lib.xengine_launch_mix_w8a8_gemm.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            lib.xengine_launch_mix_w8a8_gemm.restype = None
+        self._aiv_cores: int = 40
+        if hasattr(lib, "xengine_set_max_aiv_cores"):
+            lib.xengine_set_max_aiv_cores.argtypes = [ctypes.c_int32]
+            lib.xengine_set_max_aiv_cores.restype = None
+            vec_cores = 0
+            if hasattr(torch, "npu") and hasattr(torch.npu, "get_device_properties"):
+                with suppress(Exception):
+                    props = torch.npu.get_device_properties(0)
+                    vec_cores = int(getattr(props, "vector_core_num", 0) or 0)
+            if vec_cores <= 0 and hasattr(lib, "xengine_rt_get_core_counts"):
+                with suppress(Exception):
+                    lib.xengine_rt_get_core_counts.argtypes = [
+                        ctypes.c_int32,
+                        ctypes.POINTER(ctypes.c_int32),
+                        ctypes.POINTER(ctypes.c_int32),
+                    ]
+                    lib.xengine_rt_get_core_counts.restype = ctypes.c_int32
+                    aic_c = ctypes.c_int32(0)
+                    aiv_c = ctypes.c_int32(0)
+                    if lib.xengine_rt_get_core_counts(0, ctypes.byref(aic_c), ctypes.byref(aiv_c)) == 0:
+                        vec_cores = int(aiv_c.value)
+            if vec_cores > 0:
+                self._aiv_cores = vec_cores
+                lib.xengine_set_max_aiv_cores(vec_cores)
+        self._lib = lib
+        self._so_path = so_path
+
+    @staticmethod
+    def _stream_ptr(device: torch.device) -> int:
+        return int(torch.npu.current_stream(device).npu_stream)
+
+    def has_swa_mla_kv_gather(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_swa_mla_kv_gather")
+
+    def has_bf16_top2_pack(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_bf16_top2_pack")
+
+    def has_bf16_add_top1_pack(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_bf16_add_top1_pack")
+
+    def has_mhc_gemv_sinkhorn(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_mhc_gemv_sinkhorn")
+
+    def has_swiglu_quant_router_topk(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_swiglu_quant_router_topk")
+
+    def has_mhc_post_pre_rmsnorm_v2(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_mhc_post_pre_rmsnorm_v2")
+
+    def has_attn_sink_softmax_bf16(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_attn_sink_softmax_bf16")
+
+    def has_mix_seq_shared_mla(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_mix_seq_shared_mla")
+
+    def has_mix_sparse_prefill_mla(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_mix_sparse_prefill_mla")
+
+    def has_indexer_relu_wsum(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_indexer_relu_wsum_bf16")
+
+    def has_indexer_topk_slots(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_indexer_topk_slots_f32")
+
+    def has_tp_top1_reduce(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_tp_top1_reduce")
+
+    def has_tp_top2_reduce(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_tp_top2_reduce")
+
+    def has_engram_lookup_dequant(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_engram_lookup_dequant")
+
+    def has_engram_gated_residual(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_engram_gated_residual")
+
+    def has_rmsnorm_bf16(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_rmsnorm_bf16")
+
+    def has_swiglu_limited_bf16(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_swiglu_limited_bf16")
+
+    def has_dynamic_quant_i8(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_dynamic_quant_i8")
+
+    def has_cube_bf16_gemm(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_cube_bf16_gemm")
+
+    def has_mix_w8a8_gemm(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_mix_w8a8_gemm")
+
+    def has_standalone_ops(self) -> bool:
+        return (
+            self.has_rmsnorm_bf16()
+            and self.has_swiglu_limited_bf16()
+            and self.has_dynamic_quant_i8()
+            and self.has_cube_bf16_gemm()
+            and self.has_mix_w8a8_gemm()
+        )
+
+    def has_thin_runtime(self) -> bool:
+        return hasattr(self._lib, "xengine_rt_probe_caps")
+
+    def engram_lookup_dequant(
+        self,
+        token_ids_i32: torch.Tensor,
+        prev_window_i32: torch.Tensor,
+        row_seq_ids_i64: torch.Tensor,
+        row_rel_pos_i64: torch.Tensor,
+        token_map_i64: torch.Tensor,
+        multipliers_i64: torch.Tensor,
+        primes_i64: torch.Tensor,
+        offsets_i64: torch.Tensor,
+        weight_u8: torch.Tensor,
+        scale_u8: torch.Tensor,
+        code_lut_f32: torch.Tensor,
+        scale_lut_f32: torch.Tensor,
+        out_bf16: torch.Tensor,
+        *,
+        vocab_start_idx: int,
+        vocab_end_idx: int,
+        pad_compressed_id: int,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_engram_lookup_dequant(
+            token_ids_i32.data_ptr(),
+            prev_window_i32.data_ptr(),
+            row_seq_ids_i64.data_ptr(),
+            row_rel_pos_i64.data_ptr(),
+            token_map_i64.data_ptr(),
+            multipliers_i64.data_ptr(),
+            primes_i64.data_ptr(),
+            offsets_i64.data_ptr(),
+            weight_u8.data_ptr(),
+            scale_u8.data_ptr(),
+            code_lut_f32.data_ptr(),
+            scale_lut_f32.data_ptr(),
+            out_bf16.data_ptr(),
+            int(token_ids_i32.shape[0]),
+            int(prev_window_i32.shape[0]),
+            int(token_map_i64.shape[0]),
+            int(vocab_start_idx),
+            int(vocab_end_idx),
+            max(1, int(weight_u8.shape[0])),
+            int(pad_compressed_id),
+            self._stream_ptr(out_bf16.device),
+        )
+        return out_bf16
+
+    def engram_gated_residual(
+        self,
+        h_stream_bf16: torch.Tensor,
+        h_orig_bf16: torch.Tensor | None,
+        kv_proj_bf16: torch.Tensor,
+        qk_prod_f32: torch.Tensor,
+        *,
+        norm_eps: float = 1.0e-20,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_engram_gated_residual(
+            h_stream_bf16.data_ptr(),
+            h_orig_bf16.data_ptr() if h_orig_bf16 is not None else 0,
+            kv_proj_bf16.data_ptr(),
+            qk_prod_f32.data_ptr(),
+            int(h_stream_bf16.shape[0]),
+            int(h_stream_bf16.shape[2]),
+            float(norm_eps),
+            self._stream_ptr(h_stream_bf16.device),
+        )
+        return h_stream_bf16
+
+    def tp_top1_reduce(
+        self,
+        pack_all: torch.Tensor,
+        out_tokens: torch.Tensor,
+        *,
+        world_size: int,
+        rows: int,
+        rows_pad: int,
+    ) -> torch.Tensor:
+        if not (pack_all.is_contiguous() and out_tokens.is_contiguous()):
+            raise ValueError("tp_top1_reduce requires contiguous tensors")
+        self._lib.xengine_launch_tp_top1_reduce(
+            pack_all.data_ptr(),
+            out_tokens.data_ptr(),
+            int(world_size),
+            int(rows),
+            int(rows_pad),
+            self._stream_ptr(out_tokens.device),
+        )
+        return out_tokens
+
+    def tp_top2_reduce(
+        self,
+        pack_all: torch.Tensor,
+        out_tokens: torch.Tensor,
+        out_logprobs: torch.Tensor,
+        out_packed: torch.Tensor | None,
+        *,
+        world_size: int,
+        rows: int,
+        rows_pad: int,
+    ) -> None:
+        if not (
+            pack_all.is_contiguous()
+            and out_tokens.is_contiguous()
+            and out_logprobs.is_contiguous()
+            and (out_packed is None or out_packed.is_contiguous())
+        ):
+            raise ValueError("tp_top2_reduce requires contiguous tensors")
+        self._lib.xengine_launch_tp_top2_reduce(
+            pack_all.data_ptr(),
+            out_tokens.data_ptr(),
+            out_logprobs.data_ptr(),
+            out_packed.data_ptr() if out_packed is not None else 0,
+            int(world_size),
+            int(rows),
+            int(rows_pad),
+            self._stream_ptr(out_tokens.device),
+        )
+
+    def attn_sink_softmax_bf16(
+        self,
+        scores_bf16: torch.Tensor,
+        valid_bool: torch.Tensor,
+        attn_sink_f32: torch.Tensor,
+        probs_bf16: torch.Tensor,
+        *,
+        bw: int,
+        num_heads: int,
+        k_seq: int,
+        sm_scale: float,
+    ) -> torch.Tensor:
+        if not (
+            scores_bf16.is_contiguous()
+            and valid_bool.is_contiguous()
+            and attn_sink_f32.is_contiguous()
+            and probs_bf16.is_contiguous()
+        ):
+            raise ValueError("attn_sink_softmax_bf16 requires contiguous tensors")
+        self._lib.xengine_launch_attn_sink_softmax_bf16(
+            scores_bf16.data_ptr(),
+            valid_bool.data_ptr(),
+            attn_sink_f32.data_ptr(),
+            probs_bf16.data_ptr(),
+            int(bw),
+            int(num_heads),
+            int(k_seq),
+            float(sm_scale),
+            self._stream_ptr(scores_bf16.device),
+        )
+        return probs_bf16
+
+    def mix_seq_shared_mla(
+        self,
+        q: torch.Tensor,
+        kv_source: torch.Tensor,
+        valid_bool: torch.Tensor,
+        attn_sink_f32: torch.Tensor,
+        out: torch.Tensor,
+        workspace: torch.Tensor,
+        *,
+        num_seqs: int,
+        width: int,
+        num_heads: int,
+        w_ext: int,
+        c_mla: int = 0,
+        swa_rel_i32: torch.Tensor | None = None,
+        mla_slots_i32: torch.Tensor | None = None,
+        layer_swa_base: int = 0,
+        sm_scale: float,
+        cos_sin_f32: torch.Tensor | None = None,
+        positions_i32: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        valid_c = valid_bool if valid_bool.is_contiguous() else valid_bool.contiguous()
+        sink_c = (
+            attn_sink_f32
+            if attn_sink_f32.is_contiguous() and attn_sink_f32.dtype == torch.float32
+            else attn_sink_f32.float().contiguous()
+        )
+        swa_c = (
+            None
+            if swa_rel_i32 is None
+            else (
+                swa_rel_i32
+                if swa_rel_i32.is_contiguous() and swa_rel_i32.dtype == torch.int32
+                else swa_rel_i32.to(torch.int32).contiguous()
+            )
+        )
+        mla_c = (
+            None
+            if mla_slots_i32 is None
+            else (
+                mla_slots_i32
+                if mla_slots_i32.is_contiguous() and mla_slots_i32.dtype == torch.int32
+                else mla_slots_i32.to(torch.int32).contiguous()
+            )
+        )
+        cs_c = (
+            None
+            if cos_sin_f32 is None
+            else (cos_sin_f32 if cos_sin_f32.is_contiguous() else cos_sin_f32.contiguous())
+        )
+        pos_c = (
+            None
+            if positions_i32 is None
+            else (
+                positions_i32
+                if positions_i32.is_contiguous() and positions_i32.dtype == torch.int32
+                else positions_i32.to(torch.int32).contiguous()
+            )
+        )
+        self._lib.xengine_launch_mix_seq_shared_mla(
+            q.data_ptr(),
+            kv_source.data_ptr(),
+            swa_c.data_ptr() if swa_c is not None else 0,
+            mla_c.data_ptr() if mla_c is not None else 0,
+            valid_c.data_ptr(),
+            sink_c.data_ptr(),
+            cs_c.data_ptr() if cs_c is not None else 0,
+            pos_c.data_ptr() if pos_c is not None else 0,
+            out.data_ptr(),
+            workspace.data_ptr(),
+            int(num_seqs),
+            int(width),
+            int(num_heads),
+            int(w_ext),
+            int(c_mla),
+            int(layer_swa_base),
+            float(sm_scale),
+            self._stream_ptr(q.device),
+        )
+        return out
+
+    def mix_sparse_prefill_mla(
+        self,
+        q: torch.Tensor,
+        kv_arena: torch.Tensor,
+        topk_idxs_i32: torch.Tensor,
+        attn_sink_f32: torch.Tensor,
+        out: torch.Tensor,
+        workspace: torch.Tensor,
+        *,
+        sm_scale: float,
+        cos_sin_f32: torch.Tensor | None = None,
+        positions_i32: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        q_c = q if q.is_contiguous() else q.contiguous()
+        topk_c = (
+            topk_idxs_i32
+            if topk_idxs_i32.is_contiguous() and topk_idxs_i32.dtype == torch.int32
+            else topk_idxs_i32.to(torch.int32).contiguous()
+        )
+        sink_c = (
+            attn_sink_f32
+            if attn_sink_f32.is_contiguous() and attn_sink_f32.dtype == torch.float32
+            else attn_sink_f32.float().contiguous()
+        )
+        cs_c = (
+            None
+            if cos_sin_f32 is None
+            else (cos_sin_f32 if cos_sin_f32.is_contiguous() else cos_sin_f32.contiguous())
+        )
+        pos_c = (
+            None
+            if positions_i32 is None
+            else (
+                positions_i32
+                if positions_i32.is_contiguous() and positions_i32.dtype == torch.int32
+                else positions_i32.to(torch.int32).contiguous()
+            )
+        )
+        self._lib.xengine_launch_mix_sparse_prefill_mla(
+            q_c.data_ptr(),
+            kv_arena.data_ptr(),
+            topk_c.data_ptr(),
+            sink_c.data_ptr(),
+            cs_c.data_ptr() if cs_c is not None else 0,
+            pos_c.data_ptr() if pos_c is not None else 0,
+            out.data_ptr(),
+            workspace.data_ptr(),
+            int(q_c.shape[0]),
+            int(q_c.shape[1]),
+            int(topk_c.shape[1]),
+            float(sm_scale),
+            self._stream_ptr(q_c.device),
+        )
+        return out
+
+    def indexer_relu_wsum_bf16(
+        self,
+        raw_sc: torch.Tensor,
+        w_idx: torch.Tensor,
+        out_scores: torch.Tensor,
+        *,
+        weight_scale: float,
+    ) -> torch.Tensor:
+        raw_c = raw_sc if raw_sc.is_contiguous() else raw_sc.contiguous()
+        w_c = w_idx if w_idx.is_contiguous() else w_idx.contiguous()
+        self._lib.xengine_launch_indexer_relu_wsum_bf16(
+            raw_c.data_ptr(),
+            w_c.data_ptr(),
+            out_scores.data_ptr(),
+            int(raw_c.shape[0]),
+            int(raw_c.shape[1]),
+            int(raw_c.shape[2]),
+            float(weight_scale),
+            self._stream_ptr(raw_c.device),
+        )
+        return out_scores
+
+    def indexer_topk_slots_f32(
+        self,
+        scores_f32: torch.Tensor | None,
+        cand_mask: torch.Tensor | None,
+        comp_lens_i32: torch.Tensor,
+        row_seq_ids_i32: torch.Tensor,
+        mla_bt_i32: torch.Tensor,
+        out_topk_i32: torch.Tensor,
+        *,
+        n_c: int,
+        lat_pp: int,
+        mla_arena_base: int,
+        out_col_off: int,
+        topk: int,
+    ) -> torch.Tensor:
+        sc_c = (
+            None
+            if scores_f32 is None
+            else (scores_f32 if scores_f32.is_contiguous() else scores_f32.contiguous())
+        )
+        mk_c = (
+            None
+            if cand_mask is None
+            else (cand_mask if cand_mask.is_contiguous() else cand_mask.contiguous())
+        )
+        cl_c = (
+            comp_lens_i32
+            if comp_lens_i32.is_contiguous() and comp_lens_i32.dtype == torch.int32
+            else comp_lens_i32.to(torch.int32).contiguous()
+        )
+        sid_c = (
+            row_seq_ids_i32
+            if row_seq_ids_i32.is_contiguous() and row_seq_ids_i32.dtype == torch.int32
+            else row_seq_ids_i32.to(torch.int32).contiguous()
+        )
+        bt_c = (
+            mla_bt_i32
+            if mla_bt_i32.is_contiguous() and mla_bt_i32.dtype == torch.int32
+            else mla_bt_i32.to(torch.int32).contiguous()
+        )
+        self._lib.xengine_launch_indexer_topk_slots_f32(
+            sc_c.data_ptr() if sc_c is not None else 0,
+            mk_c.data_ptr() if mk_c is not None else 0,
+            cl_c.data_ptr(),
+            sid_c.data_ptr(),
+            bt_c.data_ptr(),
+            out_topk_i32.data_ptr(),
+            int(out_topk_i32.shape[0]),
+            int(n_c),
+            int(mk_c.shape[1]) if mk_c is not None else 0,
+            int(bt_c.shape[1]),
+            int(lat_pp),
+            int(mla_arena_base),
+            int(out_topk_i32.stride(0)),
+            int(out_col_off),
+            int(topk),
+            self._stream_ptr(out_topk_i32.device),
+        )
+        return out_topk_i32
+
+    def bf16_add_top1_pack(
+        self,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        out_pack: torch.Tensor,
+        *,
+        b_row_stride: int,
+        b_col_off: int,
+        vocab_offset: int,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_bf16_add_top1_pack(
+            a.data_ptr(),
+            b.data_ptr(),
+            out_pack.data_ptr(),
+            int(a.shape[0]),
+            int(a.shape[1]),
+            int(b_row_stride),
+            int(b_col_off),
+            int(vocab_offset),
+            self._stream_ptr(a.device),
+        )
+        return out_pack
+
+    def mhc_gemv_sinkhorn(
+        self,
+        x_flat_bf16: torch.Tensor,
+        w_bf16: torch.Tensor,
+        rstd: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        pre_out: torch.Tensor,
+        post_out: torch.Tensor,
+        comb_out: torch.Tensor,
+        *,
+        ws: torch.Tensor | None = None,
+        sinkhorn_iters: int = 20,
+        hc_eps: float = 1.0e-6,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        x_c = x_flat_bf16.contiguous()
+        w_c = w_bf16.contiguous()
+        rstd_c = rstd.contiguous()
+        sc_c = hc_scale.contiguous()
+        bs_c = hc_base.contiguous()
+        ws_ptr = ws.data_ptr() if ws is not None else 0
+        self._lib.xengine_launch_mhc_gemv_sinkhorn(
+            x_c.data_ptr(),
+            w_c.data_ptr(),
+            rstd_c.data_ptr(),
+            sc_c.data_ptr(),
+            bs_c.data_ptr(),
+            pre_out.data_ptr(),
+            post_out.data_ptr(),
+            comb_out.data_ptr(),
+            ws_ptr,
+            int(x_c.shape[0]),
+            int(x_c.shape[1]),
+            int(sinkhorn_iters),
+            float(hc_eps),
+            self._stream_ptr(x_c.device),
+        )
+        return pre_out, post_out, comb_out
+
+    def swiglu_quant_router_topk(
+        self,
+        gu: torch.Tensor,
+        qa_out: torch.Tensor,
+        sa_out: torch.Tensor,
+        *,
+        inter_dim: int,
+        swiglu_limit: float = 10.0,
+        logits: torch.Tensor | None = None,
+        bias: torch.Tensor | None = None,
+        topk_w: torch.Tensor | None = None,
+        topk_ids: torch.Tensor | None = None,
+        logits_col_off: int = 0,
+        num_experts: int = 0,
+        top_k: int = 0,
+        valid_rows: int = -1,
+        route_scale: float = 1.5,
+    ) -> None:
+        m = int(gu.shape[0])
+        gu_stride = int(gu.shape[1])
+        if not (gu.is_contiguous() and qa_out.is_contiguous() and sa_out.is_contiguous()):
+            raise ValueError("swiglu_quant_router_topk requires contiguous gu/qa_out/sa_out")
+        has_r = (
+            logits is not None
+            and bias is not None
+            and topk_w is not None
+            and topk_ids is not None
+            and num_experts > 0
+            and top_k > 0
+        )
+        if has_r:
+            assert (
+                logits is not None
+                and bias is not None
+                and topk_w is not None
+                and topk_ids is not None
+            )
+            if not (
+                logits.is_contiguous()
+                and bias.is_contiguous()
+                and topk_w.is_contiguous()
+                and topk_ids.is_contiguous()
+            ):
+                raise ValueError(
+                    "swiglu_quant_router_topk requires contiguous logits/bias/topk_w/topk_ids"
+                )
+        lg_ptr = logits.data_ptr() if has_r and logits is not None else 0
+        bs_ptr = bias.data_ptr() if has_r and bias is not None else 0
+        tw_ptr = topk_w.data_ptr() if has_r and topk_w is not None else 0
+        ti_ptr = topk_ids.data_ptr() if has_r and topk_ids is not None else 0
+        lg_stride = int(logits.shape[1]) if has_r and logits is not None else 0
+        vr = m if valid_rows < 0 else int(valid_rows)
+        self._lib.xengine_launch_swiglu_quant_router_topk(
+            gu.data_ptr(),
+            lg_ptr,
+            bs_ptr,
+            qa_out.data_ptr(),
+            sa_out.data_ptr(),
+            tw_ptr,
+            ti_ptr,
+            m,
+            int(inter_dim),
+            gu_stride,
+            lg_stride,
+            int(logits_col_off),
+            int(num_experts) if has_r else 0,
+            int(top_k) if has_r else 0,
+            vr,
+            float(swiglu_limit),
+            float(route_scale),
+            self._stream_ptr(gu.device),
+        )
+
+    def bf16_top2_pack(
+        self,
+        logits: torch.Tensor,
+        out_pack: torch.Tensor,
+        *,
+        vocab_offset: int,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_bf16_top2_pack(
+            logits.data_ptr(),
+            out_pack.data_ptr(),
+            int(logits.shape[0]),
+            int(logits.shape[1]),
+            int(vocab_offset),
+            self._stream_ptr(logits.device),
+        )
+        return out_pack
+
+    def swa_mla_kv_gather(
+        self,
+        kv_arena: torch.Tensor,
+        swa_rel_i32: torch.Tensor,
+        mla_slots_i32: torch.Tensor | None,
+        out_buf: torch.Tensor,
+        *,
+        layer_swa_base: int,
+        copy_mla: int = 1,
+    ) -> torch.Tensor:
+        b = int(swa_rel_i32.shape[0])
+        w_ext = int(swa_rel_i32.shape[1])
+        c_mla = int(mla_slots_i32.shape[1]) if mla_slots_i32 is not None else 0
+        mla_ptr = int(mla_slots_i32.data_ptr()) if mla_slots_i32 is not None else 0
+        self._lib.xengine_launch_swa_mla_kv_gather(
+            kv_arena.data_ptr(),
+            swa_rel_i32.data_ptr(),
+            mla_ptr,
+            out_buf.data_ptr(),
+            b,
+            w_ext,
+            c_mla,
+            int(copy_mla),
+            int(layer_swa_base),
+            self._stream_ptr(kv_arena.device),
+        )
+        k_tot = w_ext + c_mla
+        return out_buf[: b * k_tot].view(b, k_tot, 1, int(kv_arena.shape[-1]))
+
+    def sparse_mla_fwd(
+        self,
+        q: torch.Tensor,
+        kv_arena: torch.Tensor,
+        attn_sink: torch.Tensor,
+        topk_idxs: torch.Tensor,
+        out: torch.Tensor,
+        sm_scale: float,
+    ) -> torch.Tensor:
+        q_c = q.contiguous()
+        kv_c = kv_arena.contiguous()
+        sink_c = attn_sink.contiguous()
+        idx_c = topk_idxs.contiguous()
+        self._lib.xengine_launch_sparse_mla_fwd(
+            q_c.data_ptr(),
+            kv_c.data_ptr(),
+            sink_c.data_ptr(),
+            idx_c.data_ptr(),
+            out.data_ptr(),
+            int(q_c.shape[0]),
+            int(q_c.shape[1]),
+            int(idx_c.shape[1]),
+            float(sm_scale),
+            self._stream_ptr(q_c.device),
+        )
+        return out
+
+    def sparse_mla_splitk(
+        self,
+        q: torch.Tensor,
+        kv_arena: torch.Tensor,
+        attn_sink: torch.Tensor,
+        topk_idxs: torch.Tensor,
+        part_o: torch.Tensor,
+        part_m: torch.Tensor,
+        part_l: torch.Tensor,
+        out: torch.Tensor,
+        num_splits: int,
+        sm_scale: float,
+    ) -> torch.Tensor:
+        q_c = q.contiguous()
+        kv_c = kv_arena.contiguous()
+        sink_c = attn_sink.contiguous()
+        idx_c = topk_idxs.contiguous()
+        self._lib.xengine_launch_sparse_mla_splitk(
+            q_c.data_ptr(),
+            kv_c.data_ptr(),
+            sink_c.data_ptr(),
+            idx_c.data_ptr(),
+            part_o.data_ptr(),
+            part_m.data_ptr(),
+            part_l.data_ptr(),
+            out.data_ptr(),
+            int(q_c.shape[0]),
+            int(q_c.shape[1]),
+            int(idx_c.shape[1]),
+            int(num_splits),
+            float(sm_scale),
+            self._stream_ptr(q_c.device),
+        )
+        return out
+
+    def mhc_post_add(
+        self,
+        sub_out: torch.Tensor,
+        h_in: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        h_out: torch.Tensor,
+    ) -> torch.Tensor:
+        sub_c = sub_out.contiguous()
+        hin_c = h_in.contiguous()
+        post_c = post_mix.contiguous()
+        comb_c = comb_mix.contiguous()
+        self._lib.xengine_launch_mhc_post_add(
+            sub_c.data_ptr(),
+            hin_c.data_ptr(),
+            post_c.data_ptr(),
+            comb_c.data_ptr(),
+            h_out.data_ptr(),
+            int(sub_c.shape[0]),
+            int(sub_c.shape[1]),
+            self._stream_ptr(sub_c.device),
+        )
+        return h_out
+
+    def mhc_pre_rmsnorm(
+        self,
+        h_in: torch.Tensor,
+        pre_mix: torch.Tensor,
+        norm_weight: torch.Tensor,
+        out: torch.Tensor,
+        eps: float,
+        rstd_out: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        hin_c = h_in.contiguous()
+        pre_c = pre_mix.contiguous()
+        w_c = norm_weight.contiguous()
+        rstd_ptr = rstd_out.data_ptr() if rstd_out is not None else 0
+        self._lib.xengine_launch_mhc_pre_rmsnorm(
+            hin_c.data_ptr(),
+            pre_c.data_ptr(),
+            w_c.data_ptr(),
+            out.data_ptr(),
+            rstd_ptr,
+            int(hin_c.shape[0]),
+            int(hin_c.shape[2]),
+            float(eps),
+            self._stream_ptr(hin_c.device),
+        )
+        return out
+
+    def mhc_post_pre_rmsnorm(
+        self,
+        sub_out: torch.Tensor,
+        h_in: torch.Tensor,
+        post_mix: torch.Tensor,
+        comb_mix: torch.Tensor,
+        pre_mix: torch.Tensor,
+        norm_weight: torch.Tensor,
+        h_out: torch.Tensor,
+        norm_out: torch.Tensor | None,
+        eps: float,
+        rstd_out: torch.Tensor | None = None,
+        ws: torch.Tensor | None = None,
+        qx_out: torch.Tensor | None = None,
+        sx_out: torch.Tensor | None = None,
+        sub2_out: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        sub_c = sub_out.contiguous()
+        hin_c = h_in.contiguous()
+        post_c = post_mix.contiguous()
+        comb_c = comb_mix.contiguous()
+        pre_c = pre_mix.contiguous()
+        w_c = norm_weight.contiguous()
+        rstd_ptr = rstd_out.data_ptr() if rstd_out is not None else 0
+        norm_ptr = norm_out.data_ptr() if norm_out is not None else 0
+        if hasattr(self._lib, "xengine_launch_mhc_post_pre_rmsnorm_v2"):
+            sub2_c = sub2_out.contiguous() if sub2_out is not None else None
+            sub2_ptr = sub2_c.data_ptr() if sub2_c is not None else 0
+            ws_ptr = ws.data_ptr() if ws is not None else 0
+            qx_ptr = qx_out.data_ptr() if qx_out is not None else 0
+            sx_ptr = sx_out.data_ptr() if sx_out is not None else 0
+            self._lib.xengine_launch_mhc_post_pre_rmsnorm_v2(
+                sub_c.data_ptr(),
+                sub2_ptr,
+                hin_c.data_ptr(),
+                post_c.data_ptr(),
+                comb_c.data_ptr(),
+                pre_c.data_ptr(),
+                w_c.data_ptr(),
+                h_out.data_ptr(),
+                norm_ptr,
+                rstd_ptr,
+                ws_ptr,
+                qx_ptr,
+                sx_ptr,
+                int(sub_c.shape[0]),
+                int(sub_c.shape[1]),
+                float(eps),
+                self._stream_ptr(sub_c.device),
+            )
+            return h_out, norm_out
+        if norm_out is None:
+            raise RuntimeError("norm_out is required when mhc_post_pre_rmsnorm_v2 is unavailable")
+        if sub2_out is not None:
+            sub_c = (sub_c.float() + sub2_out.float()).to(sub_c.dtype).contiguous()
+        self._lib.xengine_launch_mhc_post_pre_rmsnorm(
+            sub_c.data_ptr(),
+            hin_c.data_ptr(),
+            post_c.data_ptr(),
+            comb_c.data_ptr(),
+            pre_c.data_ptr(),
+            w_c.data_ptr(),
+            h_out.data_ptr(),
+            norm_ptr,
+            rstd_ptr,
+            int(sub_c.shape[0]),
+            int(sub_c.shape[1]),
+            float(eps),
+            self._stream_ptr(sub_c.device),
+        )
+        return h_out, norm_out
+
+    def rope_inplace(
+        self,
+        x: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions_i32: torch.Tensor,
+        *,
+        inverse: bool = False,
+    ) -> torch.Tensor:
+        cs_c = cos_sin.contiguous()
+        pos_c = (
+            positions_i32.contiguous()
+            if positions_i32.dtype == torch.int32
+            else positions_i32.to(torch.int32).contiguous()
+        )
+        self._lib.xengine_launch_rope_inplace(
+            x.data_ptr(),
+            cs_c.data_ptr(),
+            pos_c.data_ptr(),
+            int(x.shape[0]),
+            int(x.shape[1]),
+            int(x.shape[2]),
+            1 if inverse else 0,
+            self._stream_ptr(x.device),
+        )
+        return x
+
+    def mla_sink_inv_rope(
+        self,
+        ao: torch.Tensor,
+        lse: torch.Tensor,
+        attn_sink: torch.Tensor,
+        has_any: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions_i32: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        width: int,
+    ) -> torch.Tensor:
+        ao_c = ao.contiguous()
+        lse_c = lse.contiguous() if lse.dtype == torch.float32 else lse.float().contiguous()
+        sink_c = (
+            attn_sink.contiguous()
+            if attn_sink.dtype == torch.float32
+            else attn_sink.float().contiguous()
+        )
+        ha_c = (
+            has_any.contiguous()
+            if has_any.dtype in (torch.uint8, torch.bool)
+            else has_any.to(torch.uint8).contiguous()
+        )
+        cs_c = cos_sin.contiguous()
+        pos_c = (
+            positions_i32.contiguous()
+            if positions_i32.dtype == torch.int32
+            else positions_i32.to(torch.int32).contiguous()
+        )
+        self._lib.xengine_launch_mla_sink_inv_rope(
+            ao_c.data_ptr(),
+            lse_c.data_ptr(),
+            sink_c.data_ptr(),
+            ha_c.data_ptr(),
+            cs_c.data_ptr(),
+            pos_c.data_ptr(),
+            out.data_ptr(),
+            int(out.shape[0]),
+            int(out.shape[1]),
+            int(width),
+            self._stream_ptr(out.device),
+        )
+        return out
+
+    def has_mla_sink_inv_rope_quant(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_mla_sink_inv_rope_quant")
+
+    def has_inv_rope_quant(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_inv_rope_quant")
+
+    def has_qkv_norm_rope_scatter_v2(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_qkv_norm_rope_scatter_v2")
+
+    def mla_sink_inv_rope_quant(
+        self,
+        ao: torch.Tensor,
+        lse: torch.Tensor,
+        attn_sink: torch.Tensor,
+        has_any: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions_i32: torch.Tensor,
+        out_i8: torch.Tensor,
+        out_sc: torch.Tensor,
+        *,
+        num_rows: int,
+        num_heads: int,
+        width: int,
+        heads_per_group: int = 8,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        ao_c = ao.contiguous()
+        lse_c = lse.contiguous() if lse.dtype == torch.float32 else lse.float().contiguous()
+        sink_c = (
+            attn_sink.contiguous()
+            if attn_sink.dtype == torch.float32
+            else attn_sink.float().contiguous()
+        )
+        ha_c = (
+            has_any.contiguous()
+            if has_any.dtype in (torch.uint8, torch.bool)
+            else has_any.to(torch.uint8).contiguous()
+        )
+        cs_c = cos_sin.contiguous()
+        pos_c = (
+            positions_i32.contiguous()
+            if positions_i32.dtype == torch.int32
+            else positions_i32.to(torch.int32).contiguous()
+        )
+        g_dim = int(heads_per_group) * 512
+        out_row_stride = int(out_i8.stride(0) // g_dim) if out_i8.ndim >= 3 else int(num_rows)
+        self._lib.xengine_launch_mla_sink_inv_rope_quant(
+            ao_c.data_ptr(),
+            lse_c.data_ptr(),
+            sink_c.data_ptr(),
+            ha_c.data_ptr(),
+            cs_c.data_ptr(),
+            pos_c.data_ptr(),
+            out_i8.data_ptr(),
+            out_sc.data_ptr(),
+            int(num_rows),
+            int(num_heads),
+            int(width),
+            int(heads_per_group),
+            int(out_row_stride),
+            self._stream_ptr(out_i8.device),
+        )
+        return out_i8, out_sc
+
+    def inv_rope_quant(
+        self,
+        x: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions_i32: torch.Tensor,
+        out_i8: torch.Tensor,
+        out_sc: torch.Tensor,
+        *,
+        heads_per_group: int = 8,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        cs_c = cos_sin.contiguous()
+        pos_c = (
+            positions_i32.contiguous()
+            if positions_i32.dtype == torch.int32
+            else positions_i32.to(torch.int32).contiguous()
+        )
+        g_dim = int(heads_per_group) * 512
+        out_row_stride = int(out_i8.stride(0) // g_dim) if out_i8.ndim >= 3 else int(x.shape[0])
+        self._lib.xengine_launch_inv_rope_quant(
+            x.data_ptr(),
+            cs_c.data_ptr(),
+            pos_c.data_ptr(),
+            out_i8.data_ptr(),
+            out_sc.data_ptr(),
+            int(x.shape[0]),
+            int(x.shape[1]),
+            int(heads_per_group),
+            int(out_row_stride),
+            self._stream_ptr(out_i8.device),
+        )
+        return out_i8, out_sc
+
+    def mhc_sinkhorn_bf16_rstd(
+        self,
+        proj_bf16: torch.Tensor,
+        rstd: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        pre_out: torch.Tensor,
+        post_out: torch.Tensor,
+        comb_out: torch.Tensor,
+        *,
+        sinkhorn_iters: int = 20,
+        hc_eps: float = 1.0e-6,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        proj_c = proj_bf16.contiguous()
+        rstd_c = rstd.contiguous()
+        sc_c = hc_scale.contiguous()
+        bs_c = hc_base.contiguous()
+        self._lib.xengine_launch_mhc_sinkhorn_bf16_rstd(
+            proj_c.data_ptr(),
+            rstd_c.data_ptr(),
+            sc_c.data_ptr(),
+            bs_c.data_ptr(),
+            pre_out.data_ptr(),
+            post_out.data_ptr(),
+            comb_out.data_ptr(),
+            int(proj_c.shape[0]),
+            int(sinkhorn_iters),
+            float(hc_eps),
+            self._stream_ptr(proj_c.device),
+        )
+        return pre_out, post_out, comb_out
+
+    def mhc_sinkhorn(
+        self,
+        proj: torch.Tensor,
+        hc_scale: torch.Tensor,
+        hc_base: torch.Tensor,
+        pre_out: torch.Tensor,
+        post_out: torch.Tensor,
+        comb_out: torch.Tensor,
+        *,
+        sinkhorn_iters: int = 20,
+        hc_eps: float = 1.0e-6,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        proj_c = proj.contiguous()
+        sc_c = hc_scale.contiguous()
+        bs_c = hc_base.contiguous()
+        self._lib.xengine_launch_mhc_sinkhorn(
+            proj_c.data_ptr(),
+            sc_c.data_ptr(),
+            bs_c.data_ptr(),
+            pre_out.data_ptr(),
+            post_out.data_ptr(),
+            comb_out.data_ptr(),
+            int(proj_c.shape[0]),
+            int(sinkhorn_iters),
+            float(hc_eps),
+            self._stream_ptr(proj_c.device),
+        )
+        return pre_out, post_out, comb_out
+
+    def mxfp4_gather_dequant(
+        self,
+        packed_u8: torch.Tensor,
+        scale_u8: torch.Tensor,
+        expert_ids_i32: torch.Tensor,
+        out: torch.Tensor,
+    ) -> torch.Tensor:
+        p_c = packed_u8.contiguous()
+        s_c = scale_u8.contiguous()
+        e_c = (
+            expert_ids_i32.contiguous()
+            if expert_ids_i32.dtype == torch.int32
+            else expert_ids_i32.to(torch.int32).contiguous()
+        )
+        self._lib.xengine_launch_mxfp4_gather_dequant(
+            p_c.data_ptr(),
+            s_c.data_ptr(),
+            e_c.data_ptr(),
+            out.data_ptr(),
+            int(e_c.shape[0]),
+            int(p_c.shape[1]),
+            int(p_c.shape[2] * 2),
+            self._stream_ptr(p_c.device),
+        )
+        return out
+
+    def qkv_norm_rope_scatter(
+        self,
+        qkv_in: torch.Tensor,
+        q_norm_w: torch.Tensor,
+        kv_norm_w: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions_i32: torch.Tensor,
+        swa_slots_i64: torch.Tensor,
+        qr_out: torch.Tensor | None,
+        kv_arena: torch.Tensor,
+        *,
+        q_dim: int,
+        kv_dim: int,
+        layer_swa_base: int,
+        eps: float = 1e-6,
+        qr_i8: torch.Tensor | None = None,
+        qr_sc: torch.Tensor | None = None,
+    ) -> None:
+        if hasattr(self._lib, "xengine_launch_qkv_norm_rope_scatter_v2"):
+            self._lib.xengine_launch_qkv_norm_rope_scatter_v2(
+                qkv_in.data_ptr(),
+                q_norm_w.data_ptr(),
+                kv_norm_w.data_ptr(),
+                cos_sin.data_ptr(),
+                positions_i32.data_ptr(),
+                swa_slots_i64.data_ptr(),
+                qr_out.data_ptr() if qr_out is not None else 0,
+                kv_arena.data_ptr(),
+                qr_i8.data_ptr() if qr_i8 is not None else 0,
+                qr_sc.data_ptr() if qr_sc is not None else 0,
+                int(qkv_in.shape[0]),
+                int(q_dim),
+                int(kv_dim),
+                int(layer_swa_base),
+                float(eps),
+                self._stream_ptr(qkv_in.device),
+            )
+            return
+        if qr_out is None:
+            raise RuntimeError("qr_out is required when qkv_norm_rope_scatter_v2 is unavailable")
+        self._lib.xengine_launch_qkv_norm_rope_scatter(
+            qkv_in.data_ptr(),
+            q_norm_w.data_ptr(),
+            kv_norm_w.data_ptr(),
+            cos_sin.data_ptr(),
+            positions_i32.data_ptr(),
+            swa_slots_i64.data_ptr(),
+            qr_out.data_ptr(),
+            kv_arena.data_ptr(),
+            int(qkv_in.shape[0]),
+            int(q_dim),
+            int(kv_dim),
+            int(layer_swa_base),
+            float(eps),
+            self._stream_ptr(qkv_in.device),
+        )
+
+    def kv_norm_rope_scatter(
+        self,
+        x: torch.Tensor,
+        norm_w: torch.Tensor,
+        cos_sin: torch.Tensor,
+        positions_i32: torch.Tensor,
+        slots_i64: torch.Tensor,
+        arena: torch.Tensor,
+        *,
+        arena_base: int,
+        eps: float = 1e-6,
+    ) -> None:
+        self._lib.xengine_launch_kv_norm_rope_scatter(
+            x.data_ptr(),
+            norm_w.data_ptr(),
+            cos_sin.data_ptr(),
+            positions_i32.data_ptr(),
+            slots_i64.data_ptr(),
+            arena.data_ptr(),
+            int(x.shape[0]),
+            int(x.shape[1]),
+            int(arena_base),
+            float(eps),
+            self._stream_ptr(x.device),
+        )
+
+    def comp_cr2_pool_norm_rope_scatter(
+        self,
+        c_both: torch.Tensor,
+        state: torch.Tensor,
+        norm_w: torch.Tensor,
+        cos_sin: torch.Tensor,
+        group_pos_i32: torch.Tensor,
+        mla_slots_i64: torch.Tensor,
+        c_slots_i64: torch.Tensor,
+        ring_idx_i64: torch.Tensor,
+        even_cs_i64: torch.Tensor,
+        rel_pos_i64: torch.Tensor,
+        latent_unrot_out: torch.Tensor,
+        kv_arena: torch.Tensor,
+        *,
+        sc_dim: int = 1,
+        mla_arena_base: int,
+        eps: float = 1e-6,
+    ) -> None:
+        self._lib.xengine_launch_comp_cr2_pool_norm_rope_scatter(
+            c_both.data_ptr(),
+            state.data_ptr(),
+            norm_w.data_ptr(),
+            cos_sin.data_ptr(),
+            group_pos_i32.data_ptr(),
+            mla_slots_i64.data_ptr(),
+            c_slots_i64.data_ptr(),
+            ring_idx_i64.data_ptr(),
+            even_cs_i64.data_ptr(),
+            rel_pos_i64.data_ptr(),
+            latent_unrot_out.data_ptr(),
+            kv_arena.data_ptr(),
+            int(c_both.shape[0]),
+            int(sc_dim),
+            int(mla_arena_base),
+            float(eps),
+            self._stream_ptr(c_both.device),
+        )
+
+    def mhc_gemv_bf16_f32(
+        self,
+        x_bf16: torch.Tensor,
+        w_nk_bf16: torch.Tensor,
+        rstd_f32: torch.Tensor,
+        out_f32: torch.Tensor,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_mhc_gemv_bf16_f32(
+            x_bf16.data_ptr(),
+            w_nk_bf16.data_ptr(),
+            rstd_f32.data_ptr(),
+            out_f32.data_ptr(),
+            int(x_bf16.shape[0]),
+            int(x_bf16.shape[1]),
+            int(w_nk_bf16.shape[0]),
+            self._stream_ptr(x_bf16.device),
+        )
+        return out_f32
+
+    def router_topk_bf16(
+        self,
+        logits_bf16: torch.Tensor,
+        bias_f32: torch.Tensor,
+        topk_w_f32: torch.Tensor,
+        topk_ids_i32: torch.Tensor,
+        *,
+        route_scale: float,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._lib.xengine_launch_router_topk_bf16(
+            logits_bf16.data_ptr(),
+            bias_f32.data_ptr(),
+            topk_w_f32.data_ptr(),
+            topk_ids_i32.data_ptr(),
+            int(logits_bf16.shape[0]),
+            int(logits_bf16.shape[1]),
+            int(topk_w_f32.shape[1]),
+            float(route_scale),
+            self._stream_ptr(logits_bf16.device),
+        )
+        return topk_w_f32, topk_ids_i32
+
+    def has_cube_w8a8_moe(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_cube_w8a8_gmm")
+
+    def has_hccs_p2p(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_hccs_p2p_allgather") and hasattr(
+            self._lib, "xengine_launch_hccs_p2p_reducescatter_bf16"
+        )
+
+    def hccs_p2p_allgather(
+        self,
+        local_in: torch.Tensor,
+        out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        chunk_bytes: int,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_hccs_p2p_allgather(
+            local_in.data_ptr(),
+            out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(chunk_bytes),
+            self._stream_ptr(local_in.device),
+        )
+        return out
+
+    def hccs_p2p_reducescatter_bf16(
+        self,
+        local_in: torch.Tensor,
+        out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        slice_elems: int,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_hccs_p2p_reducescatter_bf16(
+            local_in.data_ptr(),
+            out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(slice_elems),
+            self._stream_ptr(local_in.device),
+        )
+        return out
+
+    def has_hccs_p2p_allreduce_bf16(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_hccs_p2p_allreduce_bf16")
+
+    def has_hccs_p2p_mc(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_hccs_p2p_allgather_mc") and hasattr(
+            self._lib, "xengine_launch_hccs_p2p_reducescatter_bf16_mc"
+        )
+
+    def has_hccs_p2p_qx_sx(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_hccs_p2p_allgather_qx_sx")
+
+    def hccs_p2p_allgather_qx_sx(
+        self,
+        qx_in: torch.Tensor,
+        sx_in: torch.Tensor,
+        qx_out: torch.Tensor,
+        sx_out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        mhc_rows: int,
+        qx_chunk_bytes: int,
+        use_mc_layout: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self._lib.xengine_launch_hccs_p2p_allgather_qx_sx(
+            qx_in.data_ptr(),
+            sx_in.data_ptr(),
+            qx_out.data_ptr(),
+            sx_out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(mhc_rows),
+            int(qx_chunk_bytes),
+            1 if use_mc_layout else 0,
+            self._stream_ptr(qx_in.device),
+        )
+        return qx_out, sx_out
+
+    def hccs_p2p_allgather_mc(
+        self,
+        local_in: torch.Tensor,
+        out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        chunk_bytes: int,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_hccs_p2p_allgather_mc(
+            local_in.data_ptr(),
+            out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(chunk_bytes),
+            self._stream_ptr(local_in.device),
+        )
+        return out
+
+    def hccs_p2p_reducescatter_bf16_mc(
+        self,
+        local_in: torch.Tensor,
+        out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        slice_elems: int,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_hccs_p2p_reducescatter_bf16_mc(
+            local_in.data_ptr(),
+            out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(slice_elems),
+            self._stream_ptr(local_in.device),
+        )
+        return out
+
+    def hccs_p2p_allreduce_bf16(
+        self,
+        local_in: torch.Tensor,
+        out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        num_elems: int,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_hccs_p2p_allreduce_bf16(
+            local_in.data_ptr(),
+            out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(num_elems),
+            self._stream_ptr(local_in.device),
+        )
+        return out
+
+    def has_mix_w8a8_moe(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_mix_w8a8_moe")
+
+    def has_mix_w4a8_moe(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_mix_w4a8_moe")
+
+    def mix_w4a8_moe(
+        self,
+        x_slice: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_w: torch.Tensor,
+        w13_nz: torch.Tensor,
+        w13_sc: torch.Tensor,
+        w2_nz: torch.Tensor,
+        w2_sc: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        x_pack: torch.Tensor,
+        x_ag: torch.Tensor,
+        slot_eid: torch.Tensor,
+        slot_cnt: torch.Tensor,
+        slot_tok: torch.Tensor,
+        slot_xsc: torch.Tensor,
+        tok_map: torch.Tensor,
+        num_act: torch.Tensor,
+        route_ws: torch.Tensor,
+        a13_zz: torch.Tensor,
+        c13_i32: torch.Tensor,
+        a2_zz: torch.Tensor,
+        a2_sc: torch.Tensor,
+        c2_i32: torch.Tensor,
+        y_all: torch.Tensor,
+        moe_out: torch.Tensor,
+        *,
+        hidden_size: int,
+        inter_dim: int,
+        rank: int,
+        world_size: int,
+        e_lo: int,
+        e_loc: int,
+        top_k: int,
+        max_slots: int,
+        swiglu_limit: float = 10.0,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_mix_w4a8_moe(
+            x_slice.data_ptr(),
+            topk_ids.data_ptr(),
+            topk_w.data_ptr(),
+            w13_nz.data_ptr(),
+            w13_sc.data_ptr(),
+            w2_nz.data_ptr(),
+            w2_sc.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            x_pack.data_ptr(),
+            x_ag.data_ptr(),
+            slot_eid.data_ptr(),
+            slot_cnt.data_ptr(),
+            slot_tok.data_ptr(),
+            slot_xsc.data_ptr(),
+            tok_map.data_ptr(),
+            num_act.data_ptr(),
+            route_ws.data_ptr(),
+            a13_zz.data_ptr(),
+            c13_i32.data_ptr(),
+            a2_zz.data_ptr(),
+            a2_sc.data_ptr(),
+            c2_i32.data_ptr(),
+            y_all.data_ptr(),
+            moe_out.data_ptr(),
+            int(x_slice.shape[0]),
+            int(hidden_size),
+            int(inter_dim),
+            int(rank),
+            int(world_size),
+            int(e_lo),
+            int(e_loc),
+            int(top_k),
+            int(max_slots),
+            float(swiglu_limit),
+            self._stream_ptr(x_slice.device),
+        )
+        return moe_out
+
+    def mix_w8a8_moe(
+        self,
+        x_slice: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_w: torch.Tensor,
+        w13_nz: torch.Tensor,
+        w13_sc: torch.Tensor,
+        w2_nz: torch.Tensor,
+        w2_sc: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        x_pack: torch.Tensor,
+        x_ag: torch.Tensor,
+        slot_eid: torch.Tensor,
+        slot_cnt: torch.Tensor,
+        slot_tok: torch.Tensor,
+        slot_xsc: torch.Tensor,
+        tok_map: torch.Tensor,
+        num_act: torch.Tensor,
+        route_ws: torch.Tensor,
+        a13_zz: torch.Tensor,
+        c13_i32: torch.Tensor,
+        a2_zz: torch.Tensor,
+        a2_sc: torch.Tensor,
+        c2_i32: torch.Tensor,
+        y_all: torch.Tensor,
+        moe_out: torch.Tensor,
+        *,
+        hidden_size: int,
+        inter_dim: int,
+        rank: int,
+        world_size: int,
+        e_lo: int,
+        e_loc: int,
+        top_k: int,
+        max_slots: int,
+        swiglu_limit: float = 10.0,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_mix_w8a8_moe(
+            x_slice.data_ptr(),
+            topk_ids.data_ptr(),
+            topk_w.data_ptr(),
+            w13_nz.data_ptr(),
+            w13_sc.data_ptr(),
+            w2_nz.data_ptr(),
+            w2_sc.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            x_pack.data_ptr(),
+            x_ag.data_ptr(),
+            slot_eid.data_ptr(),
+            slot_cnt.data_ptr(),
+            slot_tok.data_ptr(),
+            slot_xsc.data_ptr(),
+            tok_map.data_ptr(),
+            num_act.data_ptr(),
+            route_ws.data_ptr(),
+            a13_zz.data_ptr(),
+            c13_i32.data_ptr(),
+            a2_zz.data_ptr(),
+            a2_sc.data_ptr(),
+            c2_i32.data_ptr(),
+            y_all.data_ptr(),
+            moe_out.data_ptr(),
+            int(x_slice.shape[0]),
+            int(hidden_size),
+            int(inter_dim),
+            int(rank),
+            int(world_size),
+            int(e_lo),
+            int(e_loc),
+            int(top_k),
+            int(max_slots),
+            float(swiglu_limit),
+            self._stream_ptr(x_slice.device),
+        )
+        return moe_out
+
+    def cube_w8a8_gmm(
+        self,
+        a_zz: torch.Tensor,
+        b_nz: torch.Tensor,
+        slot_eid: torch.Tensor,
+        num_active: torch.Tensor,
+        c_i32: torch.Tensor,
+        *,
+        N: int,
+        K: int,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_cube_w8a8_gmm(
+            a_zz.data_ptr(),
+            b_nz.data_ptr(),
+            slot_eid.data_ptr(),
+            num_active.data_ptr(),
+            c_i32.data_ptr(),
+            int(N),
+            int(K),
+            self._stream_ptr(a_zz.device),
+        )
+        return c_i32
+
+    def cube_moe_quant_pack_meta(
+        self,
+        x_bf16: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_w: torch.Tensor,
+        x_packed_i8: torch.Tensor,
+    ) -> None:
+        self._lib.xengine_launch_cube_moe_quant_pack_meta(
+            x_bf16.data_ptr(),
+            topk_ids.data_ptr(),
+            topk_w.data_ptr(),
+            x_packed_i8.data_ptr(),
+            int(x_bf16.shape[0]),
+            int(x_bf16.shape[1]),
+            int(topk_ids.shape[1]),
+            self._stream_ptr(x_bf16.device),
+        )
+
+    def cube_moe_route_plan(
+        self,
+        x_ag_packed_i8: torch.Tensor,
+        slot_eid: torch.Tensor,
+        slot_count: torch.Tensor,
+        slot_tok_idx: torch.Tensor,
+        slot_x_sc: torch.Tensor,
+        tok_slot_map: torch.Tensor,
+        num_active: torch.Tensor,
+        route_ws: torch.Tensor,
+        *,
+        hidden_size: int,
+        e_lo: int,
+        e_loc: int,
+        top_k: int,
+        max_slots: int,
+    ) -> None:
+        self._lib.xengine_launch_cube_moe_route_plan(
+            x_ag_packed_i8.data_ptr(),
+            slot_eid.data_ptr(),
+            slot_count.data_ptr(),
+            slot_tok_idx.data_ptr(),
+            slot_x_sc.data_ptr(),
+            tok_slot_map.data_ptr(),
+            num_active.data_ptr(),
+            route_ws.data_ptr(),
+            int(x_ag_packed_i8.shape[0]),
+            int(hidden_size),
+            int(e_lo),
+            int(e_loc),
+            int(top_k),
+            int(max_slots),
+            self._stream_ptr(x_ag_packed_i8.device),
+        )
+
+    def cube_moe_gather_a_zz(
+        self,
+        x_ag_packed_i8: torch.Tensor,
+        slot_count: torch.Tensor,
+        slot_tok_idx: torch.Tensor,
+        num_active: torch.Tensor,
+        a_zz: torch.Tensor,
+        *,
+        hidden_size: int,
+    ) -> None:
+        self._lib.xengine_launch_cube_moe_gather_a_zz(
+            x_ag_packed_i8.data_ptr(),
+            slot_count.data_ptr(),
+            slot_tok_idx.data_ptr(),
+            num_active.data_ptr(),
+            a_zz.data_ptr(),
+            int(hidden_size),
+            self._stream_ptr(x_ag_packed_i8.device),
+        )
+
+    def cube_moe_swiglu_quant_a2_zz(
+        self,
+        c13_i32: torch.Tensor,
+        w13_sc: torch.Tensor,
+        slot_eid: torch.Tensor,
+        slot_count: torch.Tensor,
+        slot_x_sc: torch.Tensor,
+        num_active: torch.Tensor,
+        a2_zz: torch.Tensor,
+        a2_sc: torch.Tensor,
+        *,
+        inter_dim: int,
+        swiglu_limit: float = 10.0,
+    ) -> None:
+        self._lib.xengine_launch_cube_moe_swiglu_quant_a2_zz(
+            c13_i32.data_ptr(),
+            w13_sc.data_ptr(),
+            slot_eid.data_ptr(),
+            slot_count.data_ptr(),
+            slot_x_sc.data_ptr(),
+            num_active.data_ptr(),
+            a2_zz.data_ptr(),
+            a2_sc.data_ptr(),
+            int(inter_dim),
+            float(swiglu_limit),
+            self._stream_ptr(c13_i32.device),
+        )
+
+    def cube_moe_dequant_reduce(
+        self,
+        c2_i32: torch.Tensor,
+        w2_sc: torch.Tensor,
+        a2_sc: torch.Tensor,
+        slot_eid: torch.Tensor,
+        tok_slot_map: torch.Tensor,
+        meta_ag: torch.Tensor,
+        y_all: torch.Tensor,
+        *,
+        top_k: int,
+    ) -> torch.Tensor:
+        self._lib.xengine_launch_cube_moe_dequant_reduce(
+            c2_i32.data_ptr(),
+            w2_sc.data_ptr(),
+            a2_sc.data_ptr(),
+            slot_eid.data_ptr(),
+            tok_slot_map.data_ptr(),
+            meta_ag.data_ptr(),
+            y_all.data_ptr(),
+            int(y_all.shape[0]),
+            int(y_all.shape[1]),
+            int(top_k),
+            self._stream_ptr(y_all.device),
+        )
+        return y_all
+
+    def rmsnorm_bf16(
+        self,
+        x: Any,
+        weight: Any,
+        out: Any,
+        *,
+        eps: float = 1.0e-20,
+        stream_ptr: int | None = None,
+    ) -> Any:
+        rows = int(x.numel() // x.shape[-1])
+        hidden = int(x.shape[-1])
+        s = self._stream_ptr(x.device) if stream_ptr is None else int(stream_ptr)
+        self._lib.xengine_launch_rmsnorm_bf16(
+            x.data_ptr(),
+            weight.data_ptr(),
+            out.data_ptr(),
+            rows,
+            hidden,
+            float(eps),
+            s,
+        )
+        return out
+
+    def swiglu_limited_bf16(
+        self,
+        gate_up: Any,
+        out: Any,
+        *,
+        limit: float = 10.0,
+        stream_ptr: int | None = None,
+    ) -> Any:
+        inter = int(out.shape[-1])
+        rows = int(out.numel() // inter)
+        s = self._stream_ptr(gate_up.device) if stream_ptr is None else int(stream_ptr)
+        self._lib.xengine_launch_swiglu_limited_bf16(
+            gate_up.data_ptr(),
+            out.data_ptr(),
+            rows,
+            inter,
+            float(limit),
+            s,
+        )
+        return out
+
+    def dynamic_quant_i8(
+        self,
+        x: Any,
+        qx: Any,
+        scale: Any,
+        *,
+        stream_ptr: int | None = None,
+    ) -> tuple[Any, Any]:
+        k = int(x.shape[-1])
+        rows = int(x.numel() // k)
+        s = self._stream_ptr(x.device) if stream_ptr is None else int(stream_ptr)
+        self._lib.xengine_launch_dynamic_quant_i8(
+            x.data_ptr(),
+            qx.data_ptr(),
+            scale.data_ptr(),
+            rows,
+            k,
+            s,
+        )
+        return qx, scale
+
+    def cube_bf16_gemm(
+        self,
+        a: Any,
+        b: Any,
+        c: Any,
+        *,
+        batch: int = 1,
+        m: int,
+        n: int,
+        k: int,
+        trans_b: bool = False,
+        out_f32: bool = False,
+        stream_ptr: int | None = None,
+    ) -> Any:
+        s = self._stream_ptr(a.device) if stream_ptr is None else int(stream_ptr)
+        self._lib.xengine_launch_cube_bf16_gemm(
+            a.data_ptr(),
+            b.data_ptr(),
+            c.data_ptr(),
+            int(batch),
+            int(m),
+            int(n),
+            int(k),
+            1 if trans_b else 0,
+            1 if out_f32 else 0,
+            s,
+        )
+        return c
+
+    def mix_w8a8_gemm(
+        self,
+        x_i8: Any,
+        w_i8: Any,
+        x_sc: Any,
+        w_sc: Any,
+        ws_i32: Any,
+        out: Any,
+        *,
+        m: int,
+        n: int,
+        k: int,
+        trans_b: bool = True,
+        w_sc_is_bf16: bool = True,
+        stream_ptr: int | None = None,
+    ) -> Any:
+        s = self._stream_ptr(x_i8.device) if stream_ptr is None else int(stream_ptr)
+        self._lib.xengine_launch_mix_w8a8_gemm(
+            x_i8.data_ptr(),
+            w_i8.data_ptr(),
+            x_sc.data_ptr(),
+            w_sc.data_ptr(),
+            ws_i32.data_ptr(),
+            out.data_ptr(),
+            int(m),
+            int(n),
+            int(k),
+            1 if trans_b else 0,
+            1 if w_sc_is_bf16 else 0,
+            s,
+        )
+        return out
+
+
+# Exact IEEE-754 FP4 E2M1 magnitude table (nibble 0..15 -> signed float32)
+_E2M1_TABLE_VALUES: tuple[float, ...] = (
+    0.0,
+    0.5,
+    1.0,
+    1.5,
+    2.0,
+    3.0,
+    4.0,
+    6.0,
+    -0.0,
+    -0.5,
+    -1.0,
+    -1.5,
+    -2.0,
+    -3.0,
+    -4.0,
+    -6.0,
+)
+_E2M1_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+_E4M3_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+_UE8M0_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+_MHC_POST_WS_CACHE: dict[torch.device, torch.Tensor] = {}
+_MHC_GEMV_WS_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _get_mhc_post_ws(device: torch.device) -> torch.Tensor:
+    ws = _MHC_POST_WS_CACHE.get(device)
+    if ws is None:
+        ws = torch.zeros((3, 48, 32), dtype=torch.float32, device=device)
+        _MHC_POST_WS_CACHE[device] = ws
+    return ws
+
+
+def _get_mhc_gemv_ws(device: torch.device) -> torch.Tensor:
+    ws = _MHC_GEMV_WS_CACHE.get(device)
+    if ws is None:
+        ws = torch.zeros((5, 48, 32), dtype=torch.float32, device=device)
+        _MHC_GEMV_WS_CACHE[device] = ws
+    return ws
+
+
+def _get_e2m1_lut(device: torch.device) -> torch.Tensor:
+    lut = _E2M1_LUT_CACHE.get(device)
+    if lut is None:
+        lut = torch.tensor(_E2M1_TABLE_VALUES, dtype=torch.float32, device=device)
+        _E2M1_LUT_CACHE[device] = lut
+    return lut
+
+
+def _build_e4m3_table() -> list[float]:
+    table: list[float] = []
+    for byte in range(256):
+        sign = -1.0 if (byte & 0x80) else 1.0
+        exp = (byte >> 3) & 0x0F
+        man = byte & 0x07
+        if exp == 0:
+            val = sign * (man / 8.0) * (2.0**-6)
+        elif exp == 15 and man == 7:
+            val = 0.0  # NaN -> safe 0 for lookup tables
+        else:
+            val = sign * (1.0 + man / 8.0) * (2.0 ** (exp - 7))
+        table.append(val)
+    return table
+
+
+def _get_e4m3_lut(device: torch.device) -> torch.Tensor:
+    lut = _E4M3_LUT_CACHE.get(device)
+    if lut is None:
+        lut = torch.tensor(_build_e4m3_table(), dtype=torch.float32, device=device)
+        _E4M3_LUT_CACHE[device] = lut
+    return lut
+
+
+def _get_ue8m0_lut(device: torch.device) -> torch.Tensor:
+    lut = _UE8M0_LUT_CACHE.get(device)
+    if lut is None:
+        vals = [0.0 if b == 255 else float(2.0 ** (b - 127)) for b in range(256)]
+        lut = torch.tensor(vals, dtype=torch.float32, device=device)
+        _UE8M0_LUT_CACHE[device] = lut
+    return lut
+
+
+_INT8_LUT_CACHE: dict[torch.device, torch.Tensor] = {}
+_ROT_T_BF16_CACHE: dict[tuple[int, int, int, torch.device], torch.Tensor] = {}
+
+
+def _get_int8_lut(device: torch.device) -> torch.Tensor:
+    lut = _INT8_LUT_CACHE.get(device)
+    if lut is None:
+        vals = [float(b - 256 if b >= 128 else b) for b in range(256)]
+        lut = torch.tensor(vals, dtype=torch.float32, device=device)
+        _INT8_LUT_CACHE[device] = lut
+    return lut
+
+
+def _get_rot_t_bf16(rotation_block_f32: torch.Tensor) -> torch.Tensor:
+    key = (
+        id(rotation_block_f32),
+        int(rotation_block_f32.data_ptr()),
+        int(rotation_block_f32._version),
+        rotation_block_f32.device,
+    )
+    cached = _ROT_T_BF16_CACHE.get(key)
+    if cached is not None:
+        return cached
+    rot_t = rotation_block_f32.t().to(torch.bfloat16).contiguous()
+    if len(_ROT_T_BF16_CACHE) >= 32:
+        _ROT_T_BF16_CACHE.clear()
+    _ROT_T_BF16_CACHE[key] = rot_t
+    return rot_t
+
+
+def _find_cann_root() -> Path | None:
+    for cand in (
+        os.environ.get("ASCEND_HOME_PATH", ""),
+        "/usr/local/Ascend/cann",
+        "/usr/local/Ascend/cann/aarch64-linux",
+        "/usr/local/Ascend/ascend-toolkit/latest",
+    ):
+        if not cand:
+            continue
+        p = Path(cand)
+        if any(
+            (p / rel).is_file()
+            for rel in (
+                "aarch64-linux/tikcpp/ascendc_kernel_cmake/ascendc.cmake",
+                "tikcpp/ascendc_kernel_cmake/ascendc.cmake",
+                "tools/tikcpp/ascendc_kernel_cmake/ascendc.cmake",
+                "compiler/tikcpp/ascendc_kernel_cmake/ascendc.cmake",
+            )
+        ):
+            return p
+    return None
+
+
+_NPU_VEC_CORES: int | None = None
+
+
+def get_npu_vector_core_num() -> int:
+    """Return physical AIV core count on device 0 (48 on 9392, 40 on 9362, 0 on CPU)."""
+    global _NPU_VEC_CORES
+    if _NPU_VEC_CORES is None:
+        cores = 0
+        with suppress(Exception):
+            import torch_npu
+
+            if torch.npu.is_available():
+                props = torch_npu.npu.get_device_properties(0)
+                cores = int(getattr(props, "vector_core_num", 0))
+        _NPU_VEC_CORES = cores
+    return _NPU_VEC_CORES
+
+
+def _detect_soc_version() -> str:
+    with suppress(Exception):
+        if hasattr(torch, "npu") and torch.npu.is_available():
+            name = str(torch.npu.get_device_name(0))
+            if name.startswith("Ascend"):
+                return name
+    with suppress(Exception):
+        from xengine_worker.kernels_ascend.aclrt_runtime import probe_ascend_capabilities
+
+        caps = probe_ascend_capabilities()
+        if caps.soc_version.startswith("Ascend"):
+            return caps.soc_version
+    return "Ascend910_9382"
+
+
+def get_ascend_ops_extension(
+    *,
+    force_rebuild: bool = False,
+    aot_ops_lib: str = "",
+) -> _AscendCOpsBridge | None:
+    """Resolve pre-compiled AOT `libxengine_ascend_ops.so` (or build on-demand) via pure C ABI.
+
+    Does not require `torch_npu` to load a pre-compiled AOT binary; compatible with both
+    `torch.Tensor` (`torch_npu`) and standalone `NpuBuffer` (`aclrt_runtime`).
+    """
+    global _ASCEND_EXT, _ASCEND_EXT_TRIED, _ASCEND_EXT_ERROR, _ASCEND_EXT_PATH
+    if _ASCEND_EXT is not None and not force_rebuild:
+        if not aot_ops_lib or str(aot_ops_lib) == _ASCEND_EXT_PATH:
+            return _ASCEND_EXT
+    if _ASCEND_EXT_TRIED and not force_rebuild and not aot_ops_lib:
+        return None
+    _ASCEND_EXT_TRIED = True
+
+    from xengine_worker.kernels_ascend.aclrt_runtime import resolve_aot_ops_library
+
+    csrc_dir = Path(__file__).resolve().parent / "csrc"
+    build_dir = csrc_dir / "build"
+
+    try:
+        so_path: Path | None = None
+        if not force_rebuild:
+            so_path = resolve_aot_ops_library(
+                explicit_path=aot_ops_lib,
+                soc_version=_detect_soc_version(),
+            )
+        if so_path is None:
+            if aot_ops_lib:
+                raise FileNotFoundError(f"Configured AOT library missing: {aot_ops_lib}")
+            cann_root = _find_cann_root()
+            if cann_root is None:
+                _ASCEND_EXT_ERROR = "CANN ascendc.cmake not found and no prebuilt AOT .so present"
+                return None
+            soc_version = _detect_soc_version()
+            build_dir.mkdir(parents=True, exist_ok=True)
+            cfg_cmd = [
+                "cmake",
+                "-B",
+                str(build_dir),
+                "-S",
+                str(csrc_dir),
+                "-DCMAKE_BUILD_TYPE=Release",
+                f"-DSOC_VERSION={soc_version}",
+                f"-DASCEND_CANN_PACKAGE_PATH={cann_root}",
+                f"-DASCEND_PYTHON_EXECUTABLE={sys.executable}",
+            ]
+            subprocess.run(cfg_cmd, check=True)
+            subprocess.run(["cmake", "--build", str(build_dir), "-j16"], check=True)
+            so_path = build_dir / "libxengine_ascend_ops.so"
+
+        _ASCEND_EXT = _AscendCOpsBridge(so_path)
+        _ASCEND_EXT_PATH = str(so_path)
+        _ASCEND_EXT_ERROR = ""
+        return _ASCEND_EXT
+    except Exception as exc:
+        _ASCEND_EXT_ERROR = f"{type(exc).__name__}: {exc}"
+        _ASCEND_EXT = None
+        return None
+
+
+def is_ascendc_available() -> bool:
+    return get_ascend_ops_extension() is not None
+
+
+def last_ascendc_error() -> str:
+    return _ASCEND_EXT_ERROR
+
+
+def cast_weight_nz(weight: torch.Tensor, *, enable: bool = True) -> torch.Tensor:
+    """Optionally cast 2D/3D BF16 linear weights to Ascend FRACTAL_NZ (format=29)."""
+    if not enable or _ASCEND_NO_ACLNN or weight.device.type != "npu":
+        return weight
+    with suppress(Exception):
+        import torch_npu
+
+        torch.npu.config.allow_internal_format = True
+        return torch_npu.npu_format_cast(weight.contiguous(), 29)
+    return weight
+
+
+def _get_w8a8_gemm_ws(device: torch.device, max_aic: int = 24) -> torch.Tensor:
+    ws = _W8A8_GEMM_WS_CACHE.get(device)
+    need = max(max_aic, 24) * 2 * 64 * 128
+    if ws is None or ws.numel() < need:
+        ws = torch.empty((need,), dtype=torch.int32, device=device)
+        _W8A8_GEMM_WS_CACHE[device] = ws
+    return ws
+
+
+def dense_bf16_gemm(
+    a: torch.Tensor,
+    b: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    out_f32: bool = False,
+    no_aclnn: bool | None = None,
+) -> torch.Tensor:
+    """Dense BF16 GEMM (`[M, K] @ [K, N]` or `[B, M, K] @ [B, K, N]`) with zero-`aclnn` Ascend C path."""
+    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    if (
+        use_standalone
+        and a.device.type == "npu"
+        and a.dtype == torch.bfloat16
+        and b.dtype == torch.bfloat16
+        and a.dim() in (2, 3)
+        and b.dim() == a.dim()
+    ):
+        ext = get_ascend_ops_extension()
+        if ext is not None and ext.has_cube_bf16_gemm():
+            a_c = a if a.is_contiguous() else a.contiguous()
+            if a_c.dim() == 2:
+                batch = 1
+                m, k = int(a_c.shape[0]), int(a_c.shape[1])
+                n = int(b.shape[1])
+                if b.is_contiguous():
+                    b_raw = b
+                    trans_b = False
+                elif b.transpose(0, 1).is_contiguous():
+                    b_raw = b.transpose(0, 1)
+                    trans_b = True
+                else:
+                    b_raw = b.contiguous()
+                    trans_b = False
+                out_shape: tuple[int, ...] = (m, n)
+            else:
+                batch, m, k = int(a_c.shape[0]), int(a_c.shape[1]), int(a_c.shape[2])
+                n = int(b.shape[2])
+                if b.is_contiguous():
+                    b_raw = b
+                    trans_b = False
+                elif b.transpose(1, 2).is_contiguous():
+                    b_raw = b.transpose(1, 2)
+                    trans_b = True
+                else:
+                    b_raw = b.contiguous()
+                    trans_b = False
+                out_shape = (batch, m, n)
+            out_dtype = torch.float32 if out_f32 else torch.bfloat16
+            if out is not None and out.is_contiguous() and out.dtype == out_dtype:
+                c = out
+            else:
+                c = torch.empty(out_shape, dtype=out_dtype, device=a_c.device)
+            ext.cube_bf16_gemm(
+                a_c,
+                b_raw,
+                c,
+                batch=batch,
+                m=m,
+                n=n,
+                k=k,
+                trans_b=trans_b,
+                out_f32=out_f32,
+            )
+            if out is not None and c is not out:
+                out.copy_(c)
+                return out
+            return c
+
+    if a.dim() == 3:
+        res = torch.bmm(a, b, out=out) if (out is not None and not out_f32) else torch.bmm(a, b)
+    elif out is not None and not out_f32 and b.is_contiguous():
+        res = torch.mm(a, b, out=out)
+    elif out is not None and not out_f32:
+        res = torch.matmul(a, b, out=out)
+    else:
+        res = torch.mm(a, b) if b.is_contiguous() else torch.matmul(a, b)
+    if out_f32 and res.dtype != torch.float32:
+        res = res.float()
+    if out is not None and res is not out:
+        out.copy_(res)
+        return out
+    return res
+
+
+def dense_dynamic_quant_i8(
+    x: torch.Tensor,
+    *,
+    qx_out: torch.Tensor | None = None,
+    scale_out: torch.Tensor | None = None,
+    no_aclnn: bool | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row dynamic INT8 activation quantization with zero-`aclnn` Ascend C path."""
+    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    if use_standalone and x.device.type == "npu" and x.dtype == torch.bfloat16:
+        ext = get_ascend_ops_extension()
+        if ext is not None and ext.has_dynamic_quant_i8():
+            x_c = x if x.is_contiguous() else x.contiguous()
+            rows = int(x_c.numel() // x_c.shape[-1])
+            qx = (
+                qx_out
+                if (qx_out is not None and qx_out.is_contiguous())
+                else torch.empty(x_c.shape, dtype=torch.int8, device=x_c.device)
+            )
+            sc = (
+                scale_out
+                if (scale_out is not None and scale_out.is_contiguous())
+                else torch.empty((rows,), dtype=torch.float32, device=x_c.device)
+            )
+            ext.dynamic_quant_i8(x_c, qx, sc)
+            return qx, sc
+
+    if x.device.type == "npu":
+        import torch_npu
+
+        qx, sc = torch_npu.npu_dynamic_quant(x)
+        if qx_out is not None:
+            qx_out.copy_(qx)
+            qx = qx_out
+        if scale_out is not None:
+            scale_out.copy_(sc)
+            sc = scale_out
+        return qx, sc
+
+    xf = x.float()
+    amax = xf.abs().amax(dim=-1).clamp_min(1.0e-8)
+    sc = amax / 127.0
+    qx = torch.round(xf / sc.unsqueeze(-1)).clamp(-127.0, 127.0).to(torch.int8)
+    return qx, sc
+
+
+def dense_w8a8_gemm(
+    x_i8: torch.Tensor,
+    w_i8: torch.Tensor,
+    w_scale: torch.Tensor,
+    x_scale: torch.Tensor,
+    *,
+    out: torch.Tensor | None = None,
+    no_aclnn: bool | None = None,
+) -> torch.Tensor:
+    """Dense W8A8 INT8 GEMM (`[M, K] @ [K, N]` -> BF16) with zero-`aclnn` MIX Ascend C path."""
+    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    if use_standalone and x_i8.device.type == "npu":
+        ext = get_ascend_ops_extension()
+        if ext is not None and ext.has_mix_w8a8_gemm():
+            x_c = x_i8 if x_i8.is_contiguous() else x_i8.contiguous()
+            m, k = int(x_c.shape[0]), int(x_c.shape[1])
+            n = int(w_i8.shape[1])
+            if w_i8.transpose(0, 1).is_contiguous():
+                w_raw = w_i8.transpose(0, 1)
+                trans_b = True
+            elif w_i8.is_contiguous():
+                w_raw = w_i8
+                trans_b = False
+            else:
+                w_raw = w_i8.transpose(0, 1).contiguous()
+                trans_b = True
+            xs_c = x_scale if (x_scale.is_contiguous() and x_scale.dtype == torch.float32) else x_scale.to(torch.float32).contiguous()
+            ws_is_bf16 = w_scale.dtype == torch.bfloat16
+            wsc_c = w_scale if w_scale.is_contiguous() else w_scale.contiguous()
+            c = (
+                out
+                if (out is not None and out.is_contiguous() and out.dtype == torch.bfloat16)
+                else torch.empty((m, n), dtype=torch.bfloat16, device=x_c.device)
+            )
+            ws_i32 = _get_w8a8_gemm_ws(x_c.device, max_aic=max(ext._aiv_cores // 2, 24))
+            ext.mix_w8a8_gemm(
+                x_c,
+                w_raw,
+                xs_c,
+                wsc_c,
+                ws_i32,
+                c,
+                m=m,
+                n=n,
+                k=k,
+                trans_b=trans_b,
+                w_sc_is_bf16=ws_is_bf16,
+            )
+            if out is not None and c is not out:
+                out.copy_(c)
+                return out
+            return c
+
+    if x_i8.device.type == "npu":
+        import torch_npu
+
+        res = torch_npu.npu_quant_matmul(
+            x_i8,
+            w_i8,
+            w_scale,
+            pertoken_scale=x_scale,
+            output_dtype=torch.bfloat16,
+        )
+        if out is not None:
+            out.copy_(res)
+            return out
+        return res
+
+    acc = torch.matmul(x_i8.float(), w_i8.float()) * x_scale.float().unsqueeze(-1) * w_scale.float().unsqueeze(0)
+    res = acc.to(torch.bfloat16)
+    if out is not None:
+        out.copy_(res)
+        return out
+    return res
+
+
+_MEGA_MOE_OPS_CACHE: tuple[Any, Any] | None = None
+_MEGA_MOE_OPS_PROBED = False
+
+
+def mega_moe_supports_shared_fusion(soc_version: str | None = None) -> bool:
+    """Return True only on Ascend 950 (`arch35`) where `aclnnMegaMoe` executes shared experts."""
+    from xengine_worker.ascend_config import (
+        mega_moe_supports_shared_fusion as _supports_shared,
+    )
+
+    soc = _detect_soc_version() if soc_version is None else str(soc_version)
+    return _supports_shared(soc)
+
+
+def _wrap_guarded_mega_moe(raw_fn: Any, *, soc_version: str | None = None) -> Any:
+    from xengine_worker.ascend_config import wrap_guarded_mega_moe
+
+    soc = _detect_soc_version() if soc_version is None else str(soc_version)
+    return wrap_guarded_mega_moe(raw_fn, soc_version=soc)
+
+
+def load_cann_mega_moe_ops() -> tuple[Any, Any] | None:
+    """Lazily load CANN 9.2+ `cann_ops_transformer` MegaMoE (`get_symm_buffer_for_mega_moe`, `mega_moe`).
+
+    Stubs top-level `cann_ops_transformer` package namespaces if not yet imported so only
+    `mega_moe` and `comm_context` are compiled/loaded rather than all 35+ ops in the package.
+    Returns `None` on CANN < 9.2 or when `cann_ops_transformer` cannot be built/loaded.
+    """
+    global _MEGA_MOE_OPS_CACHE, _MEGA_MOE_OPS_PROBED
+    if _MEGA_MOE_OPS_PROBED:
+        return _MEGA_MOE_OPS_CACHE
+    _MEGA_MOE_OPS_PROBED = True
+    try:
+        import importlib
+        import importlib.util
+        import sys
+        import types
+
+        spec = importlib.util.find_spec("cann_ops_transformer")
+        if spec is None or not spec.submodule_search_locations:
+            return None
+        root = str(next(iter(spec.submodule_search_locations)))
+        if "cann_ops_transformer" not in sys.modules:
+            for pkg, p in [
+                ("cann_ops_transformer", root),
+                ("cann_ops_transformer.ops", os.path.join(root, "ops")),
+                ("cann_ops_transformer.ops.mc2", os.path.join(root, "ops", "mc2")),
+                (
+                    "cann_ops_transformer.ops.mc2.mega_moe",
+                    os.path.join(root, "ops", "mc2", "mega_moe"),
+                ),
+            ]:
+                if pkg not in sys.modules:
+                    m = types.ModuleType(pkg)
+                    m.__path__ = [p]
+                    sys.modules[pkg] = m
+        mm = importlib.import_module("cann_ops_transformer.ops.mc2.mega_moe.mega_moe")
+        cc = importlib.import_module("cann_ops_transformer.ops.mc2.common.comm_context")
+        if hasattr(cc, "comm_context_op_builder"):
+            cc.comm_context_op_builder.load()
+        _MEGA_MOE_OPS_CACHE = (
+            mm.get_symm_buffer_for_mega_moe,
+            _wrap_guarded_mega_moe(mm.mega_moe),
+        )
+    except Exception:
+        _MEGA_MOE_OPS_CACHE = None
+    return _MEGA_MOE_OPS_CACHE
+
+
+# ---------------------------------------------------------------------------
+# RMSNorm & Interleaved YaRN RoPE
+# ---------------------------------------------------------------------------
+
+
+def rmsnorm_bf16(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    *,
+    eps: float = 1.0e-20,
+    out: torch.Tensor | None = None,
+    no_aclnn: bool | None = None,
+) -> torch.Tensor:
+    """Exact RMSNorm in BF16 (Ascend C standalone when `no_aclnn` active, else `npu_rms_norm`)."""
+    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    if x.device.type == "npu":
+        if use_standalone and x.dtype == torch.bfloat16 and weight.dtype == torch.bfloat16:
+            ext = get_ascend_ops_extension()
+            if ext is not None and ext.has_rmsnorm_bf16():
+                x_c = x if x.is_contiguous() else x.contiguous()
+                w_c = weight if weight.is_contiguous() else weight.contiguous()
+                dst = (
+                    out
+                    if (out is not None and out.is_contiguous() and out.dtype == torch.bfloat16)
+                    else torch.empty_like(x_c)
+                )
+                ext.rmsnorm_bf16(x_c, w_c, dst, eps=eps)
+                if out is not None and dst is not out:
+                    out.copy_(dst)
+                    return out
+                return dst
+        with suppress(Exception):
+            import torch_npu
+
+            y, _ = torch_npu.npu_rms_norm(x, weight, epsilon=eps)
+            if out is not None:
+                out.copy_(y)
+                return out
+            return y
+    xf = x.float()
+    rrms = torch.rsqrt((xf * xf).mean(dim=-1, keepdim=True) + eps)
+    y = (xf * rrms).to(x.dtype) * weight
+    if out is not None:
+        out.copy_(y)
+        return out
+    return y
+
+
+def gather_bt_2d(
+    bt: torch.Tensor, row_idx: torch.Tensor | int, col_idx: torch.Tensor
+) -> torch.Tensor:
+    """AI-Core 2D block-table lookup avoiding CANN AICPU `aclnnIndex` (~150 us/call)."""
+    c_i64 = col_idx if col_idx.dtype == torch.int64 else col_idx.to(torch.int64)
+    if isinstance(row_idx, int):
+        return bt[row_idx].index_select(0, c_i64)
+    r_i64 = row_idx if row_idx.dtype == torch.int64 else row_idx.to(torch.int64)
+    if r_i64.dim() == 2 and r_i64.shape[1] == 1:
+        r1d = r_i64.squeeze(1)
+        r_sel = bt.index_select(0, r1d)
+        if c_i64.dim() == 2 and c_i64.shape[0] == 1:
+            return r_sel.index_select(1, c_i64.squeeze(0))
+        if c_i64.dim() == 2 and c_i64.shape[0] == r1d.shape[0]:
+            return r_sel.gather(1, c_i64)
+    rb, cb = torch.broadcast_tensors(r_i64, c_i64)
+    flat = (rb * bt.shape[1] + cb).reshape(-1)
+    return bt.reshape(-1).index_select(0, flat).view(rb.shape)
+
+
+def apply_rope_inplace(
+    x: torch.Tensor,
+    cos_sin: torch.Tensor,
+    positions_i32: torch.Tensor,
+    *,
+    rope_dim: int = 64,
+    inverse: bool = False,
+    use_ascendc: bool = True,
+    cos_interleave: torch.Tensor | None = None,
+    sin_interleave: torch.Tensor | None = None,
+    cos_step: torch.Tensor | None = None,
+    sin_step: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Apply interleaved YaRN RoPE (`cos_sin: [max_len, rope_dim]` FP32) to `x[..., :rope_dim]`.
+
+    Uses single-kernel Ascend C `dsv41_rope_inplace` up to `rows < 1024` (avoids
+    `npu_rotary_mul` Slice+RoPE+ViewCopy overhead) and `npu_rotary_mul` for larger prefills.
+    """
+    if (
+        not _ASCEND_NO_ACLNN
+        and x.shape[0] >= 1024
+        and rope_dim == 64
+        and x.device.type == "npu"
+        and x.dim() == 3
+        and (
+            (cos_step is not None and sin_step is not None)
+            or (cos_interleave is not None and sin_interleave is not None)
+        )
+    ):
+        import torch_npu
+
+        if cos_step is not None and sin_step is not None:
+            c = cos_step
+            s = sin_step
+        else:
+            assert cos_interleave is not None and sin_interleave is not None
+            pos_i64 = positions_i32.to(torch.int64)
+            rows = int(x.shape[0])
+            c = cos_interleave.index_select(0, pos_i64).view(1, rows, 1, 64)
+            s = sin_interleave.index_select(0, pos_i64).view(1, rows, 1, 64)
+        if inverse:
+            s = -s
+        rot = torch_npu.npu_rotary_mul(
+            x[..., -64:].unsqueeze(0), c, s, rotary_mode="interleave"
+        ).squeeze(0)
+        x[..., -64:].copy_(rot)
+        return x
+    if (
+        use_ascendc
+        and rope_dim == 64
+        and x.device.type == "npu"
+        and x.is_contiguous()
+        and x.dim() == 3
+        and x.shape[2] >= 64
+        and x.shape[2] % 16 == 0
+    ):
+        ext = get_ascend_ops_extension()
+        if ext is not None:
+            return ext.rope_inplace(x, cos_sin, positions_i32, inverse=inverse)
+    pos_i64 = positions_i32.to(torch.int64)
+    cs = cos_sin.index_select(0, pos_i64)  # [rows, rope_dim] FP32
+    cos = cs[:, 0::2].unsqueeze(1)  # [rows, 1, rope_dim // 2]
+    sin = cs[:, 1::2].unsqueeze(1)
+    if inverse:
+        sin = -sin
+
+    x_rot = x[..., -rope_dim:].float()
+    x_even = x_rot[..., 0::2]
+    x_odd = x_rot[..., 1::2]
+    y_even = x_even * cos - x_odd * sin
+    y_odd = x_even * sin + x_odd * cos
+    x_out = torch.stack((y_even, y_odd), dim=-1).flatten(-2).to(x.dtype)
+    x[..., -rope_dim:].copy_(x_out)
+    return x
+
+
+# ---------------------------------------------------------------------------
+# Hyper-Connections (mHC, hc_mult=4, 20-iter Sinkhorn-Knopp)
+# ---------------------------------------------------------------------------
+
+
+def mhc_mixes_sinkhorn(
+    x: torch.Tensor,
+    hc_fn_f32: torch.Tensor,
+    hc_scale: torch.Tensor,
+    hc_base: torch.Tensor,
+    *,
+    pre_out: torch.Tensor,
+    post_out: torch.Tensor,
+    comb_out: torch.Tensor,
+    norm_eps: float = 1.0e-20,
+    hc_eps: float = 1.0e-6,
+    sinkhorn_iters: int = 20,
+    rstd_in: torch.Tensor | None = None,
+    proj_out: torch.Tensor | None = None,
+    hc_fn_kn_nd: torch.Tensor | None = None,
+    aiv_max_rows: int = 12,
+    allow_split: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute exact 4-stream mHC `(pre, post, comb)` mixes in FP32 on AI Core."""
+    rows = x.shape[0]
+    if x.device.type == "npu" and hc_fn_f32.dtype == x.dtype and x.dtype == torch.bfloat16:
+        flat_bf16 = x.reshape(rows, -1)
+        dim = int(flat_bf16.shape[1])
+        # Measured inside NPUGraph on 910C:
+        # - rows <= aiv_max_rows (12 on 40-AIV 910C): pure-AIV lock-free 2-stage Split-N
+        #   mhc_gemv_sinkhorn (<=20 AIVs for M<=10, 24 AIVs at M=12; zero Cube contention
+        #   and zero cross-block spin-wait, safe to overlap with MIX-24 Cube GEMMs).
+        # - rows > aiv_max_rows: contiguous [K, 32] ND Cube mm + mhc_sinkhorn_bf16_rstd.
+        if (
+            rows > aiv_max_rows
+            and rstd_in is not None
+            and hc_fn_kn_nd is not None
+            and int(hc_fn_kn_nd.shape[0]) == dim
+            and int(hc_fn_kn_nd.shape[1]) == 32
+        ):
+            ext = get_ascend_ops_extension()
+            if ext is not None:
+                if (
+                    proj_out is not None
+                    and proj_out.dtype == flat_bf16.dtype
+                    and proj_out.shape == (rows, 32)
+                ):
+                    torch.mm(flat_bf16, hc_fn_kn_nd, out=proj_out)
+                    proj_bf16 = proj_out
+                else:
+                    proj_bf16 = torch.mm(flat_bf16, hc_fn_kn_nd)
+                return ext.mhc_sinkhorn_bf16_rstd(
+                    proj_bf16,
+                    rstd_in,
+                    hc_scale,
+                    hc_base,
+                    pre_out,
+                    post_out,
+                    comb_out,
+                    sinkhorn_iters=sinkhorn_iters,
+                    hc_eps=hc_eps,
+                )
+        if (
+            rstd_in is not None
+            and hc_fn_f32.shape[0] == 24
+            and hc_fn_f32.shape[1] == dim
+            and dim % 1024 == 0
+        ):
+            ext = get_ascend_ops_extension()
+            if ext is not None and ext.has_mhc_gemv_sinkhorn():
+                return ext.mhc_gemv_sinkhorn(
+                    flat_bf16,
+                    hc_fn_f32,
+                    rstd_in,
+                    hc_scale,
+                    hc_base,
+                    pre_out,
+                    post_out,
+                    comb_out,
+                    ws=_get_mhc_gemv_ws(x.device) if allow_split else None,
+                    sinkhorn_iters=sinkhorn_iters,
+                    hc_eps=hc_eps,
+                )
+            if ext is not None and hasattr(ext._lib, "xengine_launch_mhc_gemv_bf16_f32"):
+                proj_f32 = (
+                    proj_out
+                    if (
+                        proj_out is not None
+                        and proj_out.dtype == torch.float32
+                        and proj_out.shape == (rows, 24)
+                    )
+                    else torch.empty((rows, 24), dtype=torch.float32, device=x.device)
+                )
+                if rows <= 32:
+                    ext.mhc_gemv_bf16_f32(flat_bf16, hc_fn_f32, rstd_in, proj_f32)
+                else:
+                    proj_f32.copy_(
+                        torch.matmul(flat_bf16, hc_fn_f32.t()).float() * rstd_in[:, :1]
+                    )
+                return ext.mhc_sinkhorn(
+                    proj_f32,
+                    hc_scale,
+                    hc_base,
+                    pre_out,
+                    post_out,
+                    comb_out,
+                    sinkhorn_iters=sinkhorn_iters,
+                    hc_eps=hc_eps,
+                )
+        w_kn = hc_fn_f32 if hc_fn_f32.shape[0] == dim else hc_fn_f32.t()
+        if rstd_in is not None and int(w_kn.shape[1]) == 32:
+            ext = get_ascend_ops_extension()
+            if ext is not None:
+                # 2-kernel fused path: BF16 Cube GEMM ([rows, 4*H] @ [4*H, 32]) +
+                # Ascend C fused (BF16->FP32 * rstd + 20-iter Sinkhorn). Eliminates
+                # 80x vector_norm + rsqrt + .float() * rstd (560 kernel launches/step).
+                if proj_out is not None:
+                    torch.matmul(flat_bf16, w_kn, out=proj_out)
+                    proj_bf16 = proj_out
+                else:
+                    proj_bf16 = torch.matmul(flat_bf16, w_kn)
+                return ext.mhc_sinkhorn_bf16_rstd(
+                    proj_bf16,
+                    rstd_in,
+                    hc_scale,
+                    hc_base,
+                    pre_out,
+                    post_out,
+                    comb_out,
+                    sinkhorn_iters=sinkhorn_iters,
+                    hc_eps=hc_eps,
+                )
+        # Fallback path when rstd_in is not pre-computed
+        l2 = torch.linalg.vector_norm(
+            flat_bf16, dim=-1, keepdim=True, dtype=torch.float32
+        )
+        rstd = torch.rsqrt((l2 * l2) * (1.0 / float(dim)) + norm_eps)
+        proj = torch.matmul(flat_bf16, w_kn[:, :24]).float() * rstd
+    else:
+        flat = x.reshape(rows, -1).float()
+        rrms = torch.rsqrt((flat * flat).mean(dim=-1, keepdim=True) + norm_eps)
+        w_24 = hc_fn_f32[:, :24] if hc_fn_f32.shape[0] == flat.shape[1] else hc_fn_f32[:24].t()
+        proj = torch.matmul(flat, w_24) * rrms
+    if x.device.type == "npu":
+        ext = get_ascend_ops_extension()
+        if ext is not None:
+            return ext.mhc_sinkhorn(
+                proj,
+                hc_scale,
+                hc_base,
+                pre_out,
+                post_out,
+                comb_out,
+                sinkhorn_iters=sinkhorn_iters,
+                hc_eps=hc_eps,
+            )
+    # Split [rows, 24] -> pre [4], post [4], comb [16]
+    pre_raw = proj[:, :4] * hc_scale[0] + hc_base[:4]
+    post_raw = proj[:, 4:8] * hc_scale[1] + hc_base[4:8]
+    comb_raw = (proj[:, 8:24] * hc_scale[2] + hc_base[8:24]).reshape(rows, 4, 4)
+
+    pre_val = torch.sigmoid(pre_raw)
+    post_val = 2.0 * torch.sigmoid(post_raw)
+
+    # Exact Sinkhorn-Knopp in FP32
+    m = torch.exp(comb_raw - comb_raw.amax(dim=(-2, -1), keepdim=True))
+    for _ in range(sinkhorn_iters):
+        m = m / (m.sum(dim=-1, keepdim=True) + hc_eps)
+        m = m / (m.sum(dim=-2, keepdim=True) + hc_eps)
+
+    pre_out.copy_(pre_val)
+    post_out.copy_(post_val)
+    comb_out.copy_(m)
+    return pre_out, post_out, comb_out
+
+
+def mhc_pre_rmsnorm(
+    h_stream: torch.Tensor,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    normed_out: torch.Tensor,
+    norm_eps: float = 1.0e-20,
+    use_ascendc: bool = True,
+    rstd_out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Weighted sum across 4 mHC streams followed by RMSNorm (+ optional 4-stream L2 rstd)."""
+    if (
+        use_ascendc
+        and h_stream.device.type == "npu"
+        and h_stream.shape[1] == 4
+        and h_stream.shape[2] <= 5120
+        and h_stream.shape[2] % 64 == 0
+    ):
+        ext = get_ascend_ops_extension()
+        if ext is not None:
+            ext.mhc_pre_rmsnorm(
+                h_stream, pre_mix, norm_weight, normed_out, norm_eps, rstd_out=rstd_out
+            )
+            return normed_out
+    mixed = (h_stream.float() * pre_mix.unsqueeze(-1)).sum(dim=1).to(h_stream.dtype)
+    if rstd_out is not None:
+        flat = h_stream.reshape(h_stream.shape[0], -1).float()
+        rstd_out[:, 0] = torch.rsqrt((flat * flat).mean(dim=-1) + norm_eps)
+    return rmsnorm_bf16(mixed, norm_weight, eps=norm_eps, out=normed_out)
+
+
+def mhc_post(
+    sub_out: torch.Tensor,
+    h_in: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_mix: torch.Tensor,
+    *,
+    out: torch.Tensor,
+    use_ascendc: bool = True,
+) -> torch.Tensor:
+    """Fused 4-stream mHC residual update: `h_out = comb @ h_in + post * sub_out`."""
+    if use_ascendc and sub_out.device.type == "npu":
+        ext = get_ascend_ops_extension()
+        if ext is not None:
+            ext.mhc_post_add(sub_out, h_in, post_mix, comb_mix, out)
+            return out
+    comb_part = torch.bmm(comb_mix, h_in.float())
+    post_part = post_mix.unsqueeze(-1) * sub_out.float().unsqueeze(1)
+    out.copy_((comb_part + post_part).to(h_in.dtype))
+    return out
+
+
+def mhc_post_pre_rmsnorm(
+    sub_out: torch.Tensor,
+    h_in: torch.Tensor,
+    post_mix: torch.Tensor,
+    comb_mix: torch.Tensor,
+    pre_mix: torch.Tensor,
+    norm_weight: torch.Tensor,
+    *,
+    h_out: torch.Tensor,
+    normed_out: torch.Tensor | None = None,
+    norm_eps: float = 1.0e-20,
+    use_ascendc: bool = True,
+    rstd_out: torch.Tensor | None = None,
+    qx_out: torch.Tensor | None = None,
+    sx_out: torch.Tensor | None = None,
+    sub2_out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Fused mHC post-residual (+ optional sub2 add) + pre-mix + RMSNorm (+ rstd & INT8 quant)."""
+    if (
+        use_ascendc
+        and sub_out.device.type == "npu"
+        and sub_out.shape[0] >= 1
+        and h_in.shape[1] == 4
+        and h_in.shape[2] <= 5120
+        and h_in.shape[2] % 64 == 0
+    ):
+        ext = get_ascend_ops_extension()
+        if ext is not None:
+            use_q = (
+                qx_out is not None
+                and sx_out is not None
+                and ext.has_mhc_post_pre_rmsnorm_v2()
+            )
+            if normed_out is not None or use_q:
+                ext.mhc_post_pre_rmsnorm(
+                    sub_out,
+                    h_in,
+                    post_mix,
+                    comb_mix,
+                    pre_mix,
+                    norm_weight,
+                    h_out,
+                    normed_out,
+                    norm_eps,
+                    rstd_out=rstd_out,
+                    ws=_get_mhc_post_ws(sub_out.device),
+                    qx_out=qx_out if use_q else None,
+                    sx_out=sx_out if use_q else None,
+                    sub2_out=sub2_out,
+                )
+                if qx_out is not None and sx_out is not None and not use_q and normed_out is not None:
+                    import torch_npu
+
+                    q_tmp, s_tmp = torch_npu.npu_dynamic_quant(normed_out)
+                    qx_out.copy_(q_tmp)
+                    sx_out.copy_(s_tmp)
+                return h_out, normed_out
+    eff_norm_out = (
+        normed_out
+        if normed_out is not None
+        else torch.empty(
+            (sub_out.shape[0], h_in.shape[2]), dtype=sub_out.dtype, device=sub_out.device
+        )
+    )
+    eff_sub = (
+        sub_out
+        if sub2_out is None
+        else (
+            (sub_out.float() + sub2_out.float()).to(sub_out.dtype)
+            if use_ascendc
+            else (sub_out.float() + sub2_out.float())
+        )
+    )
+    mhc_post(eff_sub, h_in, post_mix, comb_mix, out=h_out, use_ascendc=use_ascendc)
+    mhc_pre_rmsnorm(
+        h_out,
+        pre_mix,
+        norm_weight,
+        normed_out=eff_norm_out,
+        norm_eps=norm_eps,
+        use_ascendc=use_ascendc,
+        rstd_out=rstd_out,
+    )
+    if qx_out is not None and sx_out is not None:
+        xf = eff_norm_out.float()
+        amax = xf.abs().amax(dim=-1, keepdim=True).clamp(min=1.0e-8)
+        sc = amax / 127.0
+        qx_out.copy_(torch.round(xf / sc).clamp(-127.0, 127.0).to(torch.int8))
+        sx_out.copy_(sc.squeeze(-1))
+    return h_out, normed_out
+
+
+# ---------------------------------------------------------------------------
+# Paged Sparse MLA Attention (`D=512`, shared `K=V` latent, `attn_sink`)
+# ---------------------------------------------------------------------------
+
+
+def _sparse_mla_eager_npu(
+    q: torch.Tensor,
+    kv_arena: torch.Tensor,
+    attn_sink: torch.Tensor,
+    topk_idxs: torch.Tensor,
+    *,
+    out: torch.Tensor,
+    sm_scale: float,
+    kv_gather_buf: torch.Tensor | None = None,
+    cos_sin: torch.Tensor | None = None,
+    positions_i32: torch.Tensor | None = None,
+    out_i8: torch.Tensor | None = None,
+    out_sc: torch.Tensor | None = None,
+    heads_per_group: int = 8,
+) -> tuple[torch.Tensor, bool]:
+    """Exact AI-Core-safe pure-torch_npu reference for paged sparse MLA (`D=512`)."""
+    rows, hq, dim = q.shape
+    max_topk = topk_idxs.shape[1]
+    kv_2d = kv_arena.view(-1, dim)
+
+    # Cap peak temporary KV gather memory during large eager prefills (e.g., rows=1024, K=640
+    # would otherwise allocate 671 MiB). Chunking rows by 256 caps peak gather to <= 160 MiB.
+    if q.device.type == "npu" and rows > 256 and rows * max_topk > 163840:
+        all_inv_done = True
+        for r0 in range(0, rows, 256):
+            r1 = min(rows, r0 + 256)
+            _, done_c = _sparse_mla_eager_npu(
+                q[r0:r1],
+                kv_arena,
+                attn_sink,
+                topk_idxs[r0:r1],
+                out=out[r0:r1],
+                sm_scale=sm_scale,
+                kv_gather_buf=kv_gather_buf,
+                cos_sin=cos_sin,
+                positions_i32=positions_i32[r0:r1] if positions_i32 is not None else None,
+                out_i8=out_i8[:, r0:r1, :] if out_i8 is not None else None,
+                out_sc=out_sc[:, r0:r1] if out_sc is not None else None,
+                heads_per_group=heads_per_group,
+            )
+            all_inv_done = all_inv_done and done_c
+        return out, all_inv_done
+
+    valid = topk_idxs >= 0
+    safe_idx = torch.where(valid, topk_idxs, torch.zeros_like(topk_idxs)).to(torch.int64)
+    if q.device.type == "npu":
+        import torch_npu
+
+        if hasattr(torch_npu, "npu_fused_infer_attention_score"):
+            flat_idx = safe_idx.reshape(-1)
+            total_k = rows * max_topk
+            if kv_gather_buf is not None and int(kv_gather_buf.shape[0]) >= total_k:
+                kv_flat = kv_gather_buf[:total_k]
+                torch.index_select(kv_2d, 0, flat_idx, out=kv_flat)
+            else:
+                kv_flat = kv_2d.index_select(0, flat_idx)
+            kv = kv_flat.view(rows, max_topk, 1, dim)
+            has_any = valid.any(dim=-1, keepdim=True)
+            mask_bool = ~valid
+            mask_bool[:, 0] = mask_bool[:, 0] & has_any.squeeze(-1)
+            attn_mask = mask_bool.view(rows, 1, 1, max_topk)
+            ao, lse = torch_npu.npu_fused_infer_attention_score(
+                q.unsqueeze(1),
+                kv,
+                kv,
+                atten_mask=attn_mask,
+                num_heads=hq,
+                num_key_value_heads=1,
+                input_layout="BSND",
+                scale=sm_scale,
+                softmax_lse_flag=True,
+            )
+            if cos_sin is not None and positions_i32 is not None and dim == 512 and hq <= 16:
+                ext = get_ascend_ops_extension()
+                if ext is not None:
+                    if (
+                        out_i8 is not None
+                        and out_sc is not None
+                        and 0 < heads_per_group <= 8
+                        and (hq % heads_per_group) == 0
+                        and ext.has_mla_sink_inv_rope_quant()
+                    ):
+                        ext.mla_sink_inv_rope_quant(
+                            ao,
+                            lse,
+                            attn_sink,
+                            has_any.squeeze(-1),
+                            cos_sin,
+                            positions_i32,
+                            out_i8,
+                            out_sc,
+                            num_rows=rows,
+                            num_heads=hq,
+                            width=1,
+                            heads_per_group=heads_per_group,
+                        )
+                        return out, True
+                    ext.mla_sink_inv_rope(
+                        ao,
+                        lse,
+                        attn_sink,
+                        has_any.squeeze(-1),
+                        cos_sin,
+                        positions_i32,
+                        out,
+                        width=1,
+                    )
+                    return out, True
+            lse_2d = lse.squeeze(-1).squeeze(-1).float()
+            sink_scale = torch.sigmoid(lse_2d - attn_sink.float().unsqueeze(0))
+            sink_scale = torch.where(has_any, sink_scale, torch.zeros_like(sink_scale))
+            out.copy_((ao.squeeze(1).float() * sink_scale.unsqueeze(-1)).to(q.dtype))
+            return out, False
+
+    # Gather [rows, max_topk, dim] BF16 and run QK^T & PV on 376 TFLOPS BF16 Cube
+    # while keeping softmax + attn_sink log-sum-exp in strict FP32.
+    kv = kv_2d.index_select(0, safe_idx.reshape(-1)).view(rows, max_topk, dim)
+
+    if q.device.type == "npu":
+        scores = torch.bmm(q, kv.transpose(1, 2)).float() * sm_scale
+    else:
+        scores = torch.bmm(q.float(), kv.float().transpose(1, 2)) * sm_scale
+    scores = scores.masked_fill(~valid.unsqueeze(1), -1.0e30)
+
+    # Exact attn_sink log-sum-exp normalization in FP32
+    sink = attn_sink.float().view(1, hq, 1)
+    m = torch.maximum(scores.amax(dim=-1, keepdim=True), sink)
+    probs = torch.exp(scores - m)
+    probs = torch.where(valid.unsqueeze(1), probs, torch.zeros_like(probs))
+    denom = probs.sum(dim=-1, keepdim=True) + torch.exp(sink - m)
+    probs = probs / denom.clamp(min=1.0e-30)
+
+    if q.device.type == "npu":
+        attn_out = torch.bmm(probs.to(q.dtype), kv)
+    else:
+        attn_out = torch.bmm(probs, kv.float()).to(q.dtype)
+    out.copy_(attn_out)
+    return out, False
+
+
+def _should_use_bmm_sink_softmax(
+    *,
+    num_seqs: int,
+    width: int,
+    hq: int,
+    k_seq: int,
+    want_quant: bool = False,
+    aiv_cores: int | None = None,
+) -> bool:
+    """Return True when BMM + AscendC `attn_sink_softmax_bf16` beats FIA on 910C."""
+    if hq > 16 or not (0 < k_seq <= 640):
+        return False
+    bwh = num_seqs * width * hq
+    if aiv_cores is not None and aiv_cores >= 48:
+        # Measured on 24-AIC / 48-AIV Ascend910_9392: BMM + attn_sink_softmax_bf16 beats
+        # FIA by 15-28 us/layer across verify b1..b32 (DP2/DP4) and 42-44 us/layer on w=256 prefill.
+        if width < 32:
+            return bwh * k_seq <= 550_000
+        return num_seqs <= 8 and bwh <= 16384
+    if width < 32:
+        # Measured on 40-AIV Ascend910_9362: BMM + attn_sink_softmax_bf16 beats FIA
+        # up through DP=4 verify:b16 (B=16, W=3, Hq=16, K=255 -> 195,840, -11 us/layer),
+        # while B>16 (DP=2 verify:b32 & draft:b32) is 13.5-18 us/layer faster on FIA.
+        return num_seqs <= 16 and bwh * k_seq <= 220_000
+    # Prefill crossover measured on 910C (where SWA+MLA k_seq is 255..383):
+    # - BF16 (`rope_inplace`, zero full-D quant overhead): BMM wins up to bwh <= 6144
+    #   (covers TP=8 prefill:b1..b6, saving 1.0-2.9 ms/step vs FIA; b8 routes to FIA).
+    # - W8A8 (`inv_rope_quant` vs `mla_sink_inv_rope_quant`): BMM+quant wins for bwh <= 4096
+    #   (TP=4 prefill:b1/b2 & mixed:*:p1, saving 2-5.7 ms/step), while b3/b4 (6144/8192)
+    #   route to FIA+quant (saving 7.9-15.1 ms/step).
+    return bwh <= (4096 if want_quant else 6144)
+
+
+def mix_seq_shared_mla_ws_bytes(
+    num_seqs: int, k_seq: int, *, n_aic: int | None = None
+) -> int:
+    """Minimum 512B-aligned workspace size in bytes for `dsv41_mix_seq_shared_mla`."""
+    k_pad = ((int(k_seq) + 63) // 64) * 64
+    if n_aic is None:
+        vec_cores = get_npu_vector_core_num()
+        n_aic = max(24, (vec_cores // 2) if vec_cores is not None else 24)
+    kv_nz_bytes = ((int(num_seqs) * k_pad * 512 * 2 + 511) // 512) * 512
+    scores_slot = ((64 * k_pad * 4 + 511) // 512) * 512
+    probs_slot = ((64 * k_pad * 2 + 511) // 512) * 512
+    return kv_nz_bytes + int(n_aic) * 2 * (scores_slot + probs_slot)
+
+
+def mix_sparse_prefill_mla_ws_bytes(
+    num_heads: int, k_topk: int, *, n_aic: int | None = None
+) -> int:
+    """Minimum 512B-aligned workspace size in bytes for `dsv41_mix_sparse_prefill_mla`."""
+    k_pad = ((int(k_topk) + 63) // 64) * 64
+    if n_aic is None:
+        vec_cores = get_npu_vector_core_num()
+        n_aic = max(24, (vec_cores // 2) if vec_cores is not None else 24)
+    kv_slot = ((k_pad * 512 * 2 + 511) // 512) * 512
+    mask_slot = (((k_pad * 2 + 16) * 4 + 511) // 512) * 512
+    scores_slot = ((int(num_heads) * k_pad * 4 + 511) // 512) * 512
+    probs_slot = ((int(num_heads) * k_pad * 2 + 511) // 512) * 512
+    return int(n_aic) * (3 * (kv_slot + mask_slot) + 2 * (scores_slot + probs_slot))
+
+
+def sparse_mla_seq_shared_npu(
+    q: torch.Tensor,
+    kv_arena: torch.Tensor,
+    attn_sink: torch.Tensor,
+    seq_slots_i32: torch.Tensor | None,
+    valid_3d: torch.Tensor,
+    *,
+    out: torch.Tensor,
+    sm_scale: float,
+    kv_gather_buf: torch.Tensor | None = None,
+    cos_sin: torch.Tensor | None = None,
+    positions_i32: torch.Tensor | None = None,
+    attn_mask_pre: torch.Tensor | None = None,
+    has_any_pre: torch.Tensor | None = None,
+    kv_seq_pre: torch.Tensor | None = None,
+    attn_mask_add_pre: torch.Tensor | None = None,
+    cos_step: torch.Tensor | None = None,
+    neg_sin_step: torch.Tensor | None = None,
+    out_i8: torch.Tensor | None = None,
+    out_sc: torch.Tensor | None = None,
+    heads_per_group: int = 8,
+    mix_ws_buf: torch.Tensor | None = None,
+    swa_rel_i32: torch.Tensor | None = None,
+    mla_slots_i32: torch.Tensor | None = None,
+    layer_swa_base: int = 0,
+    use_mix_mla: bool = False,
+) -> tuple[torch.Tensor, bool]:
+    """Sequence-shared paged sparse MLA for uniform speculative verify (`S_q = W > 1`).
+
+    When `use_mix_mla=True` and `mix_ws_buf` is provided (`K_seq <= 640`, `Hq <= 16`,
+    `D == 512`), dispatches the single-kernel `KERNEL_TYPE_MIX_AIC_1_2` fused
+    `dsv41_mix_seq_shared_mla` (KV gather + ND->NZ + QK Cube + vectorized attn_sink
+    softmax + PV Cube + fused InvRoPE). Otherwise falls back to staged BMM + AscendC
+    softmax or `npu_fused_infer_attention_score`.
+    """
+    import torch_npu
+
+    num_seqs = int(valid_3d.shape[0])
+    width = int(valid_3d.shape[1])
+    k_seq = int(valid_3d.shape[2])
+    rows, hq, dim = q.shape
+
+    ext = get_ascend_ops_extension()
+    want_quant = (
+        out_i8 is not None
+        and out_sc is not None
+        and cos_sin is not None
+        and positions_i32 is not None
+        and dim == 512
+        and hq <= 16
+        and 0 < heads_per_group <= 8
+        and (hq % heads_per_group) == 0
+        and ext is not None
+        and ext.has_mla_sink_inv_rope_quant()
+        and ext.has_inv_rope_quant()
+    )
+    if (
+        use_mix_mla
+        and mix_ws_buf is not None
+        and ext is not None
+        and ext.has_mix_seq_shared_mla()
+        and dim == 512
+        and 0 < hq <= 16
+        and 0 < k_seq <= 640
+        and q.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and kv_arena.dtype == torch.bfloat16
+        and valid_3d.dtype == torch.bool
+        and (int(mix_ws_buf.numel()) * int(mix_ws_buf.element_size()))
+        >= mix_seq_shared_mla_ws_bytes(num_seqs, k_seq)
+    ):
+        if swa_rel_i32 is not None:
+            kv_src = kv_arena
+            w_ext = int(swa_rel_i32.shape[-1])
+            c_mla = int(mla_slots_i32.shape[-1]) if mla_slots_i32 is not None else 0
+            swa_arg: torch.Tensor | None = swa_rel_i32
+            mla_arg: torch.Tensor | None = mla_slots_i32
+            swa_base_arg = int(layer_swa_base)
+        elif kv_seq_pre is not None:
+            kv_src = kv_seq_pre
+            w_ext = k_seq
+            c_mla = 0
+            swa_arg = None
+            mla_arg = None
+            swa_base_arg = 0
+        else:
+            assert seq_slots_i32 is not None
+            kv_src = kv_arena
+            w_ext = k_seq
+            c_mla = 0
+            swa_arg = seq_slots_i32
+            mla_arg = None
+            swa_base_arg = 0
+        fuse_rope = (not want_quant) and (cos_sin is not None) and (positions_i32 is not None)
+        ext.mix_seq_shared_mla(
+            q,
+            kv_src,
+            valid_3d,
+            attn_sink,
+            out,
+            mix_ws_buf,
+            num_seqs=num_seqs,
+            width=width,
+            num_heads=hq,
+            w_ext=w_ext,
+            c_mla=c_mla,
+            swa_rel_i32=swa_arg,
+            mla_slots_i32=mla_arg,
+            layer_swa_base=swa_base_arg,
+            sm_scale=sm_scale,
+            cos_sin_f32=cos_sin if fuse_rope else None,
+            positions_i32=positions_i32 if fuse_rope else None,
+        )
+        if want_quant and out_i8 is not None and out_sc is not None and cos_sin is not None and positions_i32 is not None:
+            ext.inv_rope_quant(
+                out, cos_sin, positions_i32, out_i8, out_sc, heads_per_group=heads_per_group
+            )
+            return out, True
+        if fuse_rope:
+            return out, True
+        if cos_step is not None and neg_sin_step is not None:
+            rot = torch_npu.npu_rotary_mul(
+                out[..., -64:].unsqueeze(0),
+                cos_step,
+                neg_sin_step,
+                rotary_mode="interleave",
+            ).squeeze(0)
+            out[..., -64:].copy_(rot)
+            return out, True
+        return out, False
+
+    if kv_seq_pre is not None:
+        kv_seq = kv_seq_pre
+    else:
+        assert seq_slots_i32 is not None
+        kv_2d = kv_arena.view(-1, dim)
+        flat_idx = seq_slots_i32.reshape(-1).to(torch.int64)
+        total_k = num_seqs * k_seq
+        if kv_gather_buf is not None and int(kv_gather_buf.shape[0]) >= total_k:
+            kv_flat = kv_gather_buf[:total_k]
+            torch.index_select(kv_2d, 0, flat_idx, out=kv_flat)
+        else:
+            kv_flat = kv_2d.index_select(0, flat_idx)
+        kv_seq = kv_flat.view(num_seqs, k_seq, 1, dim)
+    if (
+        ext is not None
+        and ext.has_attn_sink_softmax_bf16()
+        and dim == 512
+        and valid_3d.dtype == torch.bool
+        and _should_use_bmm_sink_softmax(
+            num_seqs=num_seqs,
+            width=width,
+            hq=hq,
+            k_seq=k_seq,
+            want_quant=want_quant,
+            aiv_cores=get_npu_vector_core_num(),
+        )
+    ):
+        kv_3d = kv_seq.squeeze(2)  # [B, K_seq, 512]
+        q_2 = q.view(num_seqs, width * hq, dim)
+        scores_bf16 = torch.bmm(q_2, kv_3d.transpose(1, 2))
+        ext.attn_sink_softmax_bf16(
+            scores_bf16,
+            valid_3d.contiguous(),
+            attn_sink.contiguous(),
+            scores_bf16,
+            bw=num_seqs * width,
+            num_heads=hq,
+            k_seq=k_seq,
+            sm_scale=sm_scale,
+        )
+        out_3d = out.view(num_seqs, width * hq, dim)
+        torch.bmm(scores_bf16, kv_3d, out=out_3d)
+        if want_quant and out_i8 is not None and out_sc is not None and cos_sin is not None and positions_i32 is not None:
+            ext.inv_rope_quant(
+                out, cos_sin, positions_i32, out_i8, out_sc, heads_per_group=heads_per_group
+            )
+            return out, True
+        if cos_sin is not None and positions_i32 is not None:
+            ext.rope_inplace(out, cos_sin, positions_i32, inverse=True)
+            return out, True
+        if cos_step is not None and neg_sin_step is not None:
+            rot = torch_npu.npu_rotary_mul(
+                out[..., -64:].unsqueeze(0),
+                cos_step,
+                neg_sin_step,
+                rotary_mode="interleave",
+            ).squeeze(0)
+            out[..., -64:].copy_(rot)
+            return out, True
+        return out, False
+
+    if (
+        (ext is None or not ext.has_attn_sink_softmax_bf16())
+        and width >= 32
+        and num_seqs <= 4
+        and k_seq <= 512
+        and dim == 512
+    ):
+        kv_3d = kv_seq.squeeze(2)  # [B, K_seq, 512]
+        q_2 = q.view(num_seqs, width * hq, dim)
+        scores = torch.bmm(q_2, kv_3d.transpose(1, 2)).view(num_seqs, width, hq, k_seq).float()
+        scores.mul_(sm_scale)
+        if attn_mask_add_pre is not None:
+            scores.add_(attn_mask_add_pre)
+        else:
+            scores.masked_fill_(~valid_3d.unsqueeze(2), -1.0e30)
+        sink = attn_sink.float().view(1, 1, hq, 1)
+        m = torch.maximum(scores.amax(dim=-1, keepdim=True), sink)
+        probs = torch.exp(scores - m)
+        denom = probs.sum(dim=-1, keepdim=True) + torch.exp(sink - m)
+        probs = probs / denom.clamp(min=1.0e-30)
+        attn_out = torch.bmm(probs.to(q.dtype).view(num_seqs, width * hq, k_seq), kv_3d)
+        out.copy_(attn_out.view(rows, hq, dim))
+        if cos_step is not None and neg_sin_step is not None:
+            rot = torch_npu.npu_rotary_mul(
+                out[..., -64:].unsqueeze(0),
+                cos_step,
+                neg_sin_step,
+                rotary_mode="interleave",
+            ).squeeze(0)
+            out[..., -64:].copy_(rot)
+            return out, True
+        if cos_sin is not None and positions_i32 is not None:
+            apply_rope_inplace(out, cos_sin, positions_i32, rope_dim=64, inverse=True)
+            return out, True
+        return out, False
+
+    if attn_mask_pre is not None and has_any_pre is not None:
+        has_any = has_any_pre
+        attn_mask = attn_mask_pre
+    else:
+        has_any = valid_3d.any(dim=-1)  # [B, W]
+        mask_bool = ~valid_3d  # [B, W, K_seq]
+        mask_bool[:, :, 0] = mask_bool[:, :, 0] & has_any
+        attn_mask = mask_bool.unsqueeze(1)  # [B, 1, W, K_seq]
+
+    ao_seq, lse_seq = torch_npu.npu_fused_infer_attention_score(
+        q.view(num_seqs, width, hq, dim),
+        kv_seq,
+        kv_seq,
+        atten_mask=attn_mask,
+        num_heads=hq,
+        num_key_value_heads=1,
+        input_layout="BSND",
+        scale=sm_scale,
+        softmax_lse_flag=True,
+    )
+    if cos_sin is not None and positions_i32 is not None and dim == 512 and hq <= 16:
+        if ext is not None:
+            if want_quant and out_i8 is not None and out_sc is not None:
+                ext.mla_sink_inv_rope_quant(
+                    ao_seq,
+                    lse_seq,
+                    attn_sink,
+                    has_any.reshape(rows),
+                    cos_sin,
+                    positions_i32,
+                    out_i8,
+                    out_sc,
+                    num_rows=rows,
+                    num_heads=hq,
+                    width=width,
+                    heads_per_group=heads_per_group,
+                )
+                return out, True
+            ext.mla_sink_inv_rope(
+                ao_seq,
+                lse_seq,
+                attn_sink,
+                has_any.reshape(rows),
+                cos_sin,
+                positions_i32,
+                out,
+                width=width,
+            )
+            return out, True
+    lse_2d = lse_seq.squeeze(-1).transpose(1, 2).reshape(rows, hq).float()
+    sink_scale = torch.sigmoid(lse_2d - attn_sink.float().unsqueeze(0))
+    sink_scale = torch.where(
+        has_any.reshape(rows, 1), sink_scale, torch.zeros_like(sink_scale)
+    )
+    out.copy_(
+        (ao_seq.reshape(rows, hq, dim).float() * sink_scale.unsqueeze(-1)).to(q.dtype)
+    )
+    return out, False
+
+
+def sparse_mla_forward(
+    q: torch.Tensor,
+    kv_arena: torch.Tensor,
+    attn_sink: torch.Tensor,
+    topk_idxs: torch.Tensor,
+    *,
+    out: torch.Tensor,
+    sm_scale: float,
+    part_o: torch.Tensor | None = None,
+    part_m: torch.Tensor | None = None,
+    part_l: torch.Tensor | None = None,
+    backend: str = "auto",
+    kv_gather_buf: torch.Tensor | None = None,
+    cos_sin: torch.Tensor | None = None,
+    positions_i32: torch.Tensor | None = None,
+    out_i8: torch.Tensor | None = None,
+    out_sc: torch.Tensor | None = None,
+    heads_per_group: int = 8,
+    mix_ws_buf: torch.Tensor | None = None,
+    use_mix_sparse: bool = False,
+) -> torch.Tensor | tuple[torch.Tensor, bool]:
+    """Paged sparse MLA (`q: [M, Hq, 512]`, `kv_arena: [S, 1, 512]`, `topk_idxs: [M, K]`).
+
+    When `use_mix_sparse=True` and `mix_ws_buf` is provided (`0 < Hq <= 64`, `0 < K <= 640`,
+    `D == 512`, BF16), dispatches the single-kernel `KERNEL_TYPE_MIX_AIC_1_2` persistent
+    3-slot KV ring `dsv41_mix_sparse_prefill_mla`. Otherwise falls back to FIA or AIV AscendC.
+    """
+    rows, hq, dim = q.shape
+    max_topk = int(topk_idxs.shape[1])
+    if (
+        use_mix_sparse
+        and mix_ws_buf is not None
+        and q.device.type == "npu"
+        and backend == "auto"
+        and dim == 512
+        and 0 < hq <= 64
+        and 0 < max_topk <= 640
+        and q.dtype == torch.bfloat16
+        and out.dtype == torch.bfloat16
+        and kv_arena.dtype == torch.bfloat16
+    ):
+        ext_mix = get_ascend_ops_extension()
+        if (
+            ext_mix is not None
+            and ext_mix.has_mix_sparse_prefill_mla()
+            and (int(mix_ws_buf.numel()) * int(mix_ws_buf.element_size()))
+            >= mix_sparse_prefill_mla_ws_bytes(hq, max_topk)
+        ):
+            want_quant = (
+                out_i8 is not None
+                and out_sc is not None
+                and cos_sin is not None
+                and positions_i32 is not None
+                and hq <= 16
+                and 0 < heads_per_group <= 8
+                and (hq % heads_per_group) == 0
+                and ext_mix.has_inv_rope_quant()
+            )
+            fuse_rope = (not want_quant) and (cos_sin is not None) and (positions_i32 is not None)
+            ext_mix.mix_sparse_prefill_mla(
+                q,
+                kv_arena,
+                topk_idxs,
+                attn_sink,
+                out,
+                mix_ws_buf,
+                sm_scale=sm_scale,
+                cos_sin_f32=cos_sin if fuse_rope else None,
+                positions_i32=positions_i32 if fuse_rope else None,
+            )
+            if want_quant and out_i8 is not None and out_sc is not None and cos_sin is not None and positions_i32 is not None:
+                ext_mix.inv_rope_quant(
+                    out, cos_sin, positions_i32, out_i8, out_sc, heads_per_group=heads_per_group
+                )
+                return out, True
+            if cos_sin is not None and positions_i32 is not None:
+                return out, fuse_rope
+            return out
+
+    # Cube FIA (`npu_fused_infer_attention_score`) is 2.9ms across 40 layers even at B=1
+    # (vs 19-57ms for AIV vector AscendC kernel), so default `auto` uses FIA for all batch sizes.
+    use_ascendc = q.device.type == "npu" and backend == "ascendc"
+    ext = get_ascend_ops_extension() if use_ascendc else None
+    if ext is None:
+        res_out, inv_done = _sparse_mla_eager_npu(
+            q,
+            kv_arena,
+            attn_sink,
+            topk_idxs,
+            out=out,
+            sm_scale=sm_scale,
+            kv_gather_buf=kv_gather_buf,
+            cos_sin=cos_sin,
+            positions_i32=positions_i32,
+            out_i8=out_i8,
+            out_sc=out_sc,
+            heads_per_group=heads_per_group,
+        )
+        if cos_sin is not None and positions_i32 is not None:
+            return res_out, inv_done
+        return res_out
+
+    kv_2d = kv_arena.view(-1, 512)
+    idx_i32 = topk_idxs.to(torch.int32) if topk_idxs.dtype != torch.int32 else topk_idxs
+
+    # Choose 48-core Split-K for low-batch decode with large K
+    use_splitk = (
+        rows <= 16
+        and max_topk >= 128
+        and part_o is not None
+        and part_m is not None
+        and part_l is not None
+    )
+    if use_splitk:
+        num_splits = min(48 // max(rows, 1), max_topk // 8, 48)
+        num_splits = max(num_splits, 1)
+    else:
+        num_splits = 1
+
+    if hq <= 8:
+        if use_splitk and num_splits > 1:
+            ext.sparse_mla_splitk(
+                q, kv_2d, attn_sink, idx_i32, part_o, part_m, part_l, out, num_splits, sm_scale
+            )
+        else:
+            ext.sparse_mla_fwd(q, kv_2d, attn_sink, idx_i32, out, sm_scale)
+        return out
+
+    # Support world_size < 8 (e.g., world_size=1 -> Hq=64) by slicing 8 heads per launch.
+    for h0 in range(0, hq, 8):
+        h1 = min(h0 + 8, hq)
+        q_sl = q[:, h0:h1, :].contiguous()
+        sink_sl = attn_sink[h0:h1].contiguous()
+        o_sl = torch.empty_like(q_sl)
+        if use_splitk and num_splits > 1:
+            ext.sparse_mla_splitk(
+                q_sl,
+                kv_2d,
+                sink_sl,
+                idx_i32,
+                part_o,
+                part_m,
+                part_l,
+                o_sl,
+                num_splits,
+                sm_scale,
+            )
+        else:
+            ext.sparse_mla_fwd(q_sl, kv_2d, sink_sl, idx_i32, o_sl, sm_scale)
+        out[:, h0:h1, :].copy_(o_sl)
+    return out
+
+
+# ---------------------------------------------------------------------------
+# MXFP4 (E2M1 + UE8M0) On-Device Dequantization & Sparse MoE
+# ---------------------------------------------------------------------------
+
+
+def dequant_mxfp4_to_bf16(
+    packed_u8: torch.Tensor,
+    scale_u8: torch.Tensor,
+) -> torch.Tensor:
+    """Dequantize MXFP4 `[..., K//2]` uint8 + UE8M0 `[..., K//32]` uint8 -> `[..., K]` BF16."""
+    lut = _get_e2m1_lut(packed_u8.device)
+    s_lut = _get_ue8m0_lut(packed_u8.device)
+    lo = (packed_u8 & 0x0F).to(torch.int64)
+    hi = ((packed_u8 >> 4) & 0x0F).to(torch.int64)
+    # Interleave even/odd elements along last dim -> [..., K]
+    vals = torch.stack((lut[lo], lut[hi]), dim=-1).flatten(-2)
+    # UE8M0 scale: 2^(scale - 127) applied per group of 32 via LUT
+    exp_f32 = s_lut[scale_u8.to(torch.int64)]
+    out = vals.view(*scale_u8.shape, 32) * exp_f32.unsqueeze(-1)
+    return out.flatten(-2).to(torch.bfloat16)
+
+
+# ---------------------------------------------------------------------------
+# Stateless Engram V2 4-Gram Lookup + E4M3FN/UE8M0 Dequant & Gated Residual
+# ---------------------------------------------------------------------------
+
+
+def engram_lookup_dequant_npu(
+    token_ids: torch.Tensor,
+    prev_window: torch.Tensor,
+    row_seq_ids: torch.Tensor,
+    row_rel_pos: torch.Tensor,
+    token_map: torch.Tensor,
+    multipliers: torch.Tensor,
+    primes: torch.Tensor,
+    offsets: torch.Tensor,
+    weight_fp8: torch.Tensor,
+    scale_u8: torch.Tensor,
+    *,
+    vocab_start_idx: int,
+    vocab_end_idx: int,
+    pad_compressed_id: int,
+    out: torch.Tensor,
+    code_is_int8: bool = False,
+) -> torch.Tensor:
+    """Exact stateless Engram V2 4-gram lookup + E4M3FN/int8_sym + UE8M0 dequant -> `[rows, 6144]`.
+
+    Uses fused Ascend C `dsv41_engram_lookup_dequant` on NPU (short-circuiting out-of-shard
+    misses with zero HBM reads) with a vectorized PyTorch fallback for CPU/reference tests.
+    """
+    rows = token_ids.shape[0]
+    device = token_ids.device
+    if (
+        device.type == "npu"
+        and out.dtype == torch.bfloat16
+        and out.shape == (rows, 6144)
+        and out.is_contiguous()
+        and weight_fp8.dtype == torch.uint8
+        and scale_u8.dtype == torch.uint8
+        and weight_fp8.ndim == 2
+        and weight_fp8.shape[1] == 256
+        and scale_u8.ndim == 2
+        and scale_u8.shape[1] == 8
+        and weight_fp8.is_contiguous()
+        and scale_u8.is_contiguous()
+    ):
+        ext = get_ascend_ops_extension()
+        if ext is not None and ext.has_engram_lookup_dequant():
+            tok_i32 = (
+                token_ids
+                if token_ids.dtype == torch.int32 and token_ids.is_contiguous()
+                else token_ids.to(torch.int32).contiguous()
+            )
+            prev_i32 = (
+                prev_window
+                if prev_window.dtype == torch.int32 and prev_window.is_contiguous()
+                else prev_window.to(torch.int32).contiguous()
+            )
+            seq_i64 = (
+                row_seq_ids
+                if row_seq_ids.dtype == torch.int64 and row_seq_ids.is_contiguous()
+                else row_seq_ids.to(torch.int64).contiguous()
+            )
+            rel_i64 = (
+                row_rel_pos
+                if row_rel_pos.dtype == torch.int64 and row_rel_pos.is_contiguous()
+                else row_rel_pos.to(torch.int64).contiguous()
+            )
+            tmap_i64 = (
+                token_map
+                if token_map.dtype == torch.int64 and token_map.is_contiguous()
+                else token_map.to(torch.int64).contiguous()
+            )
+            mult_i64 = (
+                multipliers
+                if multipliers.dtype == torch.int64 and multipliers.is_contiguous()
+                else multipliers.to(torch.int64).contiguous()
+            )
+            primes_i64 = (
+                primes
+                if primes.dtype == torch.int64 and primes.is_contiguous()
+                else primes.to(torch.int64).contiguous()
+            )
+            offs_i64 = (
+                offsets
+                if offsets.dtype == torch.int64 and offsets.is_contiguous()
+                else offsets.to(torch.int64).contiguous()
+            )
+            code_lut = _get_int8_lut(device) if code_is_int8 else _get_e4m3_lut(device)
+            scale_lut = _get_ue8m0_lut(device)
+            return ext.engram_lookup_dequant(
+                tok_i32,
+                prev_i32,
+                seq_i64,
+                rel_i64,
+                tmap_i64,
+                mult_i64,
+                primes_i64,
+                offs_i64,
+                weight_fp8,
+                scale_u8,
+                code_lut,
+                scale_lut,
+                out,
+                vocab_start_idx=vocab_start_idx,
+                vocab_end_idx=vocab_end_idx,
+                pad_compressed_id=pad_compressed_id,
+            )
+    row_idx = torch.arange(rows, dtype=torch.int64, device=device)
+
+    # Gather 4-gram [shift=0, 1, 2, 3] from token_ids and prev_window[seq_idx, 0..2]
+    comp_toks: list[torch.Tensor] = []
+    blocked = torch.zeros(rows, dtype=torch.bool, device=device)
+    pad_t = torch.full((rows,), int(pad_compressed_id), dtype=torch.int64, device=device)
+    max_tok_id = int(token_map.shape[0]) - 1
+
+    for shift in range(4):
+        rel_s = row_rel_pos - shift
+        in_step = rel_s >= 0
+        step_src = token_ids[(row_idx - shift).clamp(min=0)].to(torch.int64)
+        win_idx = (3 + rel_s).clamp(0, 2)
+        win_valid = (3 + rel_s) >= 0
+        win_src = prev_window[row_seq_ids, win_idx].to(torch.int64)
+        raw_tok = torch.where(
+            in_step,
+            step_src,
+            torch.where(win_valid, win_src, torch.full_like(step_src, -1)),
+        )
+        valid_tok = (raw_tok >= 0) & (raw_tok <= max_tok_id)
+        safe_tok = raw_tok.clamp(0, max_tok_id)
+        mapped = token_map.index_select(0, safe_tok)
+        src = torch.where(valid_tok, mapped, torch.full_like(mapped, -1))
+        blocked = blocked | (src < 0)
+        comp_toks.append(torch.where(blocked, pad_t, src))
+
+    # Rolling XOR 4-gram hash across 3 n-gram sizes x 8 heads = 24 columns
+    rolling = comp_toks[0] * multipliers[0]
+    hash_cols: list[torch.Tensor] = []
+    for ng in range(1, 4):
+        prod = comp_toks[ng] * multipliers[ng]
+        rolling = torch.bitwise_xor(rolling, prod)
+        r_pos = rolling & 0x7FFFFFFFFFFFFFFF
+        col_lo = (ng - 1) * 8
+        p_sl = primes[col_lo : col_lo + 8].unsqueeze(0)
+        o_sl = offsets[col_lo : col_lo + 8].unsqueeze(0)
+        hash_cols.append(torch.remainder(r_pos.unsqueeze(1), p_sl) + o_sl)
+    hashes = torch.cat(hash_cols, dim=1)  # [rows, 24] int64
+
+    in_range = (hashes >= vocab_start_idx) & (hashes < vocab_end_idx)
+    local_vocab = max(1, int(weight_fp8.shape[0]))
+    local_r = (hashes - vocab_start_idx).clamp(0, local_vocab - 1).reshape(-1)
+
+    w_u8 = weight_fp8.index_select(0, local_r)  # [rows * 24, 256]
+    s_u8 = scale_u8.index_select(0, local_r)  # [rows * 24, 8]
+    code_bf16 = (
+        _get_int8_lut(device).to(torch.bfloat16)
+        if code_is_int8
+        else _get_e4m3_lut(device).to(torch.bfloat16)
+    )
+    ue8m0_bf16 = _get_ue8m0_lut(device).to(torch.bfloat16)
+    w_b = code_bf16.index_select(0, w_u8.reshape(-1).to(torch.int64)).view(rows, 24, 8, 32)
+    s_b = ue8m0_bf16.index_select(0, s_u8.reshape(-1).to(torch.int64)).view(rows, 24, 8, 1)
+    mask_b = in_range.to(torch.bfloat16).view(rows, 24, 1, 1)
+    out.copy_((w_b * s_b * mask_b).reshape(rows, 6144))
+    return out
+
+
+def engram_gated_residual_npu(
+    h_stream: torch.Tensor,
+    kv_proj: torch.Tensor,
+    qk_prod_f32: torch.Tensor,
+    *,
+    norm_eps: float = 1.0e-20,
+    rotation_block_f32: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """In-place Engram V2 gated residual update on 4-stream `h_stream` (`[rows, 4, H]`)."""
+    rows, _hc, hidden = h_stream.shape
+    if (
+        h_stream.device.type == "npu"
+        and h_stream.dtype == torch.bfloat16
+        and kv_proj.dtype == torch.bfloat16
+        and qk_prod_f32.dtype == torch.float32
+        and h_stream.ndim == 3
+        and h_stream.shape[1] == 4
+        and hidden <= 5120
+        and hidden % 64 == 0
+        and kv_proj.shape == (rows, 5 * hidden)
+        and qk_prod_f32.shape == (4, hidden)
+        and h_stream.is_contiguous()
+        and (
+            rotation_block_f32 is None
+            or (
+                rotation_block_f32.ndim == 2
+                and rotation_block_f32.shape[0] == rotation_block_f32.shape[1]
+                and rotation_block_f32.shape[0] > 0
+                and hidden % int(rotation_block_f32.shape[0]) == 0
+            )
+        )
+    ):
+        ext = get_ascend_ops_extension()
+        if ext is not None and ext.has_engram_gated_residual():
+            kv_c = kv_proj if kv_proj.is_contiguous() else kv_proj.contiguous()
+            qk_c = qk_prod_f32 if qk_prod_f32.is_contiguous() else qk_prod_f32.contiguous()
+            h_orig_bf16: torch.Tensor | None = None
+            if rotation_block_f32 is not None:
+                bsz = int(rotation_block_f32.shape[0])
+                rot_t_bf16 = _get_rot_t_bf16(rotation_block_f32)
+                h_orig_bf16 = torch.mm(h_stream.view(-1, bsz), rot_t_bf16).view_as(h_stream)
+            return ext.engram_gated_residual(
+                h_stream,
+                h_orig_bf16,
+                kv_c,
+                qk_c,
+                norm_eps=norm_eps,
+            )
+    key_f32 = kv_proj[:, : 4 * hidden].float().view(rows, 4, hidden)
+    val_f32 = kv_proj[:, 4 * hidden :].float().unsqueeze(1)
+    h_f32 = h_stream.float()
+    orig_f32 = h_f32
+    if rotation_block_f32 is not None:
+        bsz = int(rotation_block_f32.shape[0])
+        orig_f32 = (orig_f32.unflatten(-1, (-1, bsz)) @ rotation_block_f32.t()).flatten(-2)
+    rstd = torch.rsqrt(orig_f32.square().mean(-1) + norm_eps) * torch.rsqrt(
+        key_f32.square().mean(-1) + norm_eps
+    )
+    dot = (
+        (orig_f32 * qk_prod_f32.unsqueeze(0) * key_f32).sum(-1)
+        * rstd
+        * (float(hidden) ** -0.5)
+    )
+    sign = torch.where(dot >= 0.0, torch.ones_like(dot), -torch.ones_like(dot))
+    gate = torch.sigmoid(sign * dot.abs().clamp_min(1.0e-6).sqrt())
+    h_stream.copy_((h_f32 + gate.unsqueeze(-1) * val_f32).to(h_stream.dtype))
+    return h_stream
+
+
+def dsv41_router_topk(
+    x_norm: torch.Tensor,
+    gate_weight_f32: torch.Tensor,
+    gate_bias_f32: torch.Tensor,
+    *,
+    top_k: int,
+    route_scale: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """DeepSeek-V4.1-Flash MoE router (`sqrt(softplus(logits))` + bias-corrected top-k, FP32)."""
+    if x_norm.device.type == "npu":
+        gw_bf16 = (
+            gate_weight_f32
+            if gate_weight_f32.dtype == torch.bfloat16
+            else gate_weight_f32.to(torch.bfloat16)
+        )
+        logits_bf16 = (
+            dense_bf16_gemm(x_norm, gw_bf16)
+            if gw_bf16.shape[0] == x_norm.shape[1]
+            else dense_bf16_gemm(x_norm, gw_bf16.t())
+        )
+        num_e = int(logits_bf16.shape[1])
+        if num_e % 64 == 0 and num_e <= 512 and top_k <= 16:
+            ext = get_ascend_ops_extension()
+            if ext is not None and hasattr(ext._lib, "xengine_launch_router_topk_bf16"):
+                topk_w = torch.empty(
+                    (logits_bf16.shape[0], top_k),
+                    dtype=torch.float32,
+                    device=x_norm.device,
+                )
+                topk_ids = torch.empty(
+                    (logits_bf16.shape[0], top_k),
+                    dtype=torch.int32,
+                    device=x_norm.device,
+                )
+                return ext.router_topk_bf16(
+                    logits_bf16,
+                    gate_bias_f32,
+                    topk_w,
+                    topk_ids,
+                    route_scale=route_scale,
+                )
+        logits = logits_bf16.float()
+    else:
+        logits = torch.matmul(x_norm.float(), gate_weight_f32.t())
+    scores = torch.sqrt(F.softplus(logits, beta=1.0, threshold=20.0))
+    biased = scores + gate_bias_f32.unsqueeze(0)
+    _, topk_ids = torch.topk(biased, k=top_k, dim=-1, largest=True, sorted=False)
+    topk_w = torch.gather(scores, 1, topk_ids)
+    topk_w = (topk_w / topk_w.sum(dim=-1, keepdim=True).clamp(min=1.0e-20)) * route_scale
+    return topk_w, topk_ids.to(torch.int32)
+
+
+def dsv41_swiglu_limited(
+    gate_up: torch.Tensor,
+    *,
+    swiglu_limit: float = 10.0,
+    no_aclnn: bool | None = None,
+) -> torch.Tensor:
+    """SwiGLU with DeepSeek-V4.1 clamping (`gate <= limit`, `-limit <= up <= limit`)."""
+    use_standalone = _ASCEND_NO_ACLNN if no_aclnn is None else bool(no_aclnn)
+    if gate_up.device.type == "npu":
+        if use_standalone and gate_up.dtype == torch.bfloat16:
+            ext = get_ascend_ops_extension()
+            if ext is not None and ext.has_swiglu_limited_bf16():
+                gu_c = gate_up if gate_up.is_contiguous() else gate_up.contiguous()
+                out_shape = (*gu_c.shape[:-1], int(gu_c.shape[-1]) // 2)
+                out = torch.empty(out_shape, dtype=torch.bfloat16, device=gu_c.device)
+                return ext.swiglu_limited_bf16(gu_c, out, limit=float(swiglu_limit))
+        if swiglu_limit > 0.0:
+            import torch_npu
+
+            if hasattr(torch_npu, "npu_clipped_swiglu"):
+                return torch_npu.npu_clipped_swiglu(
+                    gate_up,
+                    dim=-1,
+                    alpha=1.0,
+                    limit=float(swiglu_limit),
+                    bias=0.0,
+                    interleaved=False,
+                )
+    gate, up = gate_up.chunk(2, dim=-1)
+    if swiglu_limit > 0.0:
+        gate = gate.clamp(max=swiglu_limit)
+        up = up.clamp(min=-swiglu_limit, max=swiglu_limit)
+    return F.silu(gate) * up
+
+
+def dsv41_moe_forward(
+    x_norm: torch.Tensor,
+    *,
+    gate_weight_f32: torch.Tensor,
+    gate_bias_f32: torch.Tensor,
+    shared_w13_bf16: torch.Tensor,
+    shared_w2_bf16: torch.Tensor,
+    experts_w13_bf16: torch.Tensor | None,
+    experts_w2_bf16: torch.Tensor | None,
+    experts_w13_packed: torch.Tensor | None = None,
+    experts_w13_scale: torch.Tensor | None = None,
+    experts_w2_packed: torch.Tensor | None = None,
+    experts_w2_scale: torch.Tensor | None = None,
+    experts_w13_i8: torch.Tensor | None = None,
+    experts_w13_i8_scale: torch.Tensor | None = None,
+    experts_w13_i8_scale_f32: torch.Tensor | None = None,
+    experts_w13_i8_offset: torch.Tensor | None = None,
+    experts_w2_i8: torch.Tensor | None = None,
+    experts_w2_i8_scale: torch.Tensor | None = None,
+    experts_w2_i8_offset: torch.Tensor | None = None,
+    top_k: int,
+    route_scale: float,
+    swiglu_limit: float = 10.0,
+    out: torch.Tensor,
+    moe_backend: str = "auto",
+    expert_start_id: int = 0,
+    expert_end_id: int = 0,
+    run_shared: bool = True,
+    y_pad_buf: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Sparse MoE forward on Ascend 910C (shared expert + routed experts).
+
+    Zero `.item()` / `.cpu()` / AiCPU fallback; fully NPUGraph-capturable!
+    Uses `torch_npu.npu_grouped_matmul` when `experts_w13_bf16` is resident in HBM
+    (EP=8/16 or BF16 mode), or gathers active MXFP4 experts on-device when packed.
+    """
+    rows, hidden = x_norm.shape
+    topk_w, topk_ids = dsv41_router_topk(
+        x_norm,
+        gate_weight_f32,
+        gate_bias_f32,
+        top_k=top_k,
+        route_scale=route_scale,
+    )
+
+    # Shared expert (dense Cube GEMM; on EP > 1 only ep_rank == 0 adds it once)
+    if run_shared:
+        shared_gu = (
+            torch.mm(x_norm, shared_w13_bf16)
+            if shared_w13_bf16.shape[0] == hidden
+            else torch.matmul(x_norm, shared_w13_bf16.t())
+        )
+        shared_inter = dsv41_swiglu_limited(shared_gu, swiglu_limit=swiglu_limit)
+        acc = (
+            torch.mm(shared_inter, shared_w2_bf16)
+            if shared_w2_bf16.shape[1] == hidden
+            else torch.matmul(shared_inter, shared_w2_bf16.t())
+        ).float()
+    else:
+        acc = torch.zeros((rows, hidden), dtype=torch.float32, device=x_norm.device)
+
+    use_ep_slice = expert_end_id > expert_start_id
+    if use_ep_slice:
+        local_mask = (topk_ids >= expert_start_id) & (topk_ids < expert_end_id)
+        local_topk_ids = torch.where(
+            local_mask, topk_ids - expert_start_id, torch.full_like(topk_ids, -1)
+        )
+        local_topk_w = torch.where(local_mask, topk_w, torch.zeros_like(topk_w))
+    else:
+        local_mask = None
+        local_topk_ids = topk_ids
+        local_topk_w = topk_w
+
+    # Fast path 0: Native CANN W8A16 Hardware Cube npu_grouped_matmul (16-die EP=16 / EP=2!)
+    # Uses npu_moe_init_routing_v2(active_expert_range=[lo, hi]) + W8A16 Cube GMM + safe unpermute.
+    if (
+        experts_w13_i8 is not None
+        and experts_w13_i8_scale is not None
+        and experts_w13_i8_offset is not None
+        and experts_w2_i8 is not None
+        and experts_w2_i8_scale is not None
+        and experts_w2_i8_offset is not None
+        and x_norm.device.type == "npu"
+    ):
+        import torch_npu
+
+        n_total_exp = int(gate_bias_f32.shape[0])
+        ep_lo = int(expert_start_id) if use_ep_slice else 0
+        ep_hi = int(expert_end_id) if use_ep_slice else n_total_exp
+        # Use W8A8 dynamic per-token quant INT8 Cube GMM for all rows >= 4:
+        # beats W8A16 at every batch size >= 4 (e.g. 9.90->6.13ms at rows=4,
+        # 33.69->28.60ms at rows=32) and avoids the CANN 9.0.1 W8A16 6x perf cliff
+        # at active_num >= 2048. Fused quant_mode=1 in npu_moe_init_routing_v2
+        # eliminates the separate input npu_dynamic_quant kernel (cos_sim=0.99999).
+        use_w8a8 = (
+            rows >= 4 or experts_w13_i8_scale_f32 is not None
+        ) and hasattr(torch_npu, "npu_dynamic_quant")
+        if use_w8a8:
+            x_i8, expanded_row_idx, group_list, x_sc = torch_npu.npu_moe_init_routing_v2(
+                x_norm,
+                topk_ids,
+                active_num=rows * top_k,
+                expert_capacity=0,
+                expert_num=n_total_exp,
+                drop_pad_mode=0,
+                expert_tokens_num_type=0,
+                expert_tokens_num_flag=True,
+                active_expert_range=[ep_lo, ep_hi],
+                quant_mode=1,
+                row_idx_type=0,
+            )
+            if (
+                experts_w13_i8_scale_f32 is not None
+                and hasattr(torch_npu, "npu_grouped_matmul_swiglu_quant")
+            ):
+                inter_i8, inter_sc, _ = torch_npu.npu_grouped_matmul_swiglu_quant(
+                    x_i8,
+                    experts_w13_i8,
+                    group_list,
+                    experts_w13_i8_scale_f32,
+                    x_sc,
+                )
+            else:
+                gu = torch_npu.npu_grouped_matmul(
+                    [x_i8],
+                    [experts_w13_i8],
+                    scale=[experts_w13_i8_scale],
+                    per_token_scale=[x_sc],
+                    group_list=group_list,
+                    split_item=3,
+                    group_type=0,
+                    group_list_type=0,
+                    output_dtype=x_norm.dtype,
+                )[0]
+                inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit)
+                inter_i8, inter_sc = torch_npu.npu_dynamic_quant(inter)
+            y_sorted = torch_npu.npu_grouped_matmul(
+                [inter_i8],
+                [experts_w2_i8],
+                scale=[experts_w2_i8_scale],
+                per_token_scale=[inter_sc],
+                group_list=group_list,
+                split_item=3,
+                group_type=0,
+                group_list_type=0,
+                output_dtype=x_norm.dtype,
+            )[0]
+        else:
+            expanded_x, expanded_row_idx, group_list, _ = torch_npu.npu_moe_init_routing_v2(
+                x_norm,
+                topk_ids,
+                active_num=rows * top_k,
+                expert_capacity=0,
+                expert_num=n_total_exp,
+                drop_pad_mode=0,
+                expert_tokens_num_type=0,
+                expert_tokens_num_flag=True,
+                active_expert_range=[ep_lo, ep_hi],
+                quant_mode=-1,
+                row_idx_type=0,
+            )
+            gu = torch_npu.npu_grouped_matmul(
+                [expanded_x],
+                [experts_w13_i8],
+                antiquant_scale=[experts_w13_i8_scale],
+                antiquant_offset=[experts_w13_i8_offset],
+                group_list=group_list,
+                split_item=3,
+                group_type=0,
+                group_list_type=0,
+            )[0]
+            inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit)
+            y_sorted = torch_npu.npu_grouped_matmul(
+                [inter],
+                [experts_w2_i8],
+                antiquant_scale=[experts_w2_i8_scale],
+                antiquant_offset=[experts_w2_i8_offset],
+                group_list=group_list,
+                split_item=3,
+                group_type=0,
+                group_list_type=0,
+            )[0]
+        if use_ep_slice:
+            assert local_mask is not None
+            # Append a single zero row at index `rows * top_k` and map `-1` sentinel
+            # indices to it so native `npu_moe_token_unpermute` is 100% immune to
+            # out-of-bounds reads and `0.0 * NaN` (even when 0 local experts match),
+            # 100% NPUGraph-safe, and 6.8x faster than index_select + where + sum.
+            n_act = rows * top_k
+            if y_pad_buf is not None and int(y_pad_buf.shape[0]) >= n_act + 1:
+                y_pad = y_pad_buf[: n_act + 1]
+                y_pad[:n_act].copy_(y_sorted)
+                y_pad[n_act:].zero_()
+            else:
+                zero_row = torch.zeros((1, hidden), dtype=y_sorted.dtype, device=y_sorted.device)
+                y_pad = torch.cat((y_sorted, zero_row), dim=0)
+            safe_eri = torch.where(expanded_row_idx >= 0, expanded_row_idx, n_act)
+            y_routed = torch_npu.npu_moe_token_unpermute(
+                y_pad,
+                safe_eri,
+                probs=local_topk_w.to(x_norm.dtype),
+            )
+            if run_shared:
+                torch.add(acc.to(x_norm.dtype), y_routed, out=out)
+            else:
+                out.copy_(y_routed)
+        else:
+            y_routed = torch_npu.npu_moe_token_unpermute(
+                y_sorted,
+                expanded_row_idx,
+                probs=topk_w.to(x_norm.dtype),
+            )
+            if run_shared:
+                torch.add(acc.to(x_norm.dtype), y_routed, out=out)
+            else:
+                out.copy_(y_routed)
+        return out
+
+    flat_ids = local_topk_ids.reshape(-1).to(torch.int64)  # [rows * top_k]
+    safe_flat_ids = flat_ids.clamp(min=0)
+    x_rep = x_norm.unsqueeze(1).expand(rows, top_k, hidden).reshape(rows * top_k, 1, hidden)
+
+    if experts_w13_bf16 is not None and experts_w2_bf16 is not None:
+        # Use torch_npu.npu_grouped_matmul for ALL batch sizes (B >= 1):
+        # zero index_select weight copies, 100% AI Core sort (float32), NPUGraph-safe!
+        if (
+            moe_backend in ("auto", "grouped_matmul")
+            and x_norm.device.type == "npu"
+        ):
+            with suppress(Exception):
+                import torch_npu
+
+                n_exp = experts_w13_bf16.shape[0]
+                w13_t = (
+                    experts_w13_bf16
+                    if experts_w13_bf16.shape[1] == hidden
+                    else experts_w13_bf16.transpose(1, 2)
+                )
+                w2_t = (
+                    experts_w2_bf16
+                    if experts_w2_bf16.shape[2] == hidden
+                    else experts_w2_bf16.transpose(1, 2)
+                )
+                if hasattr(torch_npu, "npu_moe_init_routing_v2") and hasattr(
+                    torch_npu, "npu_moe_token_unpermute"
+                ):
+                    expanded_x, expanded_row_idx, group_list, _ = (
+                        torch_npu.npu_moe_init_routing_v2(
+                            x_norm,
+                            topk_ids,
+                            active_num=rows * top_k,
+                            expert_capacity=0,
+                            expert_num=n_exp,
+                            drop_pad_mode=0,
+                            expert_tokens_num_type=0,
+                            expert_tokens_num_flag=True,
+                            active_expert_range=[0, n_exp],
+                            quant_mode=-1,
+                            row_idx_type=0,
+                        )
+                    )
+                    gu = torch_npu.npu_grouped_matmul(
+                        [expanded_x],
+                        [w13_t],
+                        group_list=group_list,
+                        split_item=3,
+                        group_type=0,
+                        group_list_type=0,
+                    )[0]
+                    inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit)
+                    y_sorted = torch_npu.npu_grouped_matmul(
+                        [inter],
+                        [w2_t],
+                        group_list=group_list,
+                        split_item=3,
+                        group_type=0,
+                        group_list_type=0,
+                    )[0]
+                    y_routed = torch_npu.npu_moe_token_unpermute(
+                        y_sorted,
+                        expanded_row_idx,
+                        probs=topk_w.to(x_norm.dtype),
+                    )
+                    out.copy_((acc + y_routed.float()).to(x_norm.dtype))
+                    return out
+
+                # Fallback AI-Core routing if npu_moe_init_routing_v2 is unavailable
+                order = torch.argsort(flat_ids.to(torch.float32))
+                sorted_ids = flat_ids.index_select(0, order)
+                sorted_x = x_norm.index_select(0, order // top_k)
+                sorted_w = topk_w.reshape(-1).index_select(0, order)
+
+                counts = torch.zeros(n_exp, dtype=torch.int32, device=x_norm.device)
+                ones = torch.ones_like(sorted_ids, dtype=torch.int32)
+                counts.scatter_add_(0, sorted_ids, ones)
+                group_list = torch.cumsum(counts.to(torch.int64), dim=0)
+
+                gu = torch_npu.npu_grouped_matmul(
+                    [sorted_x],
+                    [w13_t],
+                    group_list=group_list,
+                    split_item=3,
+                    group_type=0,
+                    group_list_type=0,
+                )[0]
+                inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit)
+                y_sorted = torch_npu.npu_grouped_matmul(
+                    [inter],
+                    [w2_t],
+                    group_list=group_list,
+                    split_item=3,
+                    group_type=0,
+                    group_list_type=0,
+                )[0]
+                y_weighted = (y_sorted.float() * sorted_w.unsqueeze(-1)).to(torch.float32)
+                tok_idx = (order // top_k).unsqueeze(-1).expand(-1, hidden)
+                acc.scatter_add_(0, tok_idx, y_weighted)
+                out.copy_(acc.to(x_norm.dtype))
+                return out
+
+        w13_sel = experts_w13_bf16.index_select(0, flat_ids)  # [M*K, 2*I, H]
+        w2_sel = experts_w2_bf16.index_select(0, flat_ids)  # [M*K, H, I]
+    else:
+        assert (
+            experts_w13_packed is not None
+            and experts_w13_scale is not None
+            and experts_w2_packed is not None
+            and experts_w2_scale is not None
+        )
+        ext = get_ascend_ops_extension() if x_norm.device.type == "npu" else None
+        num_sel = int(flat_ids.shape[0])
+        if (
+            ext is not None
+            and num_sel <= 512
+            and experts_w13_packed.shape[2] * 2 <= 5120
+            and experts_w2_packed.shape[2] * 2 <= 5120
+        ):
+            eids_i32 = local_topk_ids.reshape(-1).to(torch.int32)
+            w13_sel = torch.empty(
+                (num_sel, experts_w13_packed.shape[1], experts_w13_packed.shape[2] * 2),
+                dtype=torch.bfloat16,
+                device=x_norm.device,
+            )
+            w2_sel = torch.empty(
+                (num_sel, experts_w2_packed.shape[1], experts_w2_packed.shape[2] * 2),
+                dtype=torch.bfloat16,
+                device=x_norm.device,
+            )
+            ext.mxfp4_gather_dequant(experts_w13_packed, experts_w13_scale, eids_i32, w13_sel)
+            ext.mxfp4_gather_dequant(experts_w2_packed, experts_w2_scale, eids_i32, w2_sel)
+        else:
+            w13_sel = dequant_mxfp4_to_bf16(
+                experts_w13_packed.index_select(0, safe_flat_ids),
+                experts_w13_scale.index_select(0, safe_flat_ids),
+            )
+            w2_sel = dequant_mxfp4_to_bf16(
+                experts_w2_packed.index_select(0, safe_flat_ids),
+                experts_w2_scale.index_select(0, safe_flat_ids),
+            )
+
+    gu = torch.bmm(x_rep, w13_sel.transpose(1, 2)).squeeze(1)
+    inter = dsv41_swiglu_limited(gu, swiglu_limit=swiglu_limit).unsqueeze(1)
+    y = torch.bmm(inter, w2_sel.transpose(1, 2)).squeeze(1)
+    y_3d = y.view(rows, top_k, hidden).float()
+    if local_mask is not None:
+        # Zero remote-expert slots before weighting so uninitialized skipped buffers never leak NaN
+        y_3d = torch.where(local_mask.unsqueeze(-1), y_3d, torch.zeros_like(y_3d))
+    y_3d = y_3d * local_topk_w.unsqueeze(-1)
+    acc = acc + y_3d.sum(dim=1)
+    out.copy_(acc.to(x_norm.dtype))
+    return out
+
+
+def pack_cube_w8a8_nz(w_nk_i8: torch.Tensor) -> torch.Tensor:
+    """Repack `[E, N, K]` int8 weights into 64 KB (4x16 KB) L0A zZ tiles for `dsv41_cube_w8a8_gmm`.
+
+    Output layout: `[E, N // 256, K // 256, 4(sub), 4(M1), 8(K1), 16(M0), 32(K0)]` int8
+    (exact same byte size, streamed directly GM -> L0A at 1,157+ GB/s).
+    """
+    e, n, k = (int(w_nk_i8.shape[0]), int(w_nk_i8.shape[1]), int(w_nk_i8.shape[2]))
+    if n % 256 != 0 or k % 256 != 0:
+        raise ValueError(f"pack_cube_w8a8_nz requires N, K divisible by 256, got ({n}, {k})")
+    return (
+        w_nk_i8.contiguous()
+        .view(e, n // 256, 4, 4, 16, k // 256, 8, 32)
+        .permute(0, 1, 5, 2, 3, 6, 4, 7)
+        .contiguous()
+    )
+
+
+def quant_per_row_mse_s4(w_f32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-row clipped + 1-step LS refined signed INT4 (`[-8, 7]`) quantization.
+
+    Accepts `[..., K]` float32 tensor and returns `(q_i8_in_neg8_to_7, scale_f32)`.
+    Uses 0.68x absmax initial clip followed by closed-form least-squares scale
+    refinement (`(w*q).sum / (q*q).sum`), achieving ~0.992 MoE cosine at 1-pass speed.
+    """
+    amax = w_f32.abs().amax(dim=-1, keepdim=True).clamp_min(1e-12)
+    sc = (amax * 0.68) / 7.0
+    q = torch.round(w_f32 / sc).clamp(-8.0, 7.0)
+    num = (w_f32 * q).sum(dim=-1, keepdim=True)
+    den = (q * q).sum(dim=-1, keepdim=True).clamp_min(1.0)
+    best_sc = (num / den).clamp_min(1e-12)
+    q_i8 = torch.round(w_f32 / best_sc).clamp(-8.0, 7.0).to(torch.int8)
+    return q_i8, best_sc.squeeze(-1)
+
+
+def pack_cube_w4a8_nz(w_nk_i4: torch.Tensor) -> torch.Tensor:
+    """Repack `[E, N, K]` int8 values in `[-8, 7]` into 32 KB 4-bit L0A tiles for `dsv41_mix_w4a8_moe`.
+
+    Output layout: `[E, N // 256, K // 256, 16(M1), 4(K1), 16(M0), 32(K0/2)]` int8
+    (exact 2x byte reduction vs W8A8; low nibble = even k, high nibble = odd k).
+    """
+    e, n, k = (int(w_nk_i4.shape[0]), int(w_nk_i4.shape[1]), int(w_nk_i4.shape[2]))
+    if n % 256 != 0 or k % 256 != 0:
+        raise ValueError(f"pack_cube_w4a8_nz requires N, K divisible by 256, got ({n}, {k})")
+    w = (
+        w_nk_i4.contiguous()
+        .view(e, n // 256, 16, 16, k // 256, 4, 64)
+        .permute(0, 1, 4, 2, 5, 3, 6)
+        .contiguous()
+    )
+    u = (w.to(torch.int32) & 0xF).to(torch.uint8)
+    packed = (u[..., 0::2] | (u[..., 1::2] << 4)).view(torch.int8)
+    return packed.contiguous()
+
+
+def pack_mega_moe_w4a8_expert(
+    q_nk_i4: torch.Tensor, scale_n_f32: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Pack one `[N, K]` signed INT4 (`[-8, 7]`) expert matrix for CANN A3 `MegaMoe` W4A8.
+
+    Atlas A3 (`arch22`) `MegaMoe` splits dynamic per-token INT8 activations via
+    `x_i8 = 16 * x_hi + x_lo + 8` (`x_hi, x_lo in [-8, 7]`) and accumulates `l1_bias` /
+    `l2_bias` scaled by per-token `x_scale`. Passing `bias[n] = 8.0 * sum_k(W_q[k, n]) * s_w[n]`
+    cancels the `+8` bit-split offset identically. `FRACTAL_NZ` (`ACL_FORMAT_FRACTAL_NZ=29`)
+    must be applied on `[K, N]` `int32` BEFORE `npu_convert_weight_to_int4pack`.
+    """
+    import torch_npu
+
+    q_kn_i32 = q_nk_i4.to(torch.int32).t().contiguous()
+    sc_f32 = scale_n_f32.to(torch.float32).contiguous()
+    bias_f32 = (8.0 * q_kn_i32.float().sum(dim=0) * sc_f32).contiguous()
+    w_packed = torch_npu.npu_convert_weight_to_int4pack(
+        cast_weight_nz(q_kn_i32, enable=True)
+    )
+    sc_i64 = sc_f32.view(torch.int32).to(torch.int64).contiguous()
+    return w_packed, sc_i64, bias_f32

@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/xe-wire",
+    "crates/xe-shm",
+    "crates/xe-kv",
+    "crates/xe-scheduler",
+    "crates/xe-server",
+    "crates/xe-tokenizer",
+]
+
+[workspace.package]
+version = "1.6.1"
+edition = "2024"
+license = "MIT"
+rust-version = "1.85"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_must_use = "deny"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+allow_attributes = "deny"

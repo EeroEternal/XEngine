@@ -1,0 +1,344 @@
+# Copyright (c) 2026 xengine Contributors
+# SPDX-License-Identifier: MIT
+
+"""Typed Huawei Ascend 910C (CANN / `torch_npu`) runtime policy configuration.
+
+Single source of truth for ``XENGINE_ASCEND_*`` environment variables. Mirrors
+``sail_config.py`` so every Ascend 910C runtime knob is centrally parsed,
+range-validated, and logged once at startup without scattered ``os.environ`` reads.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+import os
+from typing import Any
+
+import numpy as np
+
+VALID_ASCEND_SPARSE_ATTN_BACKENDS = frozenset({"auto", "ascendc", "eager_bf16"})
+VALID_ASCEND_MOE_BACKENDS = frozenset({"auto", "grouped_matmul", "eager_bf16", "mix_w8a8"})
+VALID_ASCEND_HCCL_MODES = frozenset({"AIV", "AI_CPU", "HOST"})
+VALID_ASCEND_P2P_BOOTSTRAP_MODES = frozenset({"auto", "file", "hccl"})
+
+
+def _parse_int(name: str, default: int, *, environ: Mapping[str, str]) -> int:
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        return int(raw)
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer for {name}: {raw!r}") from exc
+
+
+def _parse_flag(name: str, default: bool, *, environ: Mapping[str, str]) -> bool:
+    raw = environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() not in ("0", "false", "no", "off")
+
+
+def _parse_optional_flag(name: str, *, environ: Mapping[str, str]) -> bool | None:
+    raw = environ.get(name)
+    if raw is None:
+        return None
+    norm = raw.strip().lower()
+    if not norm or norm == "auto":
+        return None
+    if norm in ("1", "true", "yes", "on"):
+        return True
+    if norm in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(
+        f"Invalid boolean/auto value for {name}: {raw!r}; "
+        "expected 0/1/true/false/auto"
+    )
+
+
+def _parse_int_tuple(
+    name: str, default: tuple[int, ...], *, environ: Mapping[str, str]
+) -> tuple[int, ...]:
+    raw = environ.get(name, "").strip()
+    if not raw:
+        return default
+    try:
+        values = tuple(sorted({int(part) for part in raw.split(",") if part.strip()}))
+    except ValueError as exc:
+        raise ValueError(f"Invalid integer list for {name}: {raw!r}") from exc
+    if not values or any(v <= 0 for v in values):
+        raise ValueError(
+            f"{name} must be a comma-separated list of positive integers (got {raw!r})"
+        )
+    return values
+
+
+@dataclass(frozen=True)
+class AscendRuntimeConfig:
+    """Validated Ascend 910C runtime settings parsed from ``XENGINE_ASCEND_*``."""
+
+    enable_npugraph: bool = True
+    hccl_op_expansion_mode: str = "AIV"
+    sparse_attn_backend: str = "auto"
+    moe_backend: str = "auto"
+    use_nz_weights: bool = True
+    w8a8_attn: bool | None = None
+    enable_ascendc_ops: bool = True
+    enable_mix_mla: bool = True
+    enable_mix_sparse_prefill: bool = True
+    enable_indexer_topk: bool = True
+    enable_dp_attn: bool = True
+    dp_size: int = 0
+    enable_mega_moe: bool = True
+    enable_mega_w4a8: bool = True
+    enable_cube_moe: bool = False
+    enable_cube_w4a8_moe: bool = False
+    ep_size: int = 1
+    flash_offload_hot_pages: int = 0
+    allow_synthetic_weights: bool = False
+    observe_path: str = ""
+    graph_tiers: tuple[int, ...] = (256, 512, 2048, 4096, 8192, 16384, 32768, 65536)
+    no_aclnn: bool = False
+    aot_ops_lib: str = ""
+    p2p_bootstrap_mode: str = "auto"
+
+    @classmethod
+    def from_env(
+        cls,
+        environ: Mapping[str, str] | None = None,
+    ) -> AscendRuntimeConfig:
+        env = os.environ if environ is None else environ
+
+        enable_npugraph = _parse_flag("XENGINE_ASCEND_ENABLE_NPUGRAPH", True, environ=env)
+        hccl_mode = (
+            env.get("XENGINE_ASCEND_HCCL_OP_EXPANSION_MODE", "AIV").strip().upper() or "AIV"
+        )
+        if hccl_mode not in VALID_ASCEND_HCCL_MODES:
+            raise ValueError(
+                f"Unsupported XENGINE_ASCEND_HCCL_OP_EXPANSION_MODE={hccl_mode!r}; "
+                f"expected one of {sorted(VALID_ASCEND_HCCL_MODES)}"
+            )
+        sparse_attn_backend = (
+            env.get("XENGINE_ASCEND_SPARSE_ATTN_BACKEND", "auto").strip().lower() or "auto"
+        )
+        if sparse_attn_backend not in VALID_ASCEND_SPARSE_ATTN_BACKENDS:
+            raise ValueError(
+                f"Unsupported XENGINE_ASCEND_SPARSE_ATTN_BACKEND={sparse_attn_backend!r}; "
+                f"expected one of {sorted(VALID_ASCEND_SPARSE_ATTN_BACKENDS)}"
+            )
+        moe_backend = env.get("XENGINE_ASCEND_MOE_BACKEND", "auto").strip().lower() or "auto"
+        if moe_backend not in VALID_ASCEND_MOE_BACKENDS:
+            raise ValueError(
+                f"Unsupported XENGINE_ASCEND_MOE_BACKEND={moe_backend!r}; "
+                f"expected one of {sorted(VALID_ASCEND_MOE_BACKENDS)}"
+            )
+        use_nz_weights = _parse_flag("XENGINE_ASCEND_USE_NZ_WEIGHTS", True, environ=env)
+        w8a8_attn = _parse_optional_flag("XENGINE_ASCEND_W8A8_ATTN", environ=env)
+        enable_ascendc_ops = _parse_flag("XENGINE_ASCEND_ENABLE_ASCENDC_OPS", True, environ=env)
+        enable_mix_mla = _parse_flag("XENGINE_ASCEND_MIX_MLA", True, environ=env)
+        enable_mix_sparse_prefill = _parse_flag(
+            "XENGINE_ASCEND_MIX_SPARSE_PREFILL", True, environ=env
+        )
+        enable_indexer_topk = _parse_flag("XENGINE_ASCEND_INDEXER_TOPK", True, environ=env)
+        enable_dp_attn = _parse_flag("XENGINE_ASCEND_DP_ATTN", True, environ=env)
+        dp_size = _parse_int("XENGINE_ASCEND_DP_SIZE", 0, environ=env)
+        if dp_size not in (0, 1, 2, 4):
+            raise ValueError(
+                f"XENGINE_ASCEND_DP_SIZE must be one of (0, 1, 2, 4) (got {dp_size})"
+            )
+        enable_mega_moe = _parse_flag("XENGINE_ASCEND_MEGA_MOE", True, environ=env)
+        raw_w4a8 = env.get("XENGINE_ASCEND_W4A8_MOE")
+        mega_w4a8_default = (
+            _parse_flag("XENGINE_ASCEND_W4A8_MOE", True, environ=env)
+            if raw_w4a8 is not None and raw_w4a8.strip()
+            else True
+        )
+        enable_mega_w4a8 = _parse_flag(
+            "XENGINE_ASCEND_MEGA_W4A8", mega_w4a8_default, environ=env
+        )
+        enable_cube_moe = _parse_flag("XENGINE_ASCEND_CUBE_MOE", False, environ=env)
+        enable_cube_w4a8_moe = _parse_flag("XENGINE_ASCEND_W4A8_MOE", False, environ=env)
+        ep_size = _parse_int("XENGINE_ASCEND_EP_SIZE", 1, environ=env)
+        if ep_size not in (1, 2, 4, 8, 16):
+            raise ValueError(
+                f"XENGINE_ASCEND_EP_SIZE must be one of (1, 2, 4, 8, 16) (got {ep_size})"
+            )
+        flash_offload_hot_pages = _parse_int(
+            "XENGINE_ASCEND_FLASH_HOT_PAGES", 0, environ=env
+        )
+        if flash_offload_hot_pages < 0:
+            raise ValueError(
+                f"XENGINE_ASCEND_FLASH_HOT_PAGES must be >= 0 (got {flash_offload_hot_pages})"
+            )
+        allow_synthetic_weights = _parse_flag(
+            "XENGINE_ASCEND_ALLOW_SYNTHETIC_WEIGHTS", False, environ=env
+        )
+        observe_path = env.get("XENGINE_ASCEND_OBSERVE_PATH", "").strip()
+        graph_tiers = _parse_int_tuple(
+            "XENGINE_ASCEND_GRAPH_TIERS",
+            (256, 512, 2048, 4096, 8192, 16384, 32768, 65536),
+            environ=env,
+        )
+        no_aclnn = _parse_flag("XENGINE_ASCEND_NO_ACLNN", False, environ=env)
+        aot_ops_lib = env.get("XENGINE_ASCEND_AOT_OPS_LIB", "").strip()
+        p2p_bootstrap_mode = (
+            env.get("XENGINE_ASCEND_P2P_BOOTSTRAP", "auto").strip().lower() or "auto"
+        )
+        if p2p_bootstrap_mode not in VALID_ASCEND_P2P_BOOTSTRAP_MODES:
+            raise ValueError(
+                f"Unsupported XENGINE_ASCEND_P2P_BOOTSTRAP={p2p_bootstrap_mode!r}; "
+                f"expected one of {sorted(VALID_ASCEND_P2P_BOOTSTRAP_MODES)}"
+            )
+
+        return cls(
+            enable_npugraph=enable_npugraph,
+            hccl_op_expansion_mode=hccl_mode,
+            sparse_attn_backend=sparse_attn_backend,
+            moe_backend=moe_backend,
+            use_nz_weights=use_nz_weights,
+            w8a8_attn=w8a8_attn,
+            enable_ascendc_ops=enable_ascendc_ops,
+            enable_mix_mla=enable_mix_mla,
+            enable_mix_sparse_prefill=enable_mix_sparse_prefill,
+            enable_indexer_topk=enable_indexer_topk,
+            enable_dp_attn=enable_dp_attn,
+            dp_size=dp_size,
+            enable_mega_moe=enable_mega_moe,
+            enable_mega_w4a8=enable_mega_w4a8,
+            enable_cube_moe=enable_cube_moe,
+            enable_cube_w4a8_moe=enable_cube_w4a8_moe,
+            ep_size=ep_size,
+            flash_offload_hot_pages=flash_offload_hot_pages,
+            allow_synthetic_weights=allow_synthetic_weights,
+            observe_path=observe_path,
+            graph_tiers=graph_tiers,
+            no_aclnn=no_aclnn,
+            aot_ops_lib=aot_ops_lib,
+            p2p_bootstrap_mode=p2p_bootstrap_mode,
+        )
+
+    def format_log_fragment(self) -> str:
+        return (
+            f"ascend_npugraph={int(self.enable_npugraph)} "
+            f"ascend_hccl={self.hccl_op_expansion_mode} "
+            f"ascend_attn={self.sparse_attn_backend} "
+            f"ascend_moe={self.moe_backend} "
+            f"ascend_nz={int(self.use_nz_weights)} "
+            f"ascend_w8a8_attn={'auto' if self.w8a8_attn is None else int(self.w8a8_attn)} "
+            f"ascend_c={int(self.enable_ascendc_ops)} "
+            f"ascend_mix_mla={int(self.enable_mix_mla)} "
+            f"ascend_mix_sparse={int(self.enable_mix_sparse_prefill)} "
+            f"ascend_idx_topk={int(self.enable_indexer_topk)} "
+            f"ascend_dp_attn={int(self.enable_dp_attn)} "
+            f"ascend_dp={self.dp_size} "
+            f"ascend_mega_moe={int(self.enable_mega_moe)} "
+            f"ascend_mega_w4a8={int(self.enable_mega_w4a8)} "
+            f"ascend_cube_moe={int(self.enable_cube_moe)} "
+            f"ascend_w4a8_moe={int(self.enable_cube_w4a8_moe)} "
+            f"ascend_ep={self.ep_size} "
+            f"ascend_flash_hot={self.flash_offload_hot_pages} "
+            f"ascend_tiers={','.join(str(t) for t in self.graph_tiers)} "
+            f"ascend_no_aclnn={int(self.no_aclnn)} "
+            f"ascend_p2p_boot={self.p2p_bootstrap_mode}"
+        )
+
+
+def select_dspark_draft_bucket(num_seqs: int, draft_buckets: Sequence[int]) -> int:
+    """Return smallest captured DSpark draft-graph bucket >= `num_seqs`, or `0` for eager fallback."""
+    if num_seqs <= 0 or not draft_buckets:
+        return 0
+    for b in draft_buckets:
+        if num_seqs <= int(b):
+            return int(b)
+    return 0
+
+
+def build_mega_moe_active_mask_slice(
+    pad_rows: int,
+    tp_size: int,
+    tp_rank: int,
+    *,
+    active_rows: int | None = None,
+    active_indices: np.ndarray | None = None,
+) -> np.ndarray:
+    """Build `[m_chunk]` `int8` `x_active_mask` for one TP rank of `aclnnMegaMoe`.
+
+    Marks `1` for real tokens owned by `(dp_rank, tp_rank)` and `0` for idle DP ranks
+    (`active_rows == 0`), contiguous bucket padding, unmapped ragged/mixed slots, and
+    trailing SP8 padding (`idx >= pad_rows`).
+    """
+    m_chunk = (pad_rows + tp_size - 1) // tp_size
+    if m_chunk <= 0:
+        return np.empty(0, dtype=np.int8)
+    tok_beg = tp_rank * m_chunk
+    tok_end = tok_beg + m_chunk
+    if active_indices is not None:
+        out = np.zeros(m_chunk, dtype=np.int8)
+        if active_indices.size > 0:
+            hi = min(tok_end, pad_rows)
+            in_slice = active_indices[(active_indices >= tok_beg) & (active_indices < hi)]
+            if in_slice.size > 0:
+                out[in_slice - tok_beg] = 1
+        return out
+    limit = pad_rows if active_rows is None else min(max(int(active_rows), 0), pad_rows)
+    if tok_beg >= limit:
+        return np.zeros(m_chunk, dtype=np.int8)
+    if tok_end <= limit:
+        return np.ones(m_chunk, dtype=np.int8)
+    out = np.zeros(m_chunk, dtype=np.int8)
+    out[: limit - tok_beg] = 1
+    return out
+
+
+MEGA_MOE_SHARED_KWARGS: tuple[str, ...] = (
+    "shared_l1_weights",
+    "shared_l2_weights",
+    "shared_l1_weights_sf",
+    "shared_l2_weights_sf",
+    "shared_l1_bias",
+    "shared_l2_bias",
+)
+
+
+def mega_moe_supports_shared_fusion(soc_version: str) -> bool:
+    """Return True only on Ascend 950 (`arch35`) where `aclnnMegaMoe` executes shared experts.
+
+    In CANN 9.3.0-beta.1 on Atlas A3 (`arch22`, e.g. `Ascend910_9362`/`Ascend910_9392`),
+    `arch22/mega_moe.cpp` accepts `shared_l1_weights`/`shared_l2_weights` without raising an
+    error but never forwards them to `op.Init(...)`, silently zeroing shared-expert outputs.
+    """
+    return str(soc_version).startswith("Ascend950")
+
+
+def wrap_guarded_mega_moe(raw_fn: Callable[..., Any], *, soc_version: str) -> Callable[..., Any]:
+    """Fail-closed guard blocking `MegaMoE` shared-expert fusion on non-`arch35` SoCs."""
+    soc = str(soc_version)
+    if mega_moe_supports_shared_fusion(soc):
+        return raw_fn
+
+    def _guarded_mega_moe(*args: Any, **kwargs: Any) -> Any:
+        for key in MEGA_MOE_SHARED_KWARGS:
+            if kwargs.get(key) is not None:
+                raise RuntimeError(
+                    f"[Ascend-MegaMoE-SharedGuard] Passing {key!r} to aclnnMegaMoe is "
+                    f"forbidden on {soc!r} (arch22 silently zeroes shared-expert outputs in "
+                    "CANN 9.3.0-beta.1). Fix: execute shared_experts explicitly outside "
+                    "MegaMoE, or run on Ascend 950 (arch35)."
+                )
+        return raw_fn(*args, **kwargs)
+
+    return _guarded_mega_moe
+
+
+def resolve_w8a8_attn_enabled(w8a8_attn: bool | None, *, aiv_cores: int) -> bool:
+    """Return True when W8A8 `wq_b`/`wo_a` should be enabled for this Ascend SoC.
+
+    Defaults to enabled on bandwidth-bound 40-AIV chips (`aiv_cores < 48`, e.g.
+    `Ascend910_9362`) and disabled on full-clock 48-AIV chips (`Ascend910_9392`,
+    192 MB L2) where BF16 NZ beats W8A8 across `rows=5..1024`. An explicit
+    `XENGINE_ASCEND_W8A8_ATTN` override (`1`/`0`) takes precedence.
+    """
+    if w8a8_attn is not None:
+        return w8a8_attn
+    return aiv_cores < 48

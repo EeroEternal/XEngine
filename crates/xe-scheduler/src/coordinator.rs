@@ -1,0 +1,1193 @@
+// Copyright (c) 2026 xengine Contributors
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
+//! Shared-memory worker subprocess orchestration and `in_flight_depth = 1` overlap loop.
+
+use std::ffi::CString;
+use std::fmt;
+use std::fs;
+use std::io;
+use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use xe_shm::{EventFd, SharedMemoryArena, ShmError, ShmLayout};
+use xe_wire::{
+    MAX_WORKERS, StepHeader, StepOpcode, WORKER_STATUS_ERROR, WORKER_STATUS_READY,
+    WORKER_STATUS_RUNNING,
+};
+
+const INHERITED_PLAN_FD_BASE: i32 = 100;
+const INHERITED_DONE_FD_BASE: i32 = 200;
+const INHERITED_SHM_FD_BASE: i32 = 300;
+/// Default maximum duration a live worker rank's `heartbeat_ns` may remain frozen mid-step.
+pub const DEFAULT_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SpeculativeMethod {
+    #[default]
+    None,
+    Ngram,
+    Mtp,
+    Dspark,
+    Dfly2,
+}
+
+impl SpeculativeMethod {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Ngram => "ngram",
+            Self::Mtp => "mtp",
+            Self::Dspark => "dspark",
+            Self::Dfly2 => "dfly2",
+        }
+    }
+
+    pub fn is_neural(self) -> bool {
+        matches!(self, Self::Mtp | Self::Dspark | Self::Dfly2)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SpeculativeConfig {
+    pub method: SpeculativeMethod,
+    pub num_speculative_tokens: usize,
+    pub prompt_lookup_max: usize,
+    pub prompt_lookup_min: usize,
+}
+
+impl Default for SpeculativeConfig {
+    fn default() -> Self {
+        Self {
+            method: SpeculativeMethod::None,
+            num_speculative_tokens: 0,
+            prompt_lookup_max: 5,
+            prompt_lookup_min: 2,
+        }
+    }
+}
+
+impl SpeculativeConfig {
+    pub fn enabled(&self) -> bool {
+        self.method != SpeculativeMethod::None
+    }
+
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        if !self.enabled() {
+            return Ok(());
+        }
+        if !(1..=7).contains(&self.num_speculative_tokens) {
+            return Err("num_speculative_tokens must be in 1..=7".to_owned());
+        }
+        if self.prompt_lookup_min == 0 || self.prompt_lookup_max < self.prompt_lookup_min {
+            return Err("prompt lookup bounds must satisfy 1 <= min <= max".to_owned());
+        }
+        Ok(())
+    }
+}
+
+/// Explicit Python worker and micro-step / real-model launch parameters.
+#[derive(Debug, Clone)]
+pub struct WorkerLaunchConfig {
+    pub python_executable: PathBuf,
+    pub worker_root: PathBuf,
+    pub hidden_size: u32,
+    pub output_features: u32,
+    pub router_experts: u32,
+    pub router_top_k: u32,
+    pub allreduce_blocks: u32,
+    pub allreduce_threads: u32,
+    pub allreduce_blocks_explicit: bool,
+    pub allreduce_threads_explicit: bool,
+    pub model_dir: Option<PathBuf>,
+    pub num_kv_pages: u32,
+    pub num_recurrent_checkpoints: u32,
+    /// Host DRAM KV cache blocks per GPU (`0` disables DRAM offload and `sm_h2d` channel isolation).
+    pub dram_kv_blocks: usize,
+    /// Decoupled SWA 128-token KV pages per GPU for DeepSeek-V4.1 (`0` disables decoupling).
+    pub swa_kv_pages: usize,
+    pub max_model_len: Option<usize>,
+    pub cancel_flag: Option<Arc<AtomicBool>>,
+}
+
+/// Complete engine run configuration; every behavioral parameter is explicit.
+#[derive(Debug, Clone)]
+pub struct EngineConfig {
+    pub shm_name: String,
+    pub geometry: xe_wire::ShmGeometry,
+    pub max_prefill_chunk: usize,
+    pub steps: u64,
+    pub token_counts: Vec<u32>,
+    pub launch: WorkerLaunchConfig,
+    pub speculative: SpeculativeConfig,
+    pub ready_timeout: Duration,
+    pub step_timeout: Duration,
+    pub heartbeat_timeout: Duration,
+}
+
+#[derive(Debug)]
+pub enum EngineError {
+    Transport(ShmError),
+    Io(io::Error),
+    Protocol(String),
+}
+
+impl fmt::Display for EngineError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Transport(error) => write!(formatter, "shared-memory transport: {error}"),
+            Self::Io(error) => write!(formatter, "worker I/O: {error}"),
+            Self::Protocol(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for EngineError {}
+
+impl From<ShmError> for EngineError {
+    fn from(error: ShmError) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl From<io::Error> for EngineError {
+    fn from(error: io::Error) -> Self {
+        Self::Io(error)
+    }
+}
+
+pub type Result<T> = std::result::Result<T, EngineError>;
+
+#[derive(Debug, Default)]
+struct WorkerProcesses(Vec<Child>);
+
+impl WorkerProcesses {
+    fn check_alive(&mut self) -> Result<()> {
+        for (rank, child) in self.0.iter_mut().enumerate() {
+            if let Some(status) = child.try_wait()? {
+                return Err(EngineError::Protocol(format!(
+                    "GPU worker rank {rank} exited prematurely with status {status}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn wait(&mut self) -> Result<()> {
+        for child in &mut self.0 {
+            let status = child.wait()?;
+            if !status.success() {
+                return Err(EngineError::Protocol(format!(
+                    "GPU worker exited with status {status}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn terminate_all(&mut self) {
+        for child in &mut self.0 {
+            let _ = child.kill();
+        }
+        for child in &mut self.0 {
+            let _ = child.wait();
+        }
+        self.0.clear();
+    }
+}
+
+impl Drop for WorkerProcesses {
+    fn drop(&mut self) {
+        self.terminate_all();
+    }
+}
+
+/// Aggregate timing measurements. All latency fields are integer microseconds.
+#[derive(Debug, Clone)]
+pub struct CoordinatorMetrics {
+    pub world_size: u32,
+    pub steps: u64,
+    pub init_wall_us: u64,
+    pub total_wall_us: u64,
+    pub gpu_exec_us: u64,
+    pub prepare_next_us: u64,
+    pub hidden_prepare_us: u64,
+    pub control_plane_ipc_us: u64,
+    pub publish_signal_us: u64,
+    pub accepted_tokens: u64,
+    pub worker_numa_nodes: Vec<i32>,
+    pub round_trip_samples_us: Vec<u64>,
+    pub control_plane_samples_us: Vec<u64>,
+}
+
+impl CoordinatorMetrics {
+    pub fn overlap_hiding_efficiency(&self) -> f64 {
+        ratio(self.hidden_prepare_us, self.prepare_next_us)
+    }
+
+    pub fn serial_equivalent_us(&self) -> u64 {
+        self.total_wall_us + self.hidden_prepare_us
+    }
+
+    pub fn overlap_speedup(&self) -> f64 {
+        ratio(self.serial_equivalent_us(), self.total_wall_us)
+    }
+
+    pub fn to_json_pretty(&self) -> String {
+        let numa_json = self
+            .worker_numa_nodes
+            .iter()
+            .map(i32::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!(
+            concat!(
+                "{{\n",
+                "  \"engine\": \"xengine\",\n",
+                "  \"world_size\": {},\n",
+                "  \"worker_numa_nodes\": [{}],\n",
+                "  \"steps\": {},\n",
+                "  \"init_wall_us\": {},\n",
+                "  \"total_wall_us\": {},\n",
+                "  \"mean_step_us\": {:.3},\n",
+                "  \"mean_gpu_exec_us\": {:.3},\n",
+                "  \"mean_control_plane_ipc_us\": {:.3},\n",
+                "  \"control_plane_p50_us\": {},\n",
+                "  \"control_plane_p95_us\": {},\n",
+                "  \"control_plane_p99_us\": {},\n",
+                "  \"round_trip_p50_us\": {},\n",
+                "  \"round_trip_p95_us\": {},\n",
+                "  \"round_trip_p99_us\": {},\n",
+                "  \"mean_publish_signal_us\": {:.3},\n",
+                "  \"prepare_next_us\": {},\n",
+                "  \"mean_prepare_next_us_per_step\": {:.3},\n",
+                "  \"hidden_prepare_us\": {},\n",
+                "  \"overlap_hiding_efficiency\": {:.6},\n",
+                "  \"overlap_speedup\": {:.6},\n",
+                "  \"accepted_tokens\": {}\n",
+                "}}\n"
+            ),
+            self.world_size,
+            numa_json,
+            self.steps,
+            self.init_wall_us,
+            self.total_wall_us,
+            ratio(self.total_wall_us, self.steps),
+            ratio(self.gpu_exec_us, self.steps),
+            ratio(self.control_plane_ipc_us, self.steps),
+            percentile(&self.control_plane_samples_us, 50),
+            percentile(&self.control_plane_samples_us, 95),
+            percentile(&self.control_plane_samples_us, 99),
+            percentile(&self.round_trip_samples_us, 50),
+            percentile(&self.round_trip_samples_us, 95),
+            percentile(&self.round_trip_samples_us, 99),
+            ratio(self.publish_signal_us, self.steps),
+            self.prepare_next_us,
+            ratio(self.prepare_next_us, self.steps),
+            self.hidden_prepare_us,
+            self.overlap_hiding_efficiency(),
+            self.overlap_speedup(),
+            self.accepted_tokens,
+        )
+    }
+}
+
+fn ratio(numerator: u64, denominator: u64) -> f64 {
+    if denominator == 0 {
+        0.0
+    } else {
+        numerator as f64 / denominator as f64
+    }
+}
+
+fn percentile(samples: &[u64], percentile: usize) -> u64 {
+    if samples.is_empty() {
+        return 0;
+    }
+    let mut sorted = samples.to_vec();
+    sorted.sort_unstable();
+    let index = (sorted.len() - 1) * percentile / 100;
+    sorted[index]
+}
+
+/// Owns every worker, descriptor, mapping, and rendezvous file for one run.
+#[derive(Debug)]
+pub struct WorkerCoordinator {
+    workers: WorkerProcesses,
+    plan_events: Vec<EventFd>,
+    done_events: Vec<EventFd>,
+    pending_done_signals: Vec<u64>,
+    last_published_step: u64,
+    arena: SharedMemoryArena,
+    layout: ShmLayout,
+    config: EngineConfig,
+    rendezvous_file: PathBuf,
+}
+
+impl WorkerCoordinator {
+    /// Create the ABI region, spawn ranks `0..world_size`, and inherit explicit eventfds.
+    pub fn launch(config: EngineConfig) -> Result<Self> {
+        validate_config(&config)?;
+        let layout = ShmLayout::compute(config.geometry)?;
+        let mut arena = SharedMemoryArena::create(&config.shm_name, layout.total_bytes)?;
+        arena.initialize(&layout)?;
+        // Unlink `/dev/shm/<name>` BEFORE spawning children and pass the live open FD via
+        // `dup2` in `pre_exec`, eliminating even a millisecond-scale SIGKILL leak window.
+        arena.unlink_now()?;
+        let world_size = config.geometry.world_size as usize;
+        let plan_events = (0..config.geometry.world_size)
+            .map(|_| EventFd::new())
+            .collect::<xe_shm::Result<Vec<_>>>()?;
+        let done_events = (0..config.geometry.world_size)
+            .map(|_| EventFd::new())
+            .collect::<xe_shm::Result<Vec<_>>>()?;
+        let rendezvous_file = std::env::temp_dir().join(format!("{}_gloo", config.shm_name));
+        let workers = spawn_workers(
+            &config,
+            arena.as_raw_fd(),
+            &plan_events,
+            &done_events,
+            &rendezvous_file,
+        )?;
+        Ok(Self {
+            workers,
+            plan_events,
+            done_events,
+            pending_done_signals: vec![0; world_size],
+            last_published_step: 0,
+            arena,
+            layout,
+            config,
+            rendezvous_file,
+        })
+    }
+
+    /// Wait for GPU initialization, execute all steps, and gracefully stop every worker.
+    pub fn run(mut self) -> Result<CoordinatorMetrics> {
+        let init_start = Instant::now();
+        self.wait_all(0, self.config.ready_timeout, true)?;
+        // Unlink `/dev/shm/<name>` immediately once every worker has attached so even SIGKILL
+        // leaves zero orphaned POSIX shared-memory objects.
+        self.arena.unlink_now()?;
+        let init_wall_us = duration_us(init_start.elapsed());
+        let mut worker_numa_nodes = Vec::with_capacity(self.config.geometry.world_size as usize);
+        for rank in 0..self.config.geometry.world_size as usize {
+            let state = self.arena.worker_state(rank)?;
+            worker_numa_nodes.push(state.numa_node.load(Ordering::Acquire));
+        }
+        let wall_start = Instant::now();
+        self.prepare_step(1, StepOpcode::NormalStep)?;
+        let mut metrics = CoordinatorMetrics {
+            world_size: self.config.geometry.world_size,
+            steps: self.config.steps,
+            init_wall_us,
+            total_wall_us: 0,
+            gpu_exec_us: 0,
+            prepare_next_us: 0,
+            hidden_prepare_us: 0,
+            control_plane_ipc_us: 0,
+            publish_signal_us: 0,
+            accepted_tokens: 0,
+            worker_numa_nodes,
+            round_trip_samples_us: Vec::with_capacity(self.config.steps as usize),
+            control_plane_samples_us: Vec::with_capacity(self.config.steps as usize),
+        };
+
+        for step_id in 1..=self.config.steps {
+            let round_trip_start = Instant::now();
+            let signal_start = Instant::now();
+            self.publish_prepared(step_id)?;
+            let signal_us = duration_us(signal_start.elapsed());
+            metrics.publish_signal_us += signal_us;
+
+            let mut prepare_us = 0;
+            if step_id < self.config.steps {
+                let prepare_start = Instant::now();
+                self.prepare_step(step_id + 1, StepOpcode::NormalStep)?;
+                prepare_us = duration_us(prepare_start.elapsed());
+                metrics.prepare_next_us += prepare_us;
+            }
+
+            self.wait_all(step_id, self.config.step_timeout, false)?;
+            let result = self.arena.result_slot(&self.layout, slot(step_id))?;
+            if result.completed_step_id()? != step_id {
+                return Err(EngineError::Protocol(format!(
+                    "rank 0 returned the wrong completed step for {step_id}"
+                )));
+            }
+            let header = result.header()?;
+            if header.status_code != 0 {
+                return Err(EngineError::Protocol(format!(
+                    "rank 0 failed step {step_id} with status {}",
+                    header.status_code
+                )));
+            }
+            let round_trip_us = duration_us(round_trip_start.elapsed());
+            let gpu_us = u64::from(header.gpu_exec_us);
+            let control_us = round_trip_us.saturating_sub(gpu_us.max(prepare_us));
+            metrics.gpu_exec_us += gpu_us;
+            metrics.control_plane_ipc_us += control_us;
+            metrics.hidden_prepare_us += prepare_us.min(gpu_us);
+            metrics.round_trip_samples_us.push(round_trip_us);
+            metrics.control_plane_samples_us.push(control_us);
+            for output in &result.outputs()?[..header.num_seq_results as usize] {
+                metrics.accepted_tokens += u64::from(output.num_accepted);
+            }
+        }
+
+        self.shutdown(self.config.steps + 1)?;
+        let (recompilations, _) = self.read_shutdown_triton_stats()?;
+        self.workers.wait()?;
+        if recompilations > 0 {
+            return Err(EngineError::Protocol(format!(
+                "worker recorded {recompilations} unexpected runtime Triton JIT recompilations"
+            )));
+        }
+        metrics.total_wall_us = duration_us(wall_start.elapsed());
+        Ok(metrics)
+    }
+
+    pub(crate) fn wait_workers_ready(&mut self) -> Result<(u64, Vec<i32>)> {
+        let init_start = Instant::now();
+        self.wait_all(0, self.config.ready_timeout, true)?;
+        self.arena.unlink_now()?;
+        let init_wall_us = duration_us(init_start.elapsed());
+        let mut worker_numa_nodes = Vec::with_capacity(self.config.geometry.world_size as usize);
+        for rank in 0..self.config.geometry.world_size as usize {
+            let state = self.arena.worker_state(rank)?;
+            worker_numa_nodes.push(state.numa_node.load(Ordering::Acquire));
+        }
+        Ok((init_wall_us, worker_numa_nodes))
+    }
+
+    pub(crate) fn config(&self) -> &EngineConfig {
+        &self.config
+    }
+
+    pub(crate) fn config_mut(&mut self) -> &mut EngineConfig {
+        &mut self.config
+    }
+
+    pub(crate) fn plan_slot_mut(&mut self, step_id: u64) -> Result<xe_shm::StepPlanSlotMut<'_>> {
+        Ok(self.arena.plan_slot_mut(&self.layout, slot(step_id))?)
+    }
+
+    pub(crate) fn result_slot(&self, step_id: u64) -> Result<xe_shm::ResultSlot<'_>> {
+        Ok(self.arena.result_slot(&self.layout, slot(step_id))?)
+    }
+
+    pub(crate) fn publish_step(&mut self, step_id: u64) -> Result<()> {
+        self.publish_prepared(step_id)
+    }
+
+    pub(crate) fn wait_step_completed(&mut self, step_id: u64) -> Result<()> {
+        self.wait_all(step_id, self.config.step_timeout, false)
+    }
+
+    pub(crate) fn shutdown_and_wait(mut self, step_id: u64) -> Result<()> {
+        self.shutdown(step_id)?;
+        let (recompilations, _) = self.read_shutdown_triton_stats()?;
+        self.workers.wait()?;
+        if recompilations > 0 {
+            return Err(EngineError::Protocol(format!(
+                "worker recorded {recompilations} unexpected runtime Triton JIT recompilations"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn shutdown_and_wait_with_stats(mut self, step_id: u64) -> Result<(u32, u32)> {
+        self.shutdown(step_id)?;
+        let (recompilations, watched) = self.read_shutdown_triton_stats()?;
+        self.workers.wait()?;
+        Ok((recompilations, watched))
+    }
+
+    pub(crate) fn check_workers_healthy(&mut self) -> Result<()> {
+        if let Err(err) = self.workers.check_alive() {
+            let _ = self.arena.signal_abort();
+            return Err(err);
+        }
+        for rank in 0..self.config.geometry.world_size as usize {
+            let state = self.arena.worker_state(rank)?;
+            let status = state.status_code.load(Ordering::Acquire);
+            let error_code = state.error_code.load(Ordering::Acquire);
+            if status == WORKER_STATUS_ERROR || error_code != 0 {
+                let _ = self.arena.signal_abort();
+                return Err(EngineError::Protocol(format!(
+                    "rank {rank} reported worker error {error_code}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn current_triton_recompilations(&self) -> u32 {
+        self.read_shutdown_triton_stats()
+            .map_or(0, |(recompilations, _)| recompilations)
+    }
+
+    fn read_shutdown_triton_stats(&self) -> Result<(u32, u32)> {
+        let mut max_recompilations = 0u32;
+        let mut watched_kernels = 0u32;
+        for rank in 0..self.config.geometry.world_size as usize {
+            let state = self.arena.worker_state(rank)?;
+            let recomp = state.triton_recompilations.load(Ordering::Acquire);
+            max_recompilations = max_recompilations.max(recomp);
+            if rank == 0 {
+                watched_kernels = state.watched_kernels.load(Ordering::Acquire);
+            }
+        }
+        Ok((max_recompilations, watched_kernels))
+    }
+
+    fn prepare_step(&mut self, step_id: u64, opcode: StepOpcode) -> Result<()> {
+        let token_count = if opcode == StepOpcode::Shutdown {
+            0
+        } else {
+            self.config.token_counts[(step_id - 1) as usize % self.config.token_counts.len()]
+        };
+        if token_count > self.config.geometry.max_step_tokens
+            || token_count > self.config.geometry.max_decoder_rows
+        {
+            return Err(EngineError::Protocol(format!(
+                "token count {token_count} exceeds configured geometry"
+            )));
+        }
+        let num_seqs = token_count.min(self.config.geometry.max_seqs);
+        let mut plan = self.arena.plan_slot_mut(&self.layout, slot(step_id))?;
+        *plan.header_mut()? = StepHeader {
+            step_id: AtomicU64::new(0),
+            opcode: opcode as u32,
+            num_seqs,
+            num_encoder_tokens: token_count,
+            encoder_graph_bucket: 0,
+            num_decoder_rows: token_count,
+            decoder_graph_bucket: 0,
+            num_sample_rows: num_seqs,
+            is_dspark_verify: 0,
+            flags: 0,
+            _reserved: [0; 3],
+        };
+        let rows = token_count as usize;
+        {
+            let token_ids = plan.token_ids_mut()?;
+            for (row, dst) in token_ids[..rows].iter_mut().enumerate() {
+                *dst = ((step_id as i32 * 131 + row as i32 * 17) % 32_000).abs();
+            }
+        }
+        plan.positions_mut()?[..rows].fill(step_id as i32 - 1);
+        {
+            let req_slot_ids = plan.req_slot_ids_mut()?;
+            let denom = num_seqs.max(1);
+            for (row, dst) in req_slot_ids[..rows].iter_mut().enumerate() {
+                *dst = (row as u32 % denom) as i32;
+            }
+        }
+        let seqs = num_seqs as usize;
+        {
+            let sample_rows = plan.sample_row_indices_mut()?;
+            for (index, dst) in sample_rows[..seqs].iter_mut().enumerate() {
+                *dst = index as i32;
+            }
+        }
+        plan.seq_lens_mut()?[..seqs].fill(step_id as i32);
+        {
+            let query_start_loc = plan.query_start_loc_mut()?;
+            for (index, dst) in query_start_loc[..seqs].iter_mut().enumerate() {
+                *dst = index as i32;
+            }
+            query_start_loc[seqs] = num_seqs as i32;
+        }
+        Ok(())
+    }
+
+    fn publish_prepared(&mut self, step_id: u64) -> Result<()> {
+        self.last_published_step = step_id;
+        self.arena
+            .plan_slot_mut(&self.layout, slot(step_id))?
+            .publish(step_id)?;
+        for event in &self.plan_events {
+            event.write(1)?;
+        }
+        Ok(())
+    }
+
+    fn wait_all(&mut self, step_id: u64, timeout: Duration, initializing: bool) -> Result<()> {
+        let start_now = Instant::now();
+        let deadline = start_now + timeout;
+        let stall_limit = self.config.heartbeat_timeout.min(timeout);
+        let world_size = self.config.geometry.world_size as usize;
+        let mut hb_tracker = [(0u64, start_now); MAX_WORKERS];
+        for (peer, slot_entry) in hb_tracker.iter_mut().enumerate().take(world_size) {
+            let hb = self
+                .arena
+                .worker_state(peer)?
+                .heartbeat_ns
+                .load(Ordering::Acquire);
+            *slot_entry = (hb, start_now);
+        }
+
+        for rank in 0..world_size {
+            if self.pending_done_signals[rank] > 0 {
+                self.pending_done_signals[rank] -= 1;
+            } else {
+                loop {
+                    if initializing
+                        && self
+                            .config
+                            .launch
+                            .cancel_flag
+                            .as_ref()
+                            .is_some_and(|flag| flag.load(Ordering::Acquire))
+                    {
+                        let _ = self.arena.signal_abort();
+                        return Err(EngineError::Protocol(
+                            "engine launch cancelled by shutdown signal".to_owned(),
+                        ));
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        let _ = self.arena.signal_abort();
+                        return Err(EngineError::Protocol(format!(
+                            "rank {rank} timed out waiting for phase {step_id}"
+                        )));
+                    }
+                    let slice_end = (now + Duration::from_millis(200)).min(deadline);
+                    match self.done_events[rank].wait_until(slice_end) {
+                        Ok(()) => break,
+                        Err(_) => {
+                            if let Err(err) = self.workers.check_alive() {
+                                let _ = self.arena.signal_abort();
+                                return Err(err);
+                            }
+                            if let Err(err) = check_peer_states_and_heartbeats(
+                                &self.arena,
+                                world_size,
+                                step_id,
+                                initializing,
+                                stall_limit,
+                                Instant::now(),
+                                &mut hb_tracker[..world_size],
+                            ) {
+                                let _ = self.arena.signal_abort();
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
+                let signals = self.done_events[rank].read()?;
+                self.pending_done_signals[rank] += signals.saturating_sub(1);
+            }
+            if let Err(err) = verify_rank_ready_state(
+                &self.arena,
+                rank,
+                step_id,
+                self.last_published_step,
+                initializing,
+            ) {
+                let _ = self.arena.signal_abort();
+                return Err(err);
+            }
+        }
+        Ok(())
+    }
+
+    fn shutdown(&mut self, step_id: u64) -> Result<()> {
+        self.prepare_step(step_id, StepOpcode::Shutdown)?;
+        self.publish_prepared(step_id)?;
+        self.wait_all(step_id, self.config.step_timeout, false)
+    }
+}
+
+impl Drop for WorkerCoordinator {
+    fn drop(&mut self) {
+        let _ = self.arena.signal_abort();
+        self.workers.terminate_all();
+        let _ = fs::remove_file(&self.rendezvous_file);
+        for suffix in ["_ar", "_ar_argmax"] {
+            if let Ok(c_name) = CString::new(format!("/{}{suffix}", self.config.shm_name)) {
+                // SAFETY: `c_name` is a valid NUL-terminated POSIX shared-memory object name.
+                unsafe {
+                    let _ = libc::shm_unlink(c_name.as_ptr());
+                }
+            }
+        }
+    }
+}
+
+fn spawn_workers(
+    config: &EngineConfig,
+    source_shm_fd: i32,
+    plan_events: &[EventFd],
+    done_events: &[EventFd],
+    rendezvous_file: &PathBuf,
+) -> Result<WorkerProcesses> {
+    let mut workers = WorkerProcesses::default();
+    let allreduce_name = format!("{}_ar", config.shm_name);
+    for rank in 0..config.geometry.world_size as usize {
+        let inherited_plan_fd = INHERITED_PLAN_FD_BASE + rank as i32;
+        let inherited_done_fd = INHERITED_DONE_FD_BASE + rank as i32;
+        let inherited_shm_fd = INHERITED_SHM_FD_BASE + rank as i32;
+        let source_plan_fd = plan_events[rank].as_raw_fd();
+        let source_done_fd = done_events[rank].as_raw_fd();
+        let mut command = Command::new(&config.launch.python_executable);
+        command
+            .arg("-u")
+            .arg("-m")
+            .arg("xengine_worker.runtime_loop")
+            .arg("--shm-name")
+            .arg(&config.shm_name)
+            .arg("--shm-fd")
+            .arg(inherited_shm_fd.to_string())
+            .arg("--rank")
+            .arg(rank.to_string())
+            .arg("--plan-fd")
+            .arg(inherited_plan_fd.to_string())
+            .arg("--done-fd")
+            .arg(inherited_done_fd.to_string())
+            .arg("--allreduce-name")
+            .arg(&allreduce_name)
+            .arg("--dist-init-file")
+            .arg(rendezvous_file)
+            .arg("--hidden-size")
+            .arg(config.launch.hidden_size.to_string())
+            .arg("--output-features")
+            .arg(config.launch.output_features.to_string())
+            .arg("--router-experts")
+            .arg(config.launch.router_experts.to_string())
+            .arg("--router-top-k")
+            .arg(config.launch.router_top_k.to_string())
+            .arg("--allreduce-blocks")
+            .arg(config.launch.allreduce_blocks.to_string())
+            .arg("--allreduce-threads")
+            .arg(config.launch.allreduce_threads.to_string())
+            .arg("--num-kv-pages")
+            .arg(config.launch.num_kv_pages.to_string());
+        if config.launch.allreduce_blocks_explicit {
+            command.arg("--allreduce-blocks-explicit");
+        }
+        if config.launch.allreduce_threads_explicit {
+            command.arg("--allreduce-threads-explicit");
+        }
+        if let Some(model_dir) = &config.launch.model_dir {
+            command.arg("--model-dir").arg(model_dir);
+        }
+        let pythonpath = match std::env::var_os("PYTHONPATH") {
+            Some(existing) if !existing.is_empty() => {
+                let mut joined = config.launch.worker_root.as_os_str().to_os_string();
+                joined.push(":");
+                joined.push(existing);
+                joined
+            }
+            _ => config.launch.worker_root.as_os_str().to_os_string(),
+        };
+        command
+            .env("PYTHONPATH", pythonpath)
+            .env("PYTHONUNBUFFERED", "1")
+            .env("OMP_NUM_THREADS", "1")
+            .env("MKL_NUM_THREADS", "1")
+            .env("OPENBLAS_NUM_THREADS", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit());
+        if std::env::var_os("NCCL_IB_DISABLE").is_none() {
+            command.env("NCCL_IB_DISABLE", "1");
+        }
+        if let Some(max_model_len) = config.launch.max_model_len {
+            command.env("XENGINE_MAX_MODEL_LEN", max_model_len.to_string());
+        }
+        if config.launch.num_recurrent_checkpoints > 0 {
+            command.env(
+                "XENGINE_NUM_RECURRENT_CHECKPOINTS",
+                config.launch.num_recurrent_checkpoints.to_string(),
+            );
+        }
+        if config.launch.dram_kv_blocks > 0 {
+            command.env(
+                "XENGINE_DRAM_KV_BLOCKS",
+                config.launch.dram_kv_blocks.to_string(),
+            );
+        }
+        if config.launch.swa_kv_pages > 0 {
+            command.env(
+                "XENGINE_SWA_KV_PAGES",
+                config.launch.swa_kv_pages.to_string(),
+            );
+        } else {
+            command.env_remove("XENGINE_SWA_KV_PAGES");
+        }
+        if std::env::var_os("PYTORCH_CUDA_ALLOC_CONF").is_none() {
+            command.env("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True");
+        }
+        command
+            .env("XENGINE_SPEC_METHOD", config.speculative.method.as_str())
+            .env(
+                "XENGINE_NUM_SPEC_TOKENS",
+                config.speculative.num_speculative_tokens.to_string(),
+            );
+        // SAFETY: the closure only calls async-signal-safe `prctl` and `dup2`; the targets are
+        // disjoint from normal descriptors and `dup2` clears CLOEXEC on the inherited descriptors.
+        unsafe {
+            command.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                }
+                if libc::dup2(source_plan_fd, inherited_plan_fd) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(source_done_fd, inherited_done_fd) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                if libc::dup2(source_shm_fd, inherited_shm_fd) < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let child = command.spawn().map_err(|error| {
+            EngineError::Protocol(format!("failed to spawn GPU worker rank {rank}: {error}"))
+        })?;
+        workers.0.push(child);
+    }
+    Ok(workers)
+}
+
+fn validate_config(config: &EngineConfig) -> Result<()> {
+    config
+        .speculative
+        .validate()
+        .map_err(EngineError::Protocol)?;
+    let expected_width = if config.speculative.enabled() {
+        config.speculative.num_speculative_tokens + 1
+    } else {
+        6
+    };
+    if config.geometry.spec_verify_width as usize != expected_width {
+        return Err(EngineError::Protocol(format!(
+            "spec_verify_width={} does not match speculative K+1={expected_width}",
+            config.geometry.spec_verify_width
+        )));
+    }
+    if config.max_prefill_chunk == 0 {
+        return Err(EngineError::Protocol(
+            "max_prefill_chunk must be positive".to_owned(),
+        ));
+    }
+    if config.steps == 0 {
+        return Err(EngineError::Protocol("steps must be positive".to_owned()));
+    }
+    if config.token_counts.is_empty() || config.token_counts.contains(&0) {
+        return Err(EngineError::Protocol(
+            "token_counts must contain positive runtime values".to_owned(),
+        ));
+    }
+    if config.launch.hidden_size == 0
+        || config.launch.hidden_size % 32 != 0
+        || config.launch.output_features < config.launch.router_experts
+        || config.launch.router_experts == 0
+        || config.launch.router_top_k == 0
+        || config.launch.router_top_k > config.launch.router_experts
+    {
+        return Err(EngineError::Protocol(
+            "invalid micro-step dimensions".to_owned(),
+        ));
+    }
+    if config.ready_timeout.is_zero()
+        || config.step_timeout.is_zero()
+        || config.heartbeat_timeout.is_zero()
+    {
+        return Err(EngineError::Protocol(
+            "timeouts must be positive".to_owned(),
+        ));
+    }
+    if config.launch.num_recurrent_checkpoints > 255 {
+        return Err(EngineError::Protocol(format!(
+            "num_recurrent_checkpoints={} exceeds uint8 SHM replay_mask limit (255)",
+            config.launch.num_recurrent_checkpoints
+        )));
+    }
+    Ok(())
+}
+
+fn check_peer_states_and_heartbeats(
+    arena: &SharedMemoryArena,
+    world_size: usize,
+    step_id: u64,
+    initializing: bool,
+    stall_limit: Duration,
+    now: Instant,
+    hb_tracker: &mut [(u64, Instant)],
+) -> Result<()> {
+    for (peer, tracker) in hb_tracker.iter_mut().enumerate().take(world_size) {
+        let pstate = arena.worker_state(peer)?;
+        let pstatus = pstate.status_code.load(Ordering::Acquire);
+        let perror = pstate.error_code.load(Ordering::Acquire);
+        if pstatus == WORKER_STATUS_ERROR || perror != 0 {
+            return Err(EngineError::Protocol(format!(
+                "rank {peer} reported worker error {perror} in phase {step_id}"
+            )));
+        }
+        if !initializing {
+            let cur_hb = pstate.heartbeat_ns.load(Ordering::Acquire);
+            let pready = pstate.ready_step_id.load(Ordering::Acquire);
+            if cur_hb != tracker.0 {
+                *tracker = (cur_hb, now);
+            } else if cur_hb != 0
+                && pready < step_id
+                && now.duration_since(tracker.1) >= stall_limit
+            {
+                let stalled_secs = now.duration_since(tracker.1).as_secs_f64();
+                return Err(EngineError::Protocol(format!(
+                    "rank {peer} heartbeat stalled for {stalled_secs:.2}s in phase {step_id}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_rank_ready_state(
+    arena: &SharedMemoryArena,
+    rank: usize,
+    step_id: u64,
+    last_published_step: u64,
+    initializing: bool,
+) -> Result<()> {
+    let state = arena.worker_state(rank)?;
+    let status = state.status_code.load(Ordering::Acquire);
+    let error_code = state.error_code.load(Ordering::Acquire);
+    if status == WORKER_STATUS_ERROR || error_code != 0 {
+        return Err(EngineError::Protocol(format!(
+            "rank {rank} reported worker error {error_code} in phase {step_id}"
+        )));
+    }
+    let ready_step = state.ready_step_id.load(Ordering::Acquire);
+    let max_expected_step = last_published_step.max(step_id);
+    let ahead_running = !initializing
+        && status == WORKER_STATUS_RUNNING
+        && last_published_step > step_id
+        && ready_step >= step_id
+        && ready_step <= max_expected_step;
+    if !ahead_running {
+        if !initializing && status == WORKER_STATUS_RUNNING {
+            return Err(EngineError::Protocol(format!(
+                "rank {rank} remained running in phase {step_id}"
+            )));
+        }
+        if status != WORKER_STATUS_READY {
+            return Err(EngineError::Protocol(format!(
+                "rank {rank} has unexpected status {status} in phase {step_id}"
+            )));
+        }
+    }
+    if !initializing && (ready_step < step_id || ready_step > max_expected_step) {
+        return Err(EngineError::Protocol(format!(
+            "rank {rank} completed unexpected step {ready_step} in phase {step_id} (published up to {max_expected_step})"
+        )));
+    }
+    Ok(())
+}
+
+fn slot(step_id: u64) -> usize {
+    (step_id & 1) as usize
+}
+
+fn duration_us(duration: Duration) -> u64 {
+    duration.as_micros().min(u128::from(u64::MAX)) as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn percentiles_are_deterministic() {
+        assert_eq!(percentile(&[10, 20, 30, 40], 50), 20);
+        assert_eq!(percentile(&[10, 20, 30, 40], 95), 30);
+        assert_eq!(percentile(&[], 99), 0);
+    }
+
+    #[test]
+    fn slot_alternates_for_depth_one_overlap() {
+        assert_eq!(slot(1), 1);
+        assert_eq!(slot(2), 0);
+        assert_eq!(slot(3), 1);
+    }
+
+    #[test]
+    fn heartbeat_watchdog_detects_stalled_peer_without_false_positive_on_ready_peer() {
+        let geom = xe_wire::ShmGeometry {
+            world_size: 2,
+            max_seqs: 2,
+            max_step_tokens: 8,
+            max_decoder_rows: 8,
+            max_pages_per_seq: 4,
+            page_block_tokens: 64,
+            spec_verify_width: 1,
+        };
+        let layout = ShmLayout::compute(geom).expect("layout");
+        let name = format!("xengine_hb_test_{}", std::process::id());
+        let mut arena = SharedMemoryArena::create(&name, layout.total_bytes).expect("arena");
+        arena.initialize(&layout).expect("init");
+        arena.unlink_now().expect("unlink");
+
+        let t0 = Instant::now();
+        // Rank 0 finished step 5 (`ready_step_id = 5`); rank 1 is still on step 4 with hb=1000.
+        arena
+            .worker_state(0)
+            .expect("r0")
+            .heartbeat_ns
+            .store(1000, Ordering::Release);
+        arena
+            .worker_state(0)
+            .expect("r0")
+            .ready_step_id
+            .store(5, Ordering::Release);
+        arena
+            .worker_state(1)
+            .expect("r1")
+            .heartbeat_ns
+            .store(2000, Ordering::Release);
+        arena
+            .worker_state(1)
+            .expect("r1")
+            .ready_step_id
+            .store(4, Ordering::Release);
+
+        let mut tracker = vec![(1000u64, t0), (2000u64, t0)];
+        let limit = Duration::from_secs(5);
+
+        // At t0 + 3s, neither rank exceeds the 5s stall limit.
+        assert!(
+            check_peer_states_and_heartbeats(
+                &arena,
+                2,
+                5,
+                false,
+                limit,
+                t0 + Duration::from_secs(3),
+                &mut tracker,
+            )
+            .is_ok()
+        );
+
+        // Rank 1 advances heartbeat at t0 + 4s -> resets timer.
+        arena
+            .worker_state(1)
+            .expect("r1")
+            .heartbeat_ns
+            .store(2500, Ordering::Release);
+        assert!(
+            check_peer_states_and_heartbeats(
+                &arena,
+                2,
+                5,
+                false,
+                limit,
+                t0 + Duration::from_secs(6),
+                &mut tracker,
+            )
+            .is_ok()
+        );
+
+        // Rank 1 freezes after its heartbeat was observed at t0 + 6s -> detected at t0 + 11.5s (5.5s >= 5s),
+        // while rank 0 (`ready_step_id = 5`) is not falsely flagged.
+        let err = check_peer_states_and_heartbeats(
+            &arena,
+            2,
+            5,
+            false,
+            limit,
+            t0 + Duration::from_millis(11_500),
+            &mut tracker,
+        )
+        .expect_err("stalled rank 1 must fail fast");
+        assert!(
+            err.to_string().contains("rank 1 heartbeat stalled"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn done_signal_backlog_preserves_prepublished_completions() {
+        let geom = xe_wire::ShmGeometry {
+            world_size: 1,
+            max_seqs: 2,
+            max_step_tokens: 8,
+            max_decoder_rows: 8,
+            max_pages_per_seq: 4,
+            page_block_tokens: 16,
+            spec_verify_width: 1,
+        };
+        let layout = ShmLayout::compute(geom).expect("layout");
+        let shm_name = format!("xengine_prepub_done_{}", std::process::id());
+        let mut arena = SharedMemoryArena::create(&shm_name, layout.total_bytes).expect("arena");
+        arena.initialize(&layout).expect("init");
+        arena.unlink_now().expect("unlink");
+
+        let done_fd = EventFd::new().expect("eventfd");
+        let mut pending_done = 0u64;
+
+        // Simulate worker completing step 10 AND pre-published tail step 11 (`promise == false`)
+        // before master drains `done_fd` for step 10.
+        {
+            let st = arena.worker_state(0).expect("r0");
+            st.status_code.store(WORKER_STATUS_READY, Ordering::Release);
+            st.ready_step_id.store(10, Ordering::Release);
+            done_fd.write(1).expect("signal 10");
+
+            st.ready_step_id.store(11, Ordering::Release);
+            done_fd.write(1).expect("signal 11");
+        }
+
+        // Phase 10 (`last_published_step = 11`): coalesced read (`2`) must bank `1` signal
+        // and accept `ready_step_id == 11` in `10..=11`.
+        let signals = done_fd.read().expect("read coalesced");
+        assert_eq!(signals, 2);
+        pending_done += signals.saturating_sub(1);
+        assert_eq!(pending_done, 1);
+        verify_rank_ready_state(&arena, 0, 10, 11, false).expect("phase 10 valid");
+
+        // Phase 11 (`last_published_step = 11`): banked signal resolves without blocking on empty fd.
+        assert!(pending_done > 0);
+        pending_done -= 1;
+        assert_eq!(pending_done, 0);
+        verify_rank_ready_state(&arena, 0, 11, 11, false).expect("phase 11 valid");
+
+        // Rogue `ready_step_id` beyond `last_published_step` must still fail fast.
+        arena
+            .worker_state(0)
+            .expect("r0")
+            .ready_step_id
+            .store(12, Ordering::Release);
+        let err = verify_rank_ready_state(&arena, 0, 11, 11, false)
+            .expect_err("step beyond published must fail");
+        assert!(
+            err.to_string().contains("completed unexpected step 12"),
+            "unexpected error: {err}"
+        );
+    }
+}

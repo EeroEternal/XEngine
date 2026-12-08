@@ -1,0 +1,1580 @@
+{
+  "engine": "vllm",
+  "vllm_version": "0.33.0",
+  "model": "Qwen/Qwen3.5-35B-A3B",
+  "container_image": "vllm/vllm-openai:v0.33.0",
+  "dtype": "bfloat16",
+  "tp_size": 8,
+  "seed": 20261111,
+  "git_sha": "9d90e73fead75a6ac1fb249361123ab3d400971d",
+  "collection_timestamp_utc": "2026-11-11T17:19:43.630257+00:00",
+  "serve_args": [
+    "/models/Qwen3.5-35B-A3B",
+    "--served-model-name",
+    "Qwen/Qwen3.5-35B-A3B",
+    "--tensor-parallel-size",
+    "8",
+    "--dtype",
+    "bfloat16",
+    "--max-model-len",
+    "32768",
+    "--gpu-memory-utilization",
+    "0.85",
+    "--no-enable-prefix-caching",
+    "--host",
+    "0.0.0.0",
+    "--port",
+    "8201",
+    "--seed",
+    "20261111"
+  ],
+  "vllm_serve_command": "vllm serve /models/Qwen3.5-35B-A3B --served-model-name Qwen/Qwen3.5-35B-A3B --tensor-parallel-size 8 --dtype bfloat16 --max-model-len 32768 --gpu-memory-utilization 0.85 --no-enable-prefix-caching --host 0.0.0.0 --port 8201 --seed 20261111",
+  "nvidia_driver_version": "595.99.02",
+  "gpu_clocks_mhz": [
+    2752,
+    2760,
+    2602,
+    2790,
+    2730,
+    2715,
+    2647,
+    2722
+  ],
+  "gpu_memory_clocks_mhz": [
+    13801,
+    13801,
+    13801,
+    13801,
+    13801,
+    13801,
+    13801,
+    13801
+  ],
+  "gpus": [
+    {
+      "name": "NVIDIA GeForce RTX 5090",
+      "driver_version": "595.99.02",
+      "graphics_clock_mhz": 2752,
+      "memory_clock_mhz": 13801,
+      "memory_total_mib": 32607
+    },
+    {
+      "name": "NVIDIA GeForce RTX 5090",
+      "driver_version": "595.99.02",
+      "graphics_clock_mhz": 2760,
+      "memory_clock_mhz": 13801,
+      "memory_total_mib": 32607
+    },
+    {
+      "name": "NVIDIA GeForce RTX 5090",
+      "driver_version": "595.99.02",
+      "graphics_clock_mhz": 2602,
+      "memory_clock_mhz": 13801,
+      "memory_total_mib": 32607
+    },
+    {
+      "name": "NVIDIA GeForce RTX 5090",
+      "driver_version": "595.99.02",
+      "graphics_clock_mhz": 2790,
+      "memory_clock_mhz": 13801,
+      "memory_total_mib": 32607
+    },
+    {
+      "name": "NVIDIA GeForce RTX 5090",
+      "driver_version": "595.99.02",
+      "graphics_clock_mhz": 2730,
+      "memory_clock_mhz": 13801,
+      "memory_total_mib": 32607
+    },
+    {
+      "name": "NVIDIA GeForce RTX 5090",
+      "driver_version": "595.99.02",
+      "graphics_clock_mhz": 2715,
+      "memory_clock_mhz": 13801,
+      "memory_total_mib": 32607
+    },
+    {
+      "name": "NVIDIA GeForce RTX 5090",
+      "driver_version": "595.99.02",
+      "graphics_clock_mhz": 2647,
+      "memory_clock_mhz": 13801,
+      "memory_total_mib": 32607
+    },
+    {
+      "name": "NVIDIA GeForce RTX 5090",
+      "driver_version": "595.99.02",
+      "graphics_clock_mhz": 2722,
+      "memory_clock_mhz": 13801,
+      "memory_total_mib": 32607
+    }
+  ],
+  "benchmark": {
+    "backend": "openai-chat",
+    "endpoint": "/v1/chat/completions",
+    "dataset_name": "random",
+    "random_range_ratio": 0.0,
+    "ignore_eos": true,
+    "temperature": 0.0,
+    "prefix_caching_enabled": false,
+    "seed_schedule": "base_seed + round_index * 1000 + tier_index (warmup uses base_seed + 900000)",
+    "rounds": 3,
+    "schedule": "warmup once, then round-major interleaving of all six tiers with distinct per-(round, tier) seeds",
+    "warmup": {
+      "seed": 21161111,
+      "input_len": 512,
+      "output_len": 128,
+      "num_prompts": 32,
+      "max_concurrency": 16,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/warmup.json",
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 128 --random-range-ratio 0.0 --num-prompts 32 --max-concurrency 16 --ignore-eos --temperature 0.0 --seed 21161111 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename warmup.json"
+    },
+    "aggregate_std": "population standard deviation across three rounds"
+  },
+  "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 8 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20261111 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in512_c1.json",
+  "vllm_bench_commands": {
+    "in512_c1": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 8 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20261111 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in512_c1.json",
+    "in512_c16": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 48 --max-concurrency 16 --ignore-eos --temperature 0.0 --seed 20261112 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in512_c16.json",
+    "in512_c128": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 256 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20261113 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in512_c128.json",
+    "in1024_c1": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 20 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20261114 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in1024_c1.json",
+    "in1024_c32": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 200 --max-concurrency 32 --ignore-eos --temperature 0.0 --seed 20261115 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in1024_c32.json",
+    "in1024_c128": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 400 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20261116 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in1024_c128.json"
+  },
+  "rounds": [
+    {
+      "round": 0,
+      "tier": "in512_c1",
+      "seed": 20261111,
+      "input_len": 512,
+      "output_len": 256,
+      "num_prompts": 8,
+      "max_concurrency": 1,
+      "completed": 8,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round0_in512_c1.json",
+      "metrics": {
+        "duration_s": 11.519421040080488,
+        "output_throughput_tok_s": 177.78671279348345,
+        "total_throughput_tok_s": 540.6521715223705,
+        "mean_ttft_ms": 170.3757584327832,
+        "median_ttft_ms": 161.90723632462323,
+        "p99_ttft_ms": 207.8587871650234,
+        "mean_tpot_ms": 4.973529622771357,
+        "median_tpot_ms": 4.965817257214119,
+        "p99_tpot_ms": 5.095203391404129,
+        "mean_itl_ms": 4.975968823174875,
+        "median_itl_ms": 4.8484499566257,
+        "p99_itl_ms": 7.798744533210993
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 8 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20261111 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in512_c1.json"
+    },
+    {
+      "round": 0,
+      "tier": "in512_c16",
+      "seed": 20261112,
+      "input_len": 512,
+      "output_len": 256,
+      "num_prompts": 48,
+      "max_concurrency": 16,
+      "completed": 48,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round0_in512_c16.json",
+      "metrics": {
+        "duration_s": 7.217214832082391,
+        "output_throughput_tok_s": 1702.5958469985756,
+        "total_throughput_tok_s": 5178.3133618064585,
+        "mean_ttft_ms": 460.8696768797624,
+        "median_ttft_ms": 464.8014190606773,
+        "p99_ttft_ms": 729.8372996458784,
+        "mean_tpot_ms": 7.603220779979845,
+        "median_tpot_ms": 7.554774634613127,
+        "p99_tpot_ms": 8.57040554635665,
+        "mean_itl_ms": 7.605706304916092,
+        "median_itl_ms": 6.959549617022276,
+        "p99_itl_ms": 10.019296058453616
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 48 --max-concurrency 16 --ignore-eos --temperature 0.0 --seed 20261112 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in512_c16.json"
+    },
+    {
+      "round": 0,
+      "tier": "in512_c128",
+      "seed": 20261113,
+      "input_len": 512,
+      "output_len": 256,
+      "num_prompts": 256,
+      "max_concurrency": 128,
+      "completed": 256,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round0_in512_c128.json",
+      "metrics": {
+        "duration_s": 20.14110399922356,
+        "output_throughput_tok_s": 3253.8434835809603,
+        "total_throughput_tok_s": 9893.946230935606,
+        "mean_ttft_ms": 1581.0322567831463,
+        "median_ttft_ms": 710.9306077472866,
+        "p99_ttft_ms": 4381.518903071992,
+        "mean_tpot_ms": 32.833857742854676,
+        "median_tpot_ms": 34.42453851138114,
+        "p99_tpot_ms": 36.85074466609341,
+        "mean_itl_ms": 32.84895376940311,
+        "median_itl_ms": 25.199743453413248,
+        "p99_itl_ms": 115.5648724315688
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 256 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20261113 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in512_c128.json"
+    },
+    {
+      "round": 0,
+      "tier": "in1024_c1",
+      "seed": 20261114,
+      "input_len": 1024,
+      "output_len": 256,
+      "num_prompts": 20,
+      "max_concurrency": 1,
+      "completed": 20,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round0_in1024_c1.json",
+      "metrics": {
+        "duration_s": 26.03778298990801,
+        "output_throughput_tok_s": 196.63732515108762,
+        "total_throughput_tok_s": 991.2902342724068,
+        "mean_ttft_ms": 138.70161965023726,
+        "median_ttft_ms": 134.52581246383488,
+        "p99_ttft_ms": 195.15531730838114,
+        "mean_tpot_ms": 4.557508099915496,
+        "median_tpot_ms": 4.5505562011956,
+        "p99_tpot_ms": 4.7503427330258425,
+        "mean_itl_ms": 4.55929605915438,
+        "median_itl_ms": 4.537062020972371,
+        "p99_itl_ms": 5.938554857857523
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 20 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20261114 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in1024_c1.json"
+    },
+    {
+      "round": 0,
+      "tier": "in1024_c32",
+      "seed": 20261115,
+      "input_len": 1024,
+      "output_len": 256,
+      "num_prompts": 200,
+      "max_concurrency": 32,
+      "completed": 200,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round0_in1024_c32.json",
+      "metrics": {
+        "duration_s": 25.59123797994107,
+        "output_throughput_tok_s": 2000.6847671899106,
+        "total_throughput_tok_s": 10084.701654616643,
+        "mean_ttft_ms": 994.9675504514016,
+        "median_ttft_ms": 989.3259149976075,
+        "p99_ttft_ms": 1855.1545456890008,
+        "mean_tpot_ms": 11.16005193155405,
+        "median_tpot_ms": 11.110001594266471,
+        "p99_tpot_ms": 14.640733101934778,
+        "mean_itl_ms": 11.242052787178173,
+        "median_itl_ms": 8.445935556665063,
+        "p99_itl_ms": 107.92211920488624
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 200 --max-concurrency 32 --ignore-eos --temperature 0.0 --seed 20261115 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in1024_c32.json"
+    },
+    {
+      "round": 0,
+      "tier": "in1024_c128",
+      "seed": 20261116,
+      "input_len": 1024,
+      "output_len": 256,
+      "num_prompts": 400,
+      "max_concurrency": 128,
+      "completed": 400,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round0_in1024_c128.json",
+      "metrics": {
+        "duration_s": 39.80524802627042,
+        "output_throughput_tok_s": 2572.5251085590194,
+        "total_throughput_tok_s": 12966.330461233882,
+        "mean_ttft_ms": 1762.2652217606083,
+        "median_ttft_ms": 796.5444927103817,
+        "p99_ttft_ms": 7502.748475312254,
+        "mean_tpot_ms": 40.902911998285894,
+        "median_tpot_ms": 43.98562883885175,
+        "p99_tpot_ms": 47.836845024927136,
+        "mean_itl_ms": 40.913340889100766,
+        "median_itl_ms": 25.702537735924125,
+        "p99_itl_ms": 115.148323639296
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 400 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20261116 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in1024_c128.json"
+    },
+    {
+      "round": 1,
+      "tier": "in512_c1",
+      "seed": 20262111,
+      "input_len": 512,
+      "output_len": 256,
+      "num_prompts": 8,
+      "max_concurrency": 1,
+      "completed": 8,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round1_in512_c1.json",
+      "metrics": {
+        "duration_s": 10.264439372811466,
+        "output_throughput_tok_s": 199.5238050141111,
+        "total_throughput_tok_s": 606.4627374086141,
+        "mean_ttft_ms": 133.14739475026727,
+        "median_ttft_ms": 125.86645013652742,
+        "p99_ttft_ms": 184.4271722761914,
+        "mean_tpot_ms": 4.505184657333016,
+        "median_tpot_ms": 4.513255796194368,
+        "p99_tpot_ms": 4.547815801630564,
+        "mean_itl_ms": 4.505184657333016,
+        "median_itl_ms": 4.468994680792093,
+        "p99_itl_ms": 5.658366763964295
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 8 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20262111 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round1_in512_c1.json"
+    },
+    {
+      "round": 1,
+      "tier": "in512_c16",
+      "seed": 20262112,
+      "input_len": 512,
+      "output_len": 256,
+      "num_prompts": 48,
+      "max_concurrency": 16,
+      "completed": 48,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round1_in512_c16.json",
+      "metrics": {
+        "duration_s": 7.290938114281744,
+        "output_throughput_tok_s": 1685.3798245701519,
+        "total_throughput_tok_s": 5124.031971526392,
+        "mean_ttft_ms": 484.55498123075813,
+        "median_ttft_ms": 485.3242370299995,
+        "p99_ttft_ms": 759.2525962740183,
+        "mean_tpot_ms": 7.604030743918497,
+        "median_tpot_ms": 7.58302741154444,
+        "p99_tpot_ms": 8.588103692704703,
+        "mean_itl_ms": 7.609003949113996,
+        "median_itl_ms": 7.013031747192144,
+        "p99_itl_ms": 10.697157336398968
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 48 --max-concurrency 16 --ignore-eos --temperature 0.0 --seed 20262112 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round1_in512_c16.json"
+    },
+    {
+      "round": 1,
+      "tier": "in512_c128",
+      "seed": 20262113,
+      "input_len": 512,
+      "output_len": 256,
+      "num_prompts": 256,
+      "max_concurrency": 128,
+      "completed": 256,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round1_in512_c128.json",
+      "metrics": {
+        "duration_s": 20.05991538707167,
+        "output_throughput_tok_s": 3267.0127832262456,
+        "total_throughput_tok_s": 9934.388862299742,
+        "mean_ttft_ms": 1567.0260886763572,
+        "median_ttft_ms": 698.2460885774344,
+        "p99_ttft_ms": 4339.951346511953,
+        "mean_tpot_ms": 32.72692278189032,
+        "median_tpot_ms": 34.98431366101345,
+        "p99_tpot_ms": 36.55266242631364,
+        "mean_itl_ms": 32.742973258978054,
+        "median_itl_ms": 25.298707652837038,
+        "p99_itl_ms": 115.50677295308559
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 256 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20262113 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round1_in512_c128.json"
+    },
+    {
+      "round": 1,
+      "tier": "in1024_c1",
+      "seed": 20262114,
+      "input_len": 1024,
+      "output_len": 256,
+      "num_prompts": 20,
+      "max_concurrency": 1,
+      "completed": 20,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round1_in1024_c1.json",
+      "metrics": {
+        "duration_s": 25.95928221894428,
+        "output_throughput_tok_s": 197.23195567647792,
+        "total_throughput_tok_s": 994.2493703144327,
+        "mean_ttft_ms": 137.72191398311406,
+        "median_ttft_ms": 131.31672516465187,
+        "p99_ttft_ms": 221.59757828339923,
+        "mean_tpot_ms": 4.546216309764514,
+        "median_tpot_ms": 4.530125226387207,
+        "p99_tpot_ms": 4.689772892779871,
+        "mean_itl_ms": 4.546216309764514,
+        "median_itl_ms": 4.506198922172189,
+        "p99_itl_ms": 6.1543333483859906
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 20 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20262114 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round1_in1024_c1.json"
+    },
+    {
+      "round": 1,
+      "tier": "in1024_c32",
+      "seed": 20262115,
+      "input_len": 1024,
+      "output_len": 256,
+      "num_prompts": 200,
+      "max_concurrency": 32,
+      "completed": 200,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round1_in1024_c32.json",
+      "metrics": {
+        "duration_s": 26.341031522955745,
+        "output_throughput_tok_s": 1943.7355729740539,
+        "total_throughput_tok_s": 9797.072668741195,
+        "mean_ttft_ms": 1062.4876890378073,
+        "median_ttft_ms": 1041.1511303391308,
+        "p99_ttft_ms": 1946.9871057756234,
+        "mean_tpot_ms": 11.316165396176716,
+        "median_tpot_ms": 11.319420638256798,
+        "p99_tpot_ms": 14.826122262770783,
+        "mean_itl_ms": 11.387167736178773,
+        "median_itl_ms": 8.428319822996855,
+        "p99_itl_ms": 110.34695141483098
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 200 --max-concurrency 32 --ignore-eos --temperature 0.0 --seed 20262115 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round1_in1024_c32.json"
+    },
+    {
+      "round": 1,
+      "tier": "in1024_c128",
+      "seed": 20262116,
+      "input_len": 1024,
+      "output_len": 256,
+      "num_prompts": 400,
+      "max_concurrency": 128,
+      "completed": 400,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round1_in1024_c128.json",
+      "metrics": {
+        "duration_s": 40.298795273993164,
+        "output_throughput_tok_s": 2541.0188891200887,
+        "total_throughput_tok_s": 12808.075191595057,
+        "mean_ttft_ms": 1765.1896244531963,
+        "median_ttft_ms": 773.2806857675314,
+        "p99_ttft_ms": 7679.0890061156815,
+        "mean_tpot_ms": 41.48290240349175,
+        "median_tpot_ms": 44.35161900177013,
+        "p99_tpot_ms": 47.1451989320819,
+        "mean_itl_ms": 41.49469991621302,
+        "median_itl_ms": 25.720180943608284,
+        "p99_itl_ms": 113.8000891543925
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 400 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20262116 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round1_in1024_c128.json"
+    },
+    {
+      "round": 2,
+      "tier": "in512_c1",
+      "seed": 20263111,
+      "input_len": 512,
+      "output_len": 256,
+      "num_prompts": 8,
+      "max_concurrency": 1,
+      "completed": 8,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round2_in512_c1.json",
+      "metrics": {
+        "duration_s": 10.270904944743961,
+        "output_throughput_tok_s": 199.39820405484764,
+        "total_throughput_tok_s": 606.7625037450247,
+        "mean_ttft_ms": 132.8907972201705,
+        "median_ttft_ms": 124.23429265618324,
+        "p99_ttft_ms": 192.0388774992898,
+        "mean_tpot_ms": 4.509478588771148,
+        "median_tpot_ms": 4.501171417388261,
+        "p99_tpot_ms": 4.603448364956707,
+        "mean_itl_ms": 4.509478588771148,
+        "median_itl_ms": 4.460468655452132,
+        "p99_itl_ms": 6.075273910537361
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 8 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20263111 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round2_in512_c1.json"
+    },
+    {
+      "round": 2,
+      "tier": "in512_c16",
+      "seed": 20263112,
+      "input_len": 512,
+      "output_len": 256,
+      "num_prompts": 48,
+      "max_concurrency": 16,
+      "completed": 48,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round2_in512_c16.json",
+      "metrics": {
+        "duration_s": 7.1651295139454305,
+        "output_throughput_tok_s": 1714.9724894831238,
+        "total_throughput_tok_s": 5214.420748052447,
+        "mean_ttft_ms": 432.978868552406,
+        "median_ttft_ms": 441.473770653829,
+        "p99_ttft_ms": 675.1337941549718,
+        "mean_tpot_ms": 7.6455760086746585,
+        "median_tpot_ms": 7.63230281151539,
+        "p99_tpot_ms": 8.621884316498157,
+        "mean_itl_ms": 7.65057638539714,
+        "median_itl_ms": 7.027969695627689,
+        "p99_itl_ms": 10.471695009619005
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 48 --max-concurrency 16 --ignore-eos --temperature 0.0 --seed 20263112 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round2_in512_c16.json"
+    },
+    {
+      "round": 2,
+      "tier": "in512_c128",
+      "seed": 20263113,
+      "input_len": 512,
+      "output_len": 256,
+      "num_prompts": 256,
+      "max_concurrency": 128,
+      "completed": 256,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round2_in512_c128.json",
+      "metrics": {
+        "duration_s": 20.126119604799896,
+        "output_throughput_tok_s": 3256.26605062857,
+        "total_throughput_tok_s": 9901.461578936161,
+        "mean_ttft_ms": 1673.8344728782977,
+        "median_ttft_ms": 1089.5664850249887,
+        "p99_ttft_ms": 4193.468922027387,
+        "mean_tpot_ms": 32.4230296498903,
+        "median_tpot_ms": 33.269393791937645,
+        "p99_tpot_ms": 36.82124623773145,
+        "mean_itl_ms": 32.43843393070911,
+        "median_itl_ms": 25.66393092274666,
+        "p99_itl_ms": 111.97142731398344
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 256 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20263113 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round2_in512_c128.json"
+    },
+    {
+      "round": 2,
+      "tier": "in1024_c1",
+      "seed": 20263114,
+      "input_len": 1024,
+      "output_len": 256,
+      "num_prompts": 20,
+      "max_concurrency": 1,
+      "completed": 20,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round2_in1024_c1.json",
+      "metrics": {
+        "duration_s": 25.849294878076762,
+        "output_throughput_tok_s": 198.07116689834203,
+        "total_throughput_tok_s": 998.4024756469553,
+        "mean_ttft_ms": 138.39689935557544,
+        "median_ttft_ms": 131.58707902766764,
+        "p99_ttft_ms": 228.34349022712547,
+        "mean_tpot_ms": 4.5215324669455494,
+        "median_tpot_ms": 4.527033779624046,
+        "p99_tpot_ms": 4.588585171282437,
+        "mean_itl_ms": 4.5215324669455494,
+        "median_itl_ms": 4.49441559612751,
+        "p99_itl_ms": 5.9420065814629215
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 20 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20263114 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round2_in1024_c1.json"
+    },
+    {
+      "round": 2,
+      "tier": "in1024_c32",
+      "seed": 20263115,
+      "input_len": 1024,
+      "output_len": 256,
+      "num_prompts": 200,
+      "max_concurrency": 32,
+      "completed": 200,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round2_in1024_c32.json",
+      "metrics": {
+        "duration_s": 26.490237469784915,
+        "output_throughput_tok_s": 1932.7875055253596,
+        "total_throughput_tok_s": 9742.155021991028,
+        "mean_ttft_ms": 1076.044506020844,
+        "median_ttft_ms": 1071.5392120182514,
+        "p99_ttft_ms": 1938.8013123488047,
+        "mean_tpot_ms": 11.381412162993323,
+        "median_tpot_ms": 11.271606817585875,
+        "p99_tpot_ms": 14.812662532060024,
+        "mean_itl_ms": 11.465945407566757,
+        "median_itl_ms": 8.440449833869934,
+        "p99_itl_ms": 111.01039441302419
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 200 --max-concurrency 32 --ignore-eos --temperature 0.0 --seed 20263115 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round2_in1024_c32.json"
+    },
+    {
+      "round": 2,
+      "tier": "in1024_c128",
+      "seed": 20263116,
+      "input_len": 1024,
+      "output_len": 256,
+      "num_prompts": 400,
+      "max_concurrency": 128,
+      "completed": 400,
+      "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round2_in1024_c128.json",
+      "metrics": {
+        "duration_s": 39.63126289611682,
+        "output_throughput_tok_s": 2583.818746034294,
+        "total_throughput_tok_s": 13023.960436309344,
+        "mean_ttft_ms": 1653.0664834566414,
+        "median_ttft_ms": 565.7398710027337,
+        "p99_ttft_ms": 7504.185691960155,
+        "mean_tpot_ms": 41.20913990197575,
+        "median_tpot_ms": 43.9924383280324,
+        "p99_tpot_ms": 46.80895976273014,
+        "mean_itl_ms": 41.21439271673377,
+        "median_itl_ms": 27.182237710803747,
+        "p99_itl_ms": 111.74047385342419
+      },
+      "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 400 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20263116 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round2_in1024_c128.json"
+    }
+  ],
+  "tiers": [
+    {
+      "name": "in512_c1",
+      "input_len": 512,
+      "output_len": 256,
+      "num_prompts": 8,
+      "max_concurrency": 1,
+      "rounds": [
+        {
+          "round": 0,
+          "tier": "in512_c1",
+          "seed": 20261111,
+          "input_len": 512,
+          "output_len": 256,
+          "num_prompts": 8,
+          "max_concurrency": 1,
+          "completed": 8,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round0_in512_c1.json",
+          "metrics": {
+            "duration_s": 11.519421040080488,
+            "output_throughput_tok_s": 177.78671279348345,
+            "total_throughput_tok_s": 540.6521715223705,
+            "mean_ttft_ms": 170.3757584327832,
+            "median_ttft_ms": 161.90723632462323,
+            "p99_ttft_ms": 207.8587871650234,
+            "mean_tpot_ms": 4.973529622771357,
+            "median_tpot_ms": 4.965817257214119,
+            "p99_tpot_ms": 5.095203391404129,
+            "mean_itl_ms": 4.975968823174875,
+            "median_itl_ms": 4.8484499566257,
+            "p99_itl_ms": 7.798744533210993
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 8 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20261111 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in512_c1.json"
+        },
+        {
+          "round": 1,
+          "tier": "in512_c1",
+          "seed": 20262111,
+          "input_len": 512,
+          "output_len": 256,
+          "num_prompts": 8,
+          "max_concurrency": 1,
+          "completed": 8,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round1_in512_c1.json",
+          "metrics": {
+            "duration_s": 10.264439372811466,
+            "output_throughput_tok_s": 199.5238050141111,
+            "total_throughput_tok_s": 606.4627374086141,
+            "mean_ttft_ms": 133.14739475026727,
+            "median_ttft_ms": 125.86645013652742,
+            "p99_ttft_ms": 184.4271722761914,
+            "mean_tpot_ms": 4.505184657333016,
+            "median_tpot_ms": 4.513255796194368,
+            "p99_tpot_ms": 4.547815801630564,
+            "mean_itl_ms": 4.505184657333016,
+            "median_itl_ms": 4.468994680792093,
+            "p99_itl_ms": 5.658366763964295
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 8 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20262111 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round1_in512_c1.json"
+        },
+        {
+          "round": 2,
+          "tier": "in512_c1",
+          "seed": 20263111,
+          "input_len": 512,
+          "output_len": 256,
+          "num_prompts": 8,
+          "max_concurrency": 1,
+          "completed": 8,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round2_in512_c1.json",
+          "metrics": {
+            "duration_s": 10.270904944743961,
+            "output_throughput_tok_s": 199.39820405484764,
+            "total_throughput_tok_s": 606.7625037450247,
+            "mean_ttft_ms": 132.8907972201705,
+            "median_ttft_ms": 124.23429265618324,
+            "p99_ttft_ms": 192.0388774992898,
+            "mean_tpot_ms": 4.509478588771148,
+            "median_tpot_ms": 4.501171417388261,
+            "p99_tpot_ms": 4.603448364956707,
+            "mean_itl_ms": 4.509478588771148,
+            "median_itl_ms": 4.460468655452132,
+            "p99_itl_ms": 6.075273910537361
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 8 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20263111 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round2_in512_c1.json"
+        }
+      ],
+      "aggregates": {
+        "duration_s": {
+          "mean": 10.684921785878638,
+          "std": 0.5900859851765592,
+          "min": 10.264439372811466,
+          "max": 11.519421040080488
+        },
+        "output_throughput_tok_s": {
+          "mean": 192.23624062081407,
+          "std": 10.217487777493494,
+          "min": 177.78671279348345,
+          "max": 199.5238050141111
+        },
+        "total_throughput_tok_s": {
+          "mean": 584.6258042253364,
+          "std": 31.094294704823543,
+          "min": 540.6521715223705,
+          "max": 606.7625037450247
+        },
+        "mean_ttft_ms": {
+          "mean": 145.47131680107364,
+          "std": 17.61041113117528,
+          "min": 132.8907972201705,
+          "max": 170.3757584327832
+        },
+        "median_ttft_ms": {
+          "mean": 137.3359930391113,
+          "std": 17.387265109020113,
+          "min": 124.23429265618324,
+          "max": 161.90723632462323
+        },
+        "p99_ttft_ms": {
+          "mean": 194.77494564683488,
+          "std": 9.759600256692247,
+          "min": 184.4271722761914,
+          "max": 207.8587871650234
+        },
+        "mean_tpot_ms": {
+          "mean": 4.662730956291841,
+          "std": 0.21977483595092387,
+          "min": 4.505184657333016,
+          "max": 4.973529622771357
+        },
+        "median_tpot_ms": {
+          "mean": 4.660081490265583,
+          "std": 0.216244117371224,
+          "min": 4.501171417388261,
+          "max": 4.965817257214119
+        },
+        "p99_tpot_ms": {
+          "mean": 4.748822519330466,
+          "std": 0.24597903288619627,
+          "min": 4.547815801630564,
+          "max": 5.095203391404129
+        },
+        "mean_itl_ms": {
+          "mean": 4.663544023093013,
+          "std": 0.22092464966053071,
+          "min": 4.505184657333016,
+          "max": 4.975968823174875
+        },
+        "median_itl_ms": {
+          "mean": 4.592637764289975,
+          "std": 0.18092002208661487,
+          "min": 4.460468655452132,
+          "max": 4.8484499566257
+        },
+        "p99_itl_ms": {
+          "mean": 6.51079506923755,
+          "std": 0.9264855669061205,
+          "min": 5.658366763964295,
+          "max": 7.798744533210993
+        }
+      }
+    },
+    {
+      "name": "in512_c16",
+      "input_len": 512,
+      "output_len": 256,
+      "num_prompts": 48,
+      "max_concurrency": 16,
+      "rounds": [
+        {
+          "round": 0,
+          "tier": "in512_c16",
+          "seed": 20261112,
+          "input_len": 512,
+          "output_len": 256,
+          "num_prompts": 48,
+          "max_concurrency": 16,
+          "completed": 48,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round0_in512_c16.json",
+          "metrics": {
+            "duration_s": 7.217214832082391,
+            "output_throughput_tok_s": 1702.5958469985756,
+            "total_throughput_tok_s": 5178.3133618064585,
+            "mean_ttft_ms": 460.8696768797624,
+            "median_ttft_ms": 464.8014190606773,
+            "p99_ttft_ms": 729.8372996458784,
+            "mean_tpot_ms": 7.603220779979845,
+            "median_tpot_ms": 7.554774634613127,
+            "p99_tpot_ms": 8.57040554635665,
+            "mean_itl_ms": 7.605706304916092,
+            "median_itl_ms": 6.959549617022276,
+            "p99_itl_ms": 10.019296058453616
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 48 --max-concurrency 16 --ignore-eos --temperature 0.0 --seed 20261112 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in512_c16.json"
+        },
+        {
+          "round": 1,
+          "tier": "in512_c16",
+          "seed": 20262112,
+          "input_len": 512,
+          "output_len": 256,
+          "num_prompts": 48,
+          "max_concurrency": 16,
+          "completed": 48,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round1_in512_c16.json",
+          "metrics": {
+            "duration_s": 7.290938114281744,
+            "output_throughput_tok_s": 1685.3798245701519,
+            "total_throughput_tok_s": 5124.031971526392,
+            "mean_ttft_ms": 484.55498123075813,
+            "median_ttft_ms": 485.3242370299995,
+            "p99_ttft_ms": 759.2525962740183,
+            "mean_tpot_ms": 7.604030743918497,
+            "median_tpot_ms": 7.58302741154444,
+            "p99_tpot_ms": 8.588103692704703,
+            "mean_itl_ms": 7.609003949113996,
+            "median_itl_ms": 7.013031747192144,
+            "p99_itl_ms": 10.697157336398968
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 48 --max-concurrency 16 --ignore-eos --temperature 0.0 --seed 20262112 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round1_in512_c16.json"
+        },
+        {
+          "round": 2,
+          "tier": "in512_c16",
+          "seed": 20263112,
+          "input_len": 512,
+          "output_len": 256,
+          "num_prompts": 48,
+          "max_concurrency": 16,
+          "completed": 48,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round2_in512_c16.json",
+          "metrics": {
+            "duration_s": 7.1651295139454305,
+            "output_throughput_tok_s": 1714.9724894831238,
+            "total_throughput_tok_s": 5214.420748052447,
+            "mean_ttft_ms": 432.978868552406,
+            "median_ttft_ms": 441.473770653829,
+            "p99_ttft_ms": 675.1337941549718,
+            "mean_tpot_ms": 7.6455760086746585,
+            "median_tpot_ms": 7.63230281151539,
+            "p99_tpot_ms": 8.621884316498157,
+            "mean_itl_ms": 7.65057638539714,
+            "median_itl_ms": 7.027969695627689,
+            "p99_itl_ms": 10.471695009619005
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 48 --max-concurrency 16 --ignore-eos --temperature 0.0 --seed 20263112 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round2_in512_c16.json"
+        }
+      ],
+      "aggregates": {
+        "duration_s": {
+          "mean": 7.224427486769855,
+          "std": 0.05161374345640897,
+          "min": 7.1651295139454305,
+          "max": 7.290938114281744
+        },
+        "output_throughput_tok_s": {
+          "mean": 1700.9827203506172,
+          "std": 12.134883253102066,
+          "min": 1685.3798245701519,
+          "max": 1714.9724894831238
+        },
+        "total_throughput_tok_s": {
+          "mean": 5172.255360461766,
+          "std": 37.14886508529798,
+          "min": 5124.031971526392,
+          "max": 5214.420748052447
+        },
+        "mean_ttft_ms": {
+          "mean": 459.46784222097557,
+          "std": 21.079179380934956,
+          "min": 432.978868552406,
+          "max": 484.55498123075813
+        },
+        "median_ttft_ms": {
+          "mean": 463.8664755815019,
+          "std": 17.91408086457605,
+          "min": 441.473770653829,
+          "max": 485.3242370299995
+        },
+        "p99_ttft_ms": {
+          "mean": 721.4078966916228,
+          "std": 34.854787744868304,
+          "min": 675.1337941549718,
+          "max": 759.2525962740183
+        },
+        "mean_tpot_ms": {
+          "mean": 7.617609177524334,
+          "std": 0.019778300294996227,
+          "min": 7.603220779979845,
+          "max": 7.6455760086746585
+        },
+        "median_tpot_ms": {
+          "mean": 7.590034952557652,
+          "std": 0.032036268787485826,
+          "min": 7.554774634613127,
+          "max": 7.63230281151539
+        },
+        "p99_tpot_ms": {
+          "mean": 8.593464518519836,
+          "std": 0.021355245786233903,
+          "min": 8.57040554635665,
+          "max": 8.621884316498157
+        },
+        "mean_itl_ms": {
+          "mean": 7.62176221314241,
+          "std": 0.020419125125854656,
+          "min": 7.605706304916092,
+          "max": 7.65057638539714
+        },
+        "median_itl_ms": {
+          "mean": 7.000183686614037,
+          "std": 0.02937267760529372,
+          "min": 6.959549617022276,
+          "max": 7.027969695627689
+        },
+        "p99_itl_ms": {
+          "mean": 10.396049468157196,
+          "std": 0.28185772296404454,
+          "min": 10.019296058453616,
+          "max": 10.697157336398968
+        }
+      }
+    },
+    {
+      "name": "in512_c128",
+      "input_len": 512,
+      "output_len": 256,
+      "num_prompts": 256,
+      "max_concurrency": 128,
+      "rounds": [
+        {
+          "round": 0,
+          "tier": "in512_c128",
+          "seed": 20261113,
+          "input_len": 512,
+          "output_len": 256,
+          "num_prompts": 256,
+          "max_concurrency": 128,
+          "completed": 256,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round0_in512_c128.json",
+          "metrics": {
+            "duration_s": 20.14110399922356,
+            "output_throughput_tok_s": 3253.8434835809603,
+            "total_throughput_tok_s": 9893.946230935606,
+            "mean_ttft_ms": 1581.0322567831463,
+            "median_ttft_ms": 710.9306077472866,
+            "p99_ttft_ms": 4381.518903071992,
+            "mean_tpot_ms": 32.833857742854676,
+            "median_tpot_ms": 34.42453851138114,
+            "p99_tpot_ms": 36.85074466609341,
+            "mean_itl_ms": 32.84895376940311,
+            "median_itl_ms": 25.199743453413248,
+            "p99_itl_ms": 115.5648724315688
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 256 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20261113 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in512_c128.json"
+        },
+        {
+          "round": 1,
+          "tier": "in512_c128",
+          "seed": 20262113,
+          "input_len": 512,
+          "output_len": 256,
+          "num_prompts": 256,
+          "max_concurrency": 128,
+          "completed": 256,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round1_in512_c128.json",
+          "metrics": {
+            "duration_s": 20.05991538707167,
+            "output_throughput_tok_s": 3267.0127832262456,
+            "total_throughput_tok_s": 9934.388862299742,
+            "mean_ttft_ms": 1567.0260886763572,
+            "median_ttft_ms": 698.2460885774344,
+            "p99_ttft_ms": 4339.951346511953,
+            "mean_tpot_ms": 32.72692278189032,
+            "median_tpot_ms": 34.98431366101345,
+            "p99_tpot_ms": 36.55266242631364,
+            "mean_itl_ms": 32.742973258978054,
+            "median_itl_ms": 25.298707652837038,
+            "p99_itl_ms": 115.50677295308559
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 256 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20262113 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round1_in512_c128.json"
+        },
+        {
+          "round": 2,
+          "tier": "in512_c128",
+          "seed": 20263113,
+          "input_len": 512,
+          "output_len": 256,
+          "num_prompts": 256,
+          "max_concurrency": 128,
+          "completed": 256,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round2_in512_c128.json",
+          "metrics": {
+            "duration_s": 20.126119604799896,
+            "output_throughput_tok_s": 3256.26605062857,
+            "total_throughput_tok_s": 9901.461578936161,
+            "mean_ttft_ms": 1673.8344728782977,
+            "median_ttft_ms": 1089.5664850249887,
+            "p99_ttft_ms": 4193.468922027387,
+            "mean_tpot_ms": 32.4230296498903,
+            "median_tpot_ms": 33.269393791937645,
+            "p99_tpot_ms": 36.82124623773145,
+            "mean_itl_ms": 32.43843393070911,
+            "median_itl_ms": 25.66393092274666,
+            "p99_itl_ms": 111.97142731398344
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 512 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 256 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20263113 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round2_in512_c128.json"
+        }
+      ],
+      "aggregates": {
+        "duration_s": {
+          "mean": 20.109046330365043,
+          "std": 0.03527530024189201,
+          "min": 20.05991538707167,
+          "max": 20.14110399922356
+        },
+        "output_throughput_tok_s": {
+          "mean": 3259.0407724785923,
+          "std": 5.72316487592714,
+          "min": 3253.8434835809603,
+          "max": 3267.0127832262456
+        },
+        "total_throughput_tok_s": {
+          "mean": 9909.93222405717,
+          "std": 17.563512926678374,
+          "min": 9893.946230935606,
+          "max": 9934.388862299742
+        },
+        "mean_ttft_ms": {
+          "mean": 1607.2976061126003,
+          "std": 47.39486023825807,
+          "min": 1567.0260886763572,
+          "max": 1673.8344728782977
+        },
+        "median_ttft_ms": {
+          "mean": 832.9143937832365,
+          "std": 181.55430080413237,
+          "min": 698.2460885774344,
+          "max": 1089.5664850249887
+        },
+        "p99_ttft_ms": {
+          "mean": 4304.979723870444,
+          "std": 80.65547981116627,
+          "min": 4193.468922027387,
+          "max": 4381.518903071992
+        },
+        "mean_tpot_ms": {
+          "mean": 32.66127005821176,
+          "std": 0.1740261294307944,
+          "min": 32.4230296498903,
+          "max": 32.833857742854676
+        },
+        "median_tpot_ms": {
+          "mean": 34.22608198811074,
+          "std": 0.7140384130932894,
+          "min": 33.269393791937645,
+          "max": 34.98431366101345
+        },
+        "p99_tpot_ms": {
+          "mean": 36.74155111004617,
+          "std": 0.13410627738380207,
+          "min": 36.55266242631364,
+          "max": 36.85074466609341
+        },
+        "mean_itl_ms": {
+          "mean": 32.676786986363425,
+          "std": 0.17400594147384846,
+          "min": 32.43843393070911,
+          "max": 32.84895376940311
+        },
+        "median_itl_ms": {
+          "mean": 25.387460676332314,
+          "std": 0.1996251922248355,
+          "min": 25.199743453413248,
+          "max": 25.66393092274666
+        },
+        "p99_itl_ms": {
+          "mean": 114.34769089954595,
+          "std": 1.6804394977510648,
+          "min": 111.97142731398344,
+          "max": 115.5648724315688
+        }
+      }
+    },
+    {
+      "name": "in1024_c1",
+      "input_len": 1024,
+      "output_len": 256,
+      "num_prompts": 20,
+      "max_concurrency": 1,
+      "rounds": [
+        {
+          "round": 0,
+          "tier": "in1024_c1",
+          "seed": 20261114,
+          "input_len": 1024,
+          "output_len": 256,
+          "num_prompts": 20,
+          "max_concurrency": 1,
+          "completed": 20,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round0_in1024_c1.json",
+          "metrics": {
+            "duration_s": 26.03778298990801,
+            "output_throughput_tok_s": 196.63732515108762,
+            "total_throughput_tok_s": 991.2902342724068,
+            "mean_ttft_ms": 138.70161965023726,
+            "median_ttft_ms": 134.52581246383488,
+            "p99_ttft_ms": 195.15531730838114,
+            "mean_tpot_ms": 4.557508099915496,
+            "median_tpot_ms": 4.5505562011956,
+            "p99_tpot_ms": 4.7503427330258425,
+            "mean_itl_ms": 4.55929605915438,
+            "median_itl_ms": 4.537062020972371,
+            "p99_itl_ms": 5.938554857857523
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 20 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20261114 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in1024_c1.json"
+        },
+        {
+          "round": 1,
+          "tier": "in1024_c1",
+          "seed": 20262114,
+          "input_len": 1024,
+          "output_len": 256,
+          "num_prompts": 20,
+          "max_concurrency": 1,
+          "completed": 20,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round1_in1024_c1.json",
+          "metrics": {
+            "duration_s": 25.95928221894428,
+            "output_throughput_tok_s": 197.23195567647792,
+            "total_throughput_tok_s": 994.2493703144327,
+            "mean_ttft_ms": 137.72191398311406,
+            "median_ttft_ms": 131.31672516465187,
+            "p99_ttft_ms": 221.59757828339923,
+            "mean_tpot_ms": 4.546216309764514,
+            "median_tpot_ms": 4.530125226387207,
+            "p99_tpot_ms": 4.689772892779871,
+            "mean_itl_ms": 4.546216309764514,
+            "median_itl_ms": 4.506198922172189,
+            "p99_itl_ms": 6.1543333483859906
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 20 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20262114 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round1_in1024_c1.json"
+        },
+        {
+          "round": 2,
+          "tier": "in1024_c1",
+          "seed": 20263114,
+          "input_len": 1024,
+          "output_len": 256,
+          "num_prompts": 20,
+          "max_concurrency": 1,
+          "completed": 20,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round2_in1024_c1.json",
+          "metrics": {
+            "duration_s": 25.849294878076762,
+            "output_throughput_tok_s": 198.07116689834203,
+            "total_throughput_tok_s": 998.4024756469553,
+            "mean_ttft_ms": 138.39689935557544,
+            "median_ttft_ms": 131.58707902766764,
+            "p99_ttft_ms": 228.34349022712547,
+            "mean_tpot_ms": 4.5215324669455494,
+            "median_tpot_ms": 4.527033779624046,
+            "p99_tpot_ms": 4.588585171282437,
+            "mean_itl_ms": 4.5215324669455494,
+            "median_itl_ms": 4.49441559612751,
+            "p99_itl_ms": 5.9420065814629215
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 20 --max-concurrency 1 --ignore-eos --temperature 0.0 --seed 20263114 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round2_in1024_c1.json"
+        }
+      ],
+      "aggregates": {
+        "duration_s": {
+          "mean": 25.94878669564302,
+          "std": 0.07730700305687177,
+          "min": 25.849294878076762,
+          "max": 26.03778298990801
+        },
+        "output_throughput_tok_s": {
+          "mean": 197.31348257530252,
+          "std": 0.5881952711281966,
+          "min": 196.63732515108762,
+          "max": 198.07116689834203
+        },
+        "total_throughput_tok_s": {
+          "mean": 994.6473600779315,
+          "std": 2.917166574074609,
+          "min": 991.2902342724068,
+          "max": 998.4024756469553
+        },
+        "mean_ttft_ms": {
+          "mean": 138.27347766297558,
+          "std": 0.4093738993483319,
+          "min": 137.72191398311406,
+          "max": 138.70161965023726
+        },
+        "median_ttft_ms": {
+          "mean": 132.4765388853848,
+          "std": 1.4532525479792093,
+          "min": 131.31672516465187,
+          "max": 134.52581246383488
+        },
+        "p99_ttft_ms": {
+          "mean": 215.03212860630197,
+          "std": 14.322303178795213,
+          "min": 195.15531730838114,
+          "max": 228.34349022712547
+        },
+        "mean_tpot_ms": {
+          "mean": 4.54175229220852,
+          "std": 0.015022364027281465,
+          "min": 4.5215324669455494,
+          "max": 4.557508099915496
+        },
+        "median_tpot_ms": {
+          "mean": 4.53590506906895,
+          "std": 0.010436506925747538,
+          "min": 4.527033779624046,
+          "max": 4.5505562011956
+        },
+        "p99_tpot_ms": {
+          "mean": 4.676233599029383,
+          "std": 0.06672761323340028,
+          "min": 4.588585171282437,
+          "max": 4.7503427330258425
+        },
+        "mean_itl_ms": {
+          "mean": 4.542348278621481,
+          "std": 0.01565765995333302,
+          "min": 4.5215324669455494,
+          "max": 4.55929605915438
+        },
+        "median_itl_ms": {
+          "mean": 4.512558846424024,
+          "std": 0.01798176604932341,
+          "min": 4.49441559612751,
+          "max": 4.537062020972371
+        },
+        "p99_itl_ms": {
+          "mean": 6.011631595902145,
+          "std": 0.10091521596677935,
+          "min": 5.938554857857523,
+          "max": 6.1543333483859906
+        }
+      }
+    },
+    {
+      "name": "in1024_c32",
+      "input_len": 1024,
+      "output_len": 256,
+      "num_prompts": 200,
+      "max_concurrency": 32,
+      "rounds": [
+        {
+          "round": 0,
+          "tier": "in1024_c32",
+          "seed": 20261115,
+          "input_len": 1024,
+          "output_len": 256,
+          "num_prompts": 200,
+          "max_concurrency": 32,
+          "completed": 200,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round0_in1024_c32.json",
+          "metrics": {
+            "duration_s": 25.59123797994107,
+            "output_throughput_tok_s": 2000.6847671899106,
+            "total_throughput_tok_s": 10084.701654616643,
+            "mean_ttft_ms": 994.9675504514016,
+            "median_ttft_ms": 989.3259149976075,
+            "p99_ttft_ms": 1855.1545456890008,
+            "mean_tpot_ms": 11.16005193155405,
+            "median_tpot_ms": 11.110001594266471,
+            "p99_tpot_ms": 14.640733101934778,
+            "mean_itl_ms": 11.242052787178173,
+            "median_itl_ms": 8.445935556665063,
+            "p99_itl_ms": 107.92211920488624
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 200 --max-concurrency 32 --ignore-eos --temperature 0.0 --seed 20261115 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in1024_c32.json"
+        },
+        {
+          "round": 1,
+          "tier": "in1024_c32",
+          "seed": 20262115,
+          "input_len": 1024,
+          "output_len": 256,
+          "num_prompts": 200,
+          "max_concurrency": 32,
+          "completed": 200,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round1_in1024_c32.json",
+          "metrics": {
+            "duration_s": 26.341031522955745,
+            "output_throughput_tok_s": 1943.7355729740539,
+            "total_throughput_tok_s": 9797.072668741195,
+            "mean_ttft_ms": 1062.4876890378073,
+            "median_ttft_ms": 1041.1511303391308,
+            "p99_ttft_ms": 1946.9871057756234,
+            "mean_tpot_ms": 11.316165396176716,
+            "median_tpot_ms": 11.319420638256798,
+            "p99_tpot_ms": 14.826122262770783,
+            "mean_itl_ms": 11.387167736178773,
+            "median_itl_ms": 8.428319822996855,
+            "p99_itl_ms": 110.34695141483098
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 200 --max-concurrency 32 --ignore-eos --temperature 0.0 --seed 20262115 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round1_in1024_c32.json"
+        },
+        {
+          "round": 2,
+          "tier": "in1024_c32",
+          "seed": 20263115,
+          "input_len": 1024,
+          "output_len": 256,
+          "num_prompts": 200,
+          "max_concurrency": 32,
+          "completed": 200,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round2_in1024_c32.json",
+          "metrics": {
+            "duration_s": 26.490237469784915,
+            "output_throughput_tok_s": 1932.7875055253596,
+            "total_throughput_tok_s": 9742.155021991028,
+            "mean_ttft_ms": 1076.044506020844,
+            "median_ttft_ms": 1071.5392120182514,
+            "p99_ttft_ms": 1938.8013123488047,
+            "mean_tpot_ms": 11.381412162993323,
+            "median_tpot_ms": 11.271606817585875,
+            "p99_tpot_ms": 14.812662532060024,
+            "mean_itl_ms": 11.465945407566757,
+            "median_itl_ms": 8.440449833869934,
+            "p99_itl_ms": 111.01039441302419
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 200 --max-concurrency 32 --ignore-eos --temperature 0.0 --seed 20263115 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round2_in1024_c32.json"
+        }
+      ],
+      "aggregates": {
+        "duration_s": {
+          "mean": 26.140835657560576,
+          "std": 0.3933690456182031,
+          "min": 25.59123797994107,
+          "max": 26.490237469784915
+        },
+        "output_throughput_tok_s": {
+          "mean": 1959.0692818964415,
+          "std": 29.76408918337115,
+          "min": 1932.7875055253596,
+          "max": 2000.6847671899106
+        },
+        "total_throughput_tok_s": {
+          "mean": 9874.643115116289,
+          "std": 150.21635395635312,
+          "min": 9742.155021991028,
+          "max": 10084.701654616643
+        },
+        "mean_ttft_ms": {
+          "mean": 1044.4999151700176,
+          "std": 35.459255375161554,
+          "min": 994.9675504514016,
+          "max": 1076.044506020844
+        },
+        "median_ttft_ms": {
+          "mean": 1034.0054191183299,
+          "std": 33.94164053577322,
+          "min": 989.3259149976075,
+          "max": 1071.5392120182514
+        },
+        "p99_ttft_ms": {
+          "mean": 1913.6476546044762,
+          "std": 41.49565958390425,
+          "min": 1855.1545456890008,
+          "max": 1946.9871057756234
+        },
+        "mean_tpot_ms": {
+          "mean": 11.28587649690803,
+          "std": 0.09287321493984402,
+          "min": 11.16005193155405,
+          "max": 11.381412162993323
+        },
+        "median_tpot_ms": {
+          "mean": 11.233676350036381,
+          "std": 0.08960328964514627,
+          "min": 11.110001594266471,
+          "max": 11.319420638256798
+        },
+        "p99_tpot_ms": {
+          "mean": 14.759839298921861,
+          "std": 0.08439986456642376,
+          "min": 14.640733101934778,
+          "max": 14.826122262770783
+        },
+        "mean_itl_ms": {
+          "mean": 11.3650553103079,
+          "std": 0.09273149734417026,
+          "min": 11.242052787178173,
+          "max": 11.465945407566757
+        },
+        "median_itl_ms": {
+          "mean": 8.438235071177283,
+          "std": 0.007360135800643742,
+          "min": 8.428319822996855,
+          "max": 8.445935556665063
+        },
+        "p99_itl_ms": {
+          "mean": 109.75982167758048,
+          "std": 1.3273788548797352,
+          "min": 107.92211920488624,
+          "max": 111.01039441302419
+        }
+      }
+    },
+    {
+      "name": "in1024_c128",
+      "input_len": 1024,
+      "output_len": 256,
+      "num_prompts": 400,
+      "max_concurrency": 128,
+      "rounds": [
+        {
+          "round": 0,
+          "tier": "in1024_c128",
+          "seed": 20261116,
+          "input_len": 1024,
+          "output_len": 256,
+          "num_prompts": 400,
+          "max_concurrency": 128,
+          "completed": 400,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round0_in1024_c128.json",
+          "metrics": {
+            "duration_s": 39.80524802627042,
+            "output_throughput_tok_s": 2572.5251085590194,
+            "total_throughput_tok_s": 12966.330461233882,
+            "mean_ttft_ms": 1762.2652217606083,
+            "median_ttft_ms": 796.5444927103817,
+            "p99_ttft_ms": 7502.748475312254,
+            "mean_tpot_ms": 40.902911998285894,
+            "median_tpot_ms": 43.98562883885175,
+            "p99_tpot_ms": 47.836845024927136,
+            "mean_itl_ms": 40.913340889100766,
+            "median_itl_ms": 25.702537735924125,
+            "p99_itl_ms": 115.148323639296
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 400 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20261116 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round0_in1024_c128.json"
+        },
+        {
+          "round": 1,
+          "tier": "in1024_c128",
+          "seed": 20262116,
+          "input_len": 1024,
+          "output_len": 256,
+          "num_prompts": 400,
+          "max_concurrency": 128,
+          "completed": 400,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round1_in1024_c128.json",
+          "metrics": {
+            "duration_s": 40.298795273993164,
+            "output_throughput_tok_s": 2541.0188891200887,
+            "total_throughput_tok_s": 12808.075191595057,
+            "mean_ttft_ms": 1765.1896244531963,
+            "median_ttft_ms": 773.2806857675314,
+            "p99_ttft_ms": 7679.0890061156815,
+            "mean_tpot_ms": 41.48290240349175,
+            "median_tpot_ms": 44.35161900177013,
+            "p99_tpot_ms": 47.1451989320819,
+            "mean_itl_ms": 41.49469991621302,
+            "median_itl_ms": 25.720180943608284,
+            "p99_itl_ms": 113.8000891543925
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 400 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20262116 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round1_in1024_c128.json"
+        },
+        {
+          "round": 2,
+          "tier": "in1024_c128",
+          "seed": 20263116,
+          "input_len": 1024,
+          "output_len": 256,
+          "num_prompts": 400,
+          "max_concurrency": 128,
+          "completed": 400,
+          "raw_result_file": "docs/benchmarks/phase2_vllm_raw/round2_in1024_c128.json",
+          "metrics": {
+            "duration_s": 39.63126289611682,
+            "output_throughput_tok_s": 2583.818746034294,
+            "total_throughput_tok_s": 13023.960436309344,
+            "mean_ttft_ms": 1653.0664834566414,
+            "median_ttft_ms": 565.7398710027337,
+            "p99_ttft_ms": 7504.185691960155,
+            "mean_tpot_ms": 41.20913990197575,
+            "median_tpot_ms": 43.9924383280324,
+            "p99_tpot_ms": 46.80895976273014,
+            "mean_itl_ms": 41.21439271673377,
+            "median_itl_ms": 27.182237710803747,
+            "p99_itl_ms": 111.74047385342419
+          },
+          "vllm_bench_command": "vllm bench serve --backend openai-chat --endpoint /v1/chat/completions --base-url http://127.0.0.1:8201 --model Qwen/Qwen3.5-35B-A3B --tokenizer /models/Qwen3.5-35B-A3B --dataset-name random --random-input-len 1024 --random-output-len 256 --random-range-ratio 0.0 --num-prompts 400 --max-concurrency 128 --ignore-eos --temperature 0.0 --seed 20263116 --percentile-metrics ttft,tpot,itl --metric-percentiles 99 --save-result --result-dir docs/benchmarks/phase2_vllm_raw --result-filename round2_in1024_c128.json"
+        }
+      ],
+      "aggregates": {
+        "duration_s": {
+          "mean": 39.9117687321268,
+          "std": 0.2827364667676918,
+          "min": 39.63126289611682,
+          "max": 40.298795273993164
+        },
+        "output_throughput_tok_s": {
+          "mean": 2565.7875812378006,
+          "std": 18.110818935509858,
+          "min": 2541.0188891200887,
+          "max": 2583.818746034294
+        },
+        "total_throughput_tok_s": {
+          "mean": 12932.788696379428,
+          "std": 91.27028437010787,
+          "min": 12808.075191595057,
+          "max": 13023.960436309344
+        },
+        "mean_ttft_ms": {
+          "mean": 1726.840443223482,
+          "std": 52.17972714593706,
+          "min": 1653.0664834566414,
+          "max": 1765.1896244531963
+        },
+        "median_ttft_ms": {
+          "mean": 711.855016493549,
+          "std": 103.75460788071096,
+          "min": 565.7398710027337,
+          "max": 796.5444927103817
+        },
+        "p99_ttft_ms": {
+          "mean": 7562.007724462696,
+          "std": 82.7910473543783,
+          "min": 7502.748475312254,
+          "max": 7679.0890061156815
+        },
+        "mean_tpot_ms": {
+          "mean": 41.19831810125113,
+          "std": 0.23690370907593877,
+          "min": 40.902911998285894,
+          "max": 41.48290240349175
+        },
+        "median_tpot_ms": {
+          "mean": 44.10989538955143,
+          "std": 0.17094701092008815,
+          "min": 43.98562883885175,
+          "max": 44.35161900177013
+        },
+        "p99_tpot_ms": {
+          "mean": 47.26366790657972,
+          "std": 0.42791214168282415,
+          "min": 46.80895976273014,
+          "max": 47.836845024927136
+        },
+        "mean_itl_ms": {
+          "mean": 41.20747784068252,
+          "std": 0.23738918991721933,
+          "min": 40.913340889100766,
+          "max": 41.49469991621302
+        },
+        "median_itl_ms": {
+          "mean": 26.201652130112052,
+          "std": 0.6934161239783311,
+          "min": 25.702537735924125,
+          "max": 27.182237710803747
+        },
+        "p99_itl_ms": {
+          "mean": 113.56296221570422,
+          "std": 1.401316507087859,
+          "min": 111.74047385342419,
+          "max": 115.148323639296
+        }
+      }
+    }
+  ]
+}

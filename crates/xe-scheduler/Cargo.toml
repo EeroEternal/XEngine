@@ -1,0 +1,16 @@
+[package]
+name = "xe-scheduler"
+description = "Unified step scheduler with CED row narrowing and DSpark speculative slot planning"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+libc = "0.2"
+xe-shm = { path = "../xe-shm" }
+xe-kv = { path = "../xe-kv" }
+xe-wire = { path = "../xe-wire" }
+
+[lints]
+workspace = true

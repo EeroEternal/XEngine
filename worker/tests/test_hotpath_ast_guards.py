@@ -1,0 +1,994 @@
+# Copyright (c) 2026 xengine Contributors
+# SPDX-License-Identifier: MIT
+
+"""Static AST guards for SM120 worker hot paths and runtime env configuration.
+
+Enforces the invariants documented in `docs/architecture/invariants-and-lessons.md` and `#31`:
+1. Zero `.item()`, `.cpu()`, or `dist.broadcast(...)` in model/speculative runners,
+   and `.tolist()` only on explicit CPU staging buffers.
+2. Zero `torch.cuda.synchronize()` or `dist.barrier(...)` inside per-step / per-draft
+   execution methods (`launch`, `finish`, `execute`, `draft`, `_draft_batch`, etc.).
+3. Zero scalar literals passed to `torch.where(..., out=<scalar>)` (CUDAGraph hazard).
+4. Zero explicit `int32` casts passed as the `index` argument to `index_select` or
+   `index_copy_` (PyTorch requires `int64` index tensors).
+5. All `XENGINE_*` `os.environ` lookups in `xengine_worker` live in `env_config.py`.
+"""
+
+from __future__ import annotations
+
+import ast
+from io import StringIO
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+import textwrap
+import tokenize
+
+WORKER_PKG = Path(__file__).resolve().parents[1] / "xengine_worker"
+CSRC_DIR = WORKER_PKG / "kernels_sm120" / "csrc"
+
+HOTPATH_TOPLEVEL_FILES: tuple[str, ...] = (
+    "sampler.py",
+    "spec_decode.py",
+)
+
+# Default-deny: every `models/**/*.py` and `kernels_*/**/*.py` module is scanned
+# automatically unless explicitly listed here with a justification.
+HOTPATH_IGNORED_FILES: frozenset[str] = frozenset()
+
+# Scoped, exact-count `.item()` exemptions for audited non-decode / init / reference
+# functions inside kernel modules. All other hazards (`.cpu()`, `.tolist()`,
+# `dist.broadcast`, and step-method `synchronize`/`barrier`) remain forbidden everywhere,
+# and any new `.item()` call in these files or functions fails immediately.
+HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS: dict[tuple[str, str], int] = {
+    # One-time startup PXB IPC handle exchange on CPU status/ptr tensors.
+    ("kernels_sm120/shm_allreduce.py", "_init_pxb_ipc"): 3,
+    # CPU/PyTorch reference fallback for prefill top-k tie canonicalization.
+    ("kernels_sm120/topk_canon.py", "canonicalize_prefill_topk_torch"): 3,
+    # Non-captured large-prefill (rows >= 512) exact MoE tile-count trim.
+    ("kernels_sail/dsv41_sail_ops.py", "dsv41_moe_tp8_forward"): 1,
+    # Prefill-only candidate block union compaction count readback.
+    ("kernels_sail/dsv41_sail_ops.py", "cand_mask_tile_union_compact"): 1,
+}
+
+
+def discover_hotpath_files(
+    worker_pkg: Path = WORKER_PKG,
+    ignored: frozenset[str] = HOTPATH_IGNORED_FILES,
+) -> tuple[str, ...]:
+    """Discover all guarded hot-path modules (default-deny for models/ and kernels_*/)."""
+    discovered: set[str] = set(HOTPATH_TOPLEVEL_FILES)
+    for pattern in ("models/**/*.py", "kernels_*/**/*.py"):
+        for path in worker_pkg.glob(pattern):
+            rel = path.relative_to(worker_pkg).as_posix()
+            if rel not in ignored:
+                discovered.add(rel)
+    return tuple(sorted(discovered))
+
+STEP_EXECUTION_METHODS: frozenset[str] = frozenset(
+    {
+        "launch",
+        "finish",
+        "execute",
+        "draft",
+        "_draft_batch",
+        "_run_draft_forward_and_markov",
+        "_forward_gpu",
+        "_run_decode_bucket_forward",
+        "_run_prefill_varlen_forward",
+        "_apply_stochastic_sampling",
+        "apply_logit_bitmask",
+        "sample_tp8_logits",
+        "splitmix64_uniform_f32",
+        "position_row_keys",
+        "keyed_exponential_race_sample",
+        "reset_and_apply_penalties",
+        "record_sampled",
+    }
+)
+
+ALLOWED_CPU_STAGING_TOLIST_SUBSTRINGS: tuple[str, ...] = (
+    "out_io_cpu",
+    "draft_out_tokens_cpu",
+)
+
+
+def _attr_chain(node: ast.AST) -> str:
+    parts: list[str] = []
+    cur = node
+    while isinstance(cur, ast.Attribute):
+        parts.append(cur.attr)
+        cur = cur.value
+    if isinstance(cur, ast.Name):
+        parts.append(cur.id)
+        return ".".join(reversed(parts))
+    return ""
+
+
+def _is_explicit_int32_expr(node: ast.AST) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    if isinstance(node.func, ast.Attribute) and node.func.attr == "int" and not node.args:
+        return True
+    if isinstance(node.func, ast.Attribute) and node.func.attr == "to":
+        for arg in node.args:
+            if _attr_chain(arg) in {"torch.int32", "torch.int"}:
+                return True
+        for kw in node.keywords:
+            if kw.arg == "dtype" and _attr_chain(kw.value) in {"torch.int32", "torch.int"}:
+                return True
+    for kw in node.keywords:
+        if kw.arg == "dtype" and _attr_chain(kw.value) in {"torch.int32", "torch.int"}:
+            return True
+    return False
+
+
+def scan_hotpath_source(
+    source: str,
+    rel_path: str,
+    allowed_item_counts: dict[tuple[str, str], int] | None = None,
+) -> list[str]:
+    """Scan a model/kernel/speculative runner source string for hot-path sync/copy hazards."""
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+    allowed_map = (
+        HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS
+        if allowed_item_counts is None
+        else allowed_item_counts
+    )
+    observed_allowed_items: dict[tuple[str, str], list[int]] = {}
+
+    class _HotpathVisitor(ast.NodeVisitor):
+        def __init__(self) -> None:
+            self._fn_stack: list[str] = []
+
+        def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+            self._fn_stack.append(node.name)
+            self.generic_visit(node)
+            self._fn_stack.pop()
+
+        def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+            self._fn_stack.append(node.name)
+            self.generic_visit(node)
+            self._fn_stack.pop()
+
+        def visit_Call(self, node: ast.Call) -> None:
+            chain = _attr_chain(node.func)
+            enclosing = self._fn_stack[-1] if self._fn_stack else ""
+            if isinstance(node.func, ast.Attribute) and node.func.attr == "item":
+                key = (rel_path, enclosing)
+                if key in allowed_map:
+                    observed_allowed_items.setdefault(key, []).append(node.lineno)
+                else:
+                    violations.append(
+                        f"[XEngine-AST-01] {rel_path}:{node.lineno}: forbidden `.item()` in guarded module "
+                        "| forces implicit host-device synchronization on the GPU hot path "
+                        "| Fix: keep scalars on-device or read from pre-allocated pinned CPU staging buffers "
+                        "(`out_io_cpu` / `draft_out_tokens_cpu`)."
+                    )
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "cpu":
+                violations.append(
+                    f"[XEngine-AST-02] {rel_path}:{node.lineno}: forbidden `.cpu()` in guarded module "
+                    "| stalls the CUDA/PPU stream and breaks CUDA Graph capture "
+                    "| Fix: copy asynchronously into a persistent pinned staging tensor via `.copy_(..., non_blocking=True)`."
+                )
+            elif isinstance(node.func, ast.Attribute) and node.func.attr == "tolist":
+                expr_src = ast.unparse(node.func.value)
+                if not any(tok in expr_src for tok in ALLOWED_CPU_STAGING_TOLIST_SUBSTRINGS):
+                    violations.append(
+                        f"[XEngine-AST-03] {rel_path}:{node.lineno}: `.tolist()` on non-staging expression `{expr_src}` "
+                        "| triggers implicit device-to-host sync when called on GPU tensors "
+                        "| Fix: only call `.tolist()` on audited CPU staging buffers (`out_io_cpu` / `draft_out_tokens_cpu`)."
+                    )
+            elif chain in {"dist.broadcast", "torch.distributed.broadcast"}:
+                violations.append(
+                    f"[XEngine-AST-04] {rel_path}:{node.lineno}: forbidden `{chain}(...)` "
+                    "| adds ~50us non-P2P PCIe barrier latency per step "
+                    "| Fix: use deterministic all-rank SHM collective argmax/sampling (`shm_allreduce` / `ppu_collectives`)."
+                )
+
+            if any(fn in STEP_EXECUTION_METHODS for fn in self._fn_stack) and chain in {
+                "torch.cuda.synchronize",
+                "dist.barrier",
+                "torch.distributed.barrier",
+            }:
+                violations.append(
+                    f"[XEngine-AST-05] {rel_path}:{node.lineno}: forbidden `{chain}()` inside `{enclosing}` "
+                    "| breaks asynchronous step overlap and CUDAGraph execution "
+                    "| Fix: synchronize via stream-ordered CUDA Events or move one-time sync out of per-step methods."
+                )
+
+            self.generic_visit(node)
+
+    _HotpathVisitor().visit(tree)
+
+    for (path_key, fn_name), expected_count in sorted(allowed_map.items()):
+        if path_key != rel_path:
+            continue
+        lines = observed_allowed_items.get((path_key, fn_name), [])
+        if len(lines) > expected_count:
+            violations.append(
+                f"{rel_path}: `{fn_name}` has {len(lines)} `.item()` calls (lines {lines}), "
+                f"exceeding audited budget {expected_count}"
+            )
+        elif len(lines) < expected_count:
+            violations.append(
+                f"{rel_path}: `{fn_name}` has {len(lines)} `.item()` calls, "
+                f"below audited budget {expected_count} — tighten HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS"
+            )
+
+    return violations
+
+
+def scan_tensor_api_hazards(source: str, rel_path: str) -> list[str]:
+    """Scan any worker Python module for `torch.where(..., out=scalar)` and `int32` indexing."""
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        chain = _attr_chain(node.func)
+        func_attr = node.func.attr if isinstance(node.func, ast.Attribute) else ""
+
+        if chain == "torch.where" or func_attr == "where":
+            for kw in node.keywords:
+                if (
+                    kw.arg == "out"
+                    and isinstance(kw.value, ast.Constant)
+                    and isinstance(kw.value.value, int | float | bool)
+                ):
+                    violations.append(
+                        f"[XEngine-AST-06] {rel_path}:{node.lineno}: scalar literal `out={kw.value.value!r}` in `where(...)` "
+                        "| PyTorch CUDA `where(..., out=...)` rejects Python scalars "
+                        "| Fix: pass a pre-allocated constant device Tensor instead of a scalar literal."
+                    )
+
+        if chain in {"torch.index_select", "torch.index_copy"}:
+            idx_arg = node.args[2] if len(node.args) >= 3 else None
+            if idx_arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "index":
+                        idx_arg = kw.value
+                        break
+            if idx_arg is not None and _is_explicit_int32_expr(idx_arg):
+                violations.append(
+                    f"[XEngine-AST-07] {rel_path}:{node.lineno}: explicit int32 index in `{chain}(...)` "
+                    "| raises CUDA RuntimeError expecting int64 index tensor "
+                    "| Fix: cast the index tensor via `.to(torch.int64)` or `.long()`."
+                )
+        elif func_attr in {"index_select", "index_copy_", "index_copy"}:
+            idx_arg = node.args[1] if len(node.args) >= 2 else None
+            if idx_arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "index":
+                        idx_arg = kw.value
+                        break
+            if idx_arg is not None and _is_explicit_int32_expr(idx_arg):
+                violations.append(
+                    f"[XEngine-AST-07] {rel_path}:{node.lineno}: explicit int32 index in `.{func_attr}(...)` "
+                    "| raises CUDA RuntimeError expecting int64 index tensor "
+                    "| Fix: cast the index tensor via `.to(torch.int64)` or `.long()`."
+                )
+
+    return violations
+
+
+def scan_direct_xengine_environ_reads(source: str, rel_path: str) -> list[str]:
+    """Ensure `XENGINE_*` `os.environ` / `os.getenv` reads live only in `env_config.py`."""
+    if rel_path == "env_config.py":
+        return []
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Call)
+            and _attr_chain(node.func) in {"os.environ.get", "os.environ.pop", "os.getenv"}
+            and node.args
+            and isinstance(node.args[0], ast.Constant)
+            and isinstance(node.args[0].value, str)
+            and node.args[0].value.startswith("XENGINE_")
+        ):
+            call_name = _attr_chain(node.func)
+            violations.append(
+                f"[XEngine-AST-08] {rel_path}:{node.lineno}: direct `{call_name}({node.args[0].value!r})` outside `env_config.py` "
+                "| fragments runtime configuration and breaks SystemIdentity determinism "
+                "| Fix: declare the knob in `xengine_worker/env_config.py` and read it through the typed config object."
+            )
+        elif (
+            isinstance(node, ast.Subscript)
+            and _attr_chain(node.value) == "os.environ"
+            and isinstance(node.slice, ast.Constant)
+            and isinstance(node.slice.value, str)
+            and node.slice.value.startswith("XENGINE_")
+        ):
+            violations.append(
+                f"[XEngine-AST-08] {rel_path}:{node.lineno}: direct `os.environ[{node.slice.value!r}]` outside `env_config.py` "
+                "| fragments runtime configuration and breaks SystemIdentity determinism "
+                "| Fix: declare the knob in `xengine_worker/env_config.py` and read it through the typed config object."
+            )
+        elif (
+            isinstance(node, ast.Compare)
+            and isinstance(node.left, ast.Constant)
+            and isinstance(node.left.value, str)
+            and node.left.value.startswith("XENGINE_")
+            and any(isinstance(op, ast.In | ast.NotIn) for op in node.ops)
+            and any(_attr_chain(comp) == "os.environ" for comp in node.comparators)
+        ):
+            violations.append(
+                f"[XEngine-AST-08] {rel_path}:{node.lineno}: direct `{node.left.value!r} in os.environ` check outside `env_config.py` "
+                "| fragments runtime configuration and breaks SystemIdentity determinism "
+                "| Fix: declare the knob in `xengine_worker/env_config.py` and read it through the typed config object."
+            )
+    return violations
+
+
+def test_hotpath_runner_modules_have_zero_sync_or_host_copy_hazards() -> None:
+    hotpath_files = discover_hotpath_files()
+    assert "models/deepseek_v41.py" in hotpath_files
+    assert "models/deepseek_v41_sail.py" in hotpath_files
+    assert "kernels_sail/dsv41_sail_ops.py" in hotpath_files
+    assert "kernels_sm120/b12x_dsv41.py" in hotpath_files
+
+    discovered_set = set(hotpath_files)
+    stale_exemptions = [
+        key for key in HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS if key[0] not in discovered_set
+    ]
+    assert stale_exemptions == [], f"Stale .item() exemptions: {stale_exemptions}"
+
+    violations: list[str] = []
+    for rel in hotpath_files:
+        path = WORKER_PKG / rel
+        assert path.is_file(), f"Missing guarded hot-path module: {path}"
+        violations.extend(scan_hotpath_source(path.read_text(encoding="utf-8"), rel))
+    assert violations == []
+
+
+def test_all_worker_modules_pass_tensor_api_and_env_centralization_guards() -> None:
+    violations: list[str] = []
+    py_files = sorted(WORKER_PKG.rglob("*.py"))
+    assert py_files, f"No Python files found under {WORKER_PKG}"
+    for path in py_files:
+        rel = path.relative_to(WORKER_PKG).as_posix()
+        src = path.read_text(encoding="utf-8")
+        violations.extend(scan_tensor_api_hazards(src, rel))
+        violations.extend(scan_direct_xengine_environ_reads(src, rel))
+    assert violations == []
+
+
+def test_ast_guard_scanners_detect_synthetic_regressions() -> None:
+    bad_hotpath = """
+def launch(self, plan, header):
+    n = plan.tokens_gpu.item()
+    arr = plan.tokens_gpu.cpu().tolist()
+    dist.broadcast(plan.tokens_gpu, src=0)
+    torch.cuda.synchronize()
+    return n, arr
+"""
+    hp_hits = scan_hotpath_source(bad_hotpath, "synthetic_runner.py")
+    assert any(".item()" in h for h in hp_hits)
+    assert any(".cpu()" in h for h in hp_hits)
+    assert any(".tolist()" in h for h in hp_hits)
+    assert any("dist.broadcast" in h for h in hp_hits)
+    assert any("torch.cuda.synchronize()" in h for h in hp_hits)
+
+    # Scoped `.item()` budget: exact count passes, extra call fails, stale budget fails.
+    budgeted_src = """
+def init_helper(t):
+    return int(t.item())
+"""
+    assert (
+        scan_hotpath_source(
+            budgeted_src,
+            "kernels_sm120/synthetic.py",
+            allowed_item_counts={("kernels_sm120/synthetic.py", "init_helper"): 1},
+        )
+        == []
+    )
+    over_budget_src = """
+def init_helper(t):
+    return int(t.item()) + int(t.item())
+"""
+    over_hits = scan_hotpath_source(
+        over_budget_src,
+        "kernels_sm120/synthetic.py",
+        allowed_item_counts={("kernels_sm120/synthetic.py", "init_helper"): 1},
+    )
+    assert any("exceeding audited budget" in h for h in over_hits)
+    stale_hits = scan_hotpath_source(
+        "def init_helper(t):\n    return 0\n",
+        "kernels_sm120/synthetic.py",
+        allowed_item_counts={("kernels_sm120/synthetic.py", "init_helper"): 1},
+    )
+    assert any("below audited budget" in h for h in stale_hits)
+
+    # Default-deny discovery automatically captures new models/ and kernels_*/ files.
+    with tempfile.TemporaryDirectory(prefix="xengine_ast_disc_") as tmp:
+        root = Path(tmp)
+        (root / "models").mkdir()
+        (root / "kernels_newarch").mkdir()
+        (root / "models" / "brand_new_model.py").write_text("x = 1\n", encoding="utf-8")
+        (root / "kernels_newarch" / "ops.py").write_text("x = 1\n", encoding="utf-8")
+        discovered = discover_hotpath_files(root, ignored=frozenset())
+        assert "models/brand_new_model.py" in discovered
+        assert "kernels_newarch/ops.py" in discovered
+        ignored_res = discover_hotpath_files(
+            root, ignored=frozenset({"models/brand_new_model.py"})
+        )
+        assert "models/brand_new_model.py" not in ignored_res
+        assert "kernels_newarch/ops.py" in ignored_res
+
+    bad_tensor = """
+y = torch.where(mask, x, 0.0, out=0)
+z = weight.index_select(0, idx.int())
+buf.index_copy_(0, slots.to(torch.int32), src)
+"""
+    t_hits = scan_tensor_api_hazards(bad_tensor, "synthetic_ops.py")
+    assert len(t_hits) == 3
+
+    bad_env = """
+import os
+x = os.environ.get("XENGINE_FOO", "1")
+y = os.environ["XENGINE_BAR"]
+z = os.getenv("XENGINE_BAZ")
+w = os.environ.pop("XENGINE_QUX", None)
+flag = "XENGINE_CORGE" in os.environ
+"""
+    e_hits = scan_direct_xengine_environ_reads(bad_env, "models/synthetic.py")
+    assert len(e_hits) == 5
+    assert scan_direct_xengine_environ_reads(bad_env, "env_config.py") == []
+
+
+def _extract_load_inline_functions(py_path: Path) -> list[str]:
+    tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        func_name = node.func.id if isinstance(node.func, ast.Name) else ""
+        if func_name != "load_inline":
+            continue
+        for kw in node.keywords:
+            if kw.arg == "functions" and isinstance(kw.value, ast.List):
+                return [
+                    elt.value
+                    for elt in kw.value.elts
+                    if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                ]
+    raise AssertionError(f"No load_inline(functions=[...]) call found in {py_path}")
+
+
+def _strip_cpp_comments_and_strings(src: str) -> str:
+    pattern = re.compile(
+        r"//.*?$|/\*.*?\*/|\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\\n]){1,4}'",
+        re.DOTALL | re.MULTILINE,
+    )
+    return pattern.sub(" ", src)
+
+
+def _check_balanced_delimiters(src: str, label: str) -> None:
+    clean = _strip_cpp_comments_and_strings(src)
+    pairs = {"}": "{", ")": "(", "]": "["}
+    opens = set(pairs.values())
+    stack: list[str] = []
+    for ch in clean:
+        if ch in opens:
+            stack.append(ch)
+        elif ch in pairs:
+            assert stack and stack[-1] == pairs[ch], f"Unbalanced `{ch}` in {label}"
+            stack.pop()
+    assert not stack, f"Unclosed delimiters {stack} in {label}"
+
+
+def test_sm120_csrc_sources_have_balanced_delimiters_and_bound_entrypoints() -> None:
+    sail_csrc_dir = WORKER_PKG / "kernels_sail" / "csrc"
+    specs = (
+        ("kernels_sm120/shm_allreduce.py", CSRC_DIR / "shm_allreduce.cpp", CSRC_DIR / "shm_allreduce_kernels.cu"),
+        ("kernels_sm120/qwen35_ops.py", CSRC_DIR / "qwen35_ops.cpp", CSRC_DIR / "qwen35_ops_kernels.cu"),
+        ("kernels_sm120/kv_rans_codec.py", CSRC_DIR / "kv_rans_codec.cpp", CSRC_DIR / "kv_rans_codec_kernels.cu"),
+        ("kernels_sm120/nvfp4_attn_preprocess.py", CSRC_DIR / "nvfp4_attn_preprocess.cpp", CSRC_DIR / "nvfp4_attn_preprocess_kernels.cu"),
+        ("kernels_sail/ppu_collectives.py", sail_csrc_dir / "sail_ops.cpp", sail_csrc_dir / "kernels"),
+    )
+    decl_re = re.compile(r"\b(?:void|int64_t|std::uintptr_t|torch::Tensor)\s+([A-Za-z0-9_]+_cuda)\s*\(")
+    for py_rel, cpp_path, cu_path in specs:
+        py_path = WORKER_PKG / py_rel
+        cpp_name = cpp_path.name
+        cu_name = cu_path.name
+        assert cpp_path.is_file(), f"Missing {cpp_path}"
+        cpp_src = cpp_path.read_text(encoding="utf-8")
+        _check_balanced_delimiters(cpp_src, cpp_name)
+        if cu_path.is_dir():
+            cu_files = sorted(
+                p for p in cu_path.iterdir() if p.is_file() and p.suffix in {".cu", ".cuh"}
+            )
+            assert cu_files, f"No CUDA source files in {cu_path}"
+            parts: list[str] = []
+            for p in cu_files:
+                part = p.read_text(encoding="utf-8")
+                _check_balanced_delimiters(part, p.name)
+                parts.append(part)
+            cu_src = "\n".join(parts)
+        else:
+            assert cu_path.is_file(), f"Missing {cu_path}"
+            cu_src = cu_path.read_text(encoding="utf-8")
+            _check_balanced_delimiters(cu_src, cu_name)
+
+        exported_fns = _extract_load_inline_functions(py_path)
+        assert exported_fns, f"Empty exported function list in {py_rel}"
+        for fn_name in exported_fns:
+            assert re.search(rf"\b{re.escape(fn_name)}\s*\(", cpp_src), (
+                f"Exported function `{fn_name}` from {py_rel} not defined in {cpp_name}"
+            )
+
+        forward_cuda_fns = set(decl_re.findall(cpp_src))
+        assert forward_cuda_fns, f"No `*_cuda` declarations found in {cpp_name}"
+        for cuda_fn in sorted(forward_cuda_fns):
+            assert re.search(rf"\b{re.escape(cuda_fn)}\s*\(", cu_src), (
+                f"Forward-declared `{cuda_fn}` in {cpp_name} missing from {cu_name}"
+            )
+
+
+def test_sm120_bfp7_csrc_device_functions_compile_and_pass_host_cxx() -> None:
+    cxx = shutil.which("c++") or shutil.which("g++") or shutil.which("clang++")
+    assert cxx is not None, "C++ compiler required for csrc BFP7 verification"
+    cu_src = (CSRC_DIR / "shm_allreduce_kernels.cu").read_text(encoding="utf-8")
+    start = cu_src.index("__device__ __forceinline__ uint4 pack_fp12_bfp7_words(")
+    end = cu_src.index("__device__ __forceinline__ void unpack_to_bf16_pair(")
+    snippet = cu_src[start:end]
+
+    harness = (
+        textwrap.dedent(
+            """
+            #undef NDEBUG
+            #include <algorithm>
+            #include <cassert>
+            #include <cmath>
+            #include <cstdint>
+            #include <cstring>
+            #include <limits>
+
+            #define __device__
+            #define __forceinline__ inline
+            struct uint4 { uint32_t x, y, z, w; };
+            inline uint4 make_uint4(uint32_t x, uint32_t y, uint32_t z, uint32_t w) {
+                return {x, y, z, w};
+            }
+            inline uint32_t __float_as_uint(float f) {
+                uint32_t u;
+                std::memcpy(&u, &f, sizeof(u));
+                return u;
+            }
+            inline float __uint_as_float(uint32_t u) {
+                float f;
+                std::memcpy(&f, &u, sizeof(f));
+                return f;
+            }
+            inline int __float2int_rn(float f) { return static_cast<int>(std::rint(f)); }
+            using std::fmaxf;
+            using std::max;
+            using std::min;
+            """
+        )
+        + snippet
+        + textwrap.dedent(
+            """
+            int main() {
+                // 1) Small normal finite sub-block + zero sub-block (no inv_sml overflow)
+                {
+                    float v[16] = {0.f};
+                    v[0] = 1.0e-34f;
+                    v[1] = -1.0e-34f;
+                    float acc[16] = {0.f};
+                    unpack_accum_fp12_bfp7(pack_fp12_bfp7(v), acc);
+                    for (int i = 0; i < 16; ++i) assert(!std::isnan(acc[i]));
+                    for (int i = 8; i < 16; ++i) assert(acc[i] == 0.0f);
+                    assert(std::fabs(acc[0] - 1.0e-34f) < 3.0e-36f);
+                }
+                // 2) Sub-threshold <= 1e-36 sub-block flushes to 0.0f
+                {
+                    float v[16] = {0.f};
+                    for (int i = 0; i < 8; ++i) v[i] = 1.0e-37f;
+                    v[8] = 1.0e-34f;
+                    float acc[16] = {0.f};
+                    unpack_accum_fp12_bfp7(pack_fp12_bfp7(v), acc);
+                    for (int i = 0; i < 8; ++i) assert(acc[i] == 0.0f);
+                    assert(std::fabs(acc[8] - 1.0e-34f) < 3.0e-36f);
+                }
+                // 3) Dual sub-block +-Inf and +Inf + (-Inf) -> NaN
+                {
+                    float v1[16] = {0.f}, v2[16] = {0.f};
+                    v1[0] = std::numeric_limits<float>::infinity();
+                    v1[8] = -std::numeric_limits<float>::infinity();
+                    v2[0] = -std::numeric_limits<float>::infinity();
+                    v2[3] = std::numeric_limits<float>::quiet_NaN();
+                    float acc[16] = {0.f};
+                    unpack_accum_fp12_bfp7(pack_fp12_bfp7(v1), acc);
+                    unpack_accum_fp12_bfp7(pack_fp12_bfp7(v2), acc);
+                    assert(std::isnan(acc[0]) && std::isnan(acc[3]));
+                    assert(std::isinf(acc[8]) && acc[8] < 0);
+                    assert(acc[1] == 0.0f && acc[4] == 0.0f);
+                }
+                return 0;
+            }
+            """
+        )
+    )
+    with tempfile.TemporaryDirectory(prefix="xengine_bfp7_cxx_") as tmp:
+        cpp_file = Path(tmp) / "test_bfp7.cpp"
+        bin_file = Path(tmp) / "test_bfp7"
+        cpp_file.write_text(harness, encoding="utf-8")
+        subprocess.run(
+            [
+                cxx,
+                "-std=c++17",
+                "-O2",
+                "-Wall",
+                "-Wextra",
+                "-Wno-unknown-pragmas",
+                "-Werror",
+                str(cpp_file),
+                "-o",
+                str(bin_file),
+            ],
+            check=True,
+        )
+        subprocess.run([str(bin_file)], check=True)
+
+
+def test_vllm_imports_stay_within_explicit_compat_allowlist() -> None:
+    """Enforce Issue #106 P0-A: `vllm` imports may only appear in audited compat/runner files."""
+    from xengine_worker.vllm_compat import ALLOWED_VLLM_IMPORT_FILES
+
+    violations: list[str] = []
+    for path in sorted(WORKER_PKG.rglob("*.py")):
+        rel = path.relative_to(WORKER_PKG).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        has_vllm_import = False
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                if any(alias.name == "vllm" or alias.name.startswith("vllm.") for alias in node.names):
+                    has_vllm_import = True
+                    break
+            elif isinstance(node, ast.ImportFrom):
+                mod = node.module or ""
+                if mod == "vllm" or mod.startswith("vllm."):
+                    has_vllm_import = True
+                    break
+        if has_vllm_import and rel not in ALLOWED_VLLM_IMPORT_FILES:
+            violations.append(rel)
+
+    assert not violations, (
+        "Unauthorized `vllm` imports outside ALLOWED_VLLM_IMPORT_FILES "
+        f"(route through xengine_worker.vllm_compat instead): {violations}"
+    )
+
+
+def test_sampler_callsite_kwargs_match_definitions() -> None:
+    """Statically verify all `sample_tp8_logits` and `stage_and_sample_stochastic_logits`
+    call sites only pass keyword arguments declared in the target function signatures."""
+    targets = {
+        "sample_tp8_logits": WORKER_PKG / "sampler.py",
+        "stage_and_sample_stochastic_logits": WORKER_PKG / "models" / "_deepseek_v41_common.py",
+    }
+    valid_kwargs: dict[str, set[str]] = {}
+    for fn_name, def_path in targets.items():
+        tree = ast.parse(def_path.read_text(encoding="utf-8"), filename=str(def_path))
+        fn_def = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == fn_name
+        )
+        valid_kwargs[fn_name] = {
+            arg.arg for arg in (*fn_def.args.args, *fn_def.args.kwonlyargs)
+        }
+
+    violations: list[str] = []
+    for path in sorted(WORKER_PKG.rglob("*.py")):
+        rel = path.relative_to(WORKER_PKG).as_posix()
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            callee = (
+                node.func.id
+                if isinstance(node.func, ast.Name)
+                else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+            )
+            if callee not in valid_kwargs:
+                continue
+            allowed = valid_kwargs[callee]
+            for kw in node.keywords:
+                if kw.arg is not None and kw.arg not in allowed:
+                    violations.append(
+                        f"{rel}:{node.lineno}: {callee}() unexpected kwarg {kw.arg!r}"
+                    )
+
+    assert not violations, "Invalid sampler callsite kwargs:\n" + "\n".join(violations)
+
+
+_SAMPLING_TAINT_SEEDS: frozenset[str] = frozenset(
+    {
+        "STEP_FLAG_SAMPLING",
+        "STEP_FLAG_LOGIT_MASK",
+        "is_sampling",
+        "is_logit_mask",
+        "need_stochastic_path",
+        "has_sampling",
+        "use_sampling",
+    }
+)
+_DECODE_GRAPH_GATE_VARS: frozenset[str] = frozenset(
+    {
+        "use_decode_graph",
+        "use_short_decode_graph",
+        "use_long_decode_graph",
+        "can_use_decode_graph",
+        "decode_graph_ok",
+    }
+)
+
+
+def _referenced_names(node: ast.AST) -> set[str]:
+    names: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, ast.Name):
+            names.add(child.id)
+        elif isinstance(child, ast.Attribute):
+            names.add(child.attr)
+    return names
+
+
+def _body_contains_decode_graph_replay(stmts: list[ast.stmt]) -> bool:
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "replay"
+            ):
+                chain = ast.unparse(node.func.value)
+                if "decode" in chain or "active_graphs" in chain:
+                    return True
+    return False
+
+
+def scan_decode_graph_sampling_orthogonality(source: str, rel_path: str) -> list[str]:
+    """Verify decode CUDA Graph eligibility never depends on sampling/logit-mask flags.
+
+    Prevents silent 5x-9x Eager Python fallbacks when `temperature > 0` or structured
+    logit masks are active (cf. Qwen3.8-Flash-Next `qwen4_exp_sail.py` regression).
+    """
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+
+    for fn in ast.walk(tree):
+        if not isinstance(fn, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        tainted: set[str] = set(_SAMPLING_TAINT_SEEDS)
+        # Fixed-point intra-procedural taint propagation across assignments.
+        assign_nodes: list[tuple[str, ast.AST, int]] = []
+        for node in ast.walk(fn):
+            if isinstance(node, ast.Assign):
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        assign_nodes.append((tgt.id, node.value, node.lineno))
+            elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+                if node.value is not None:
+                    assign_nodes.append((node.target.id, node.value, node.lineno))
+
+        changed = True
+        while changed:
+            changed = False
+            for var_name, rhs, _lineno in assign_nodes:
+                if var_name in _DECODE_GRAPH_GATE_VARS or var_name in tainted:
+                    continue
+                if _referenced_names(rhs) & tainted:
+                    tainted.add(var_name)
+                    changed = True
+
+        for var_name, rhs, lineno in assign_nodes:
+            if var_name in _DECODE_GRAPH_GATE_VARS:
+                hits = sorted(_referenced_names(rhs) & tainted)
+                if hits:
+                    violations.append(
+                        f"{rel_path}:{lineno}: `{var_name}` depends on sampling/mask flag(s) "
+                        f"{hits}; keep decode CUDA Graph active and run stochastic sampling post-replay"
+                    )
+
+        for node in ast.walk(fn):
+            if isinstance(node, ast.If):
+                hits = sorted(_referenced_names(node.test) & tainted)
+                if hits and _body_contains_decode_graph_replay(node.body):
+                    violations.append(
+                        f"{rel_path}:{node.lineno}: decode graph `.replay()` gated by "
+                        f"sampling/mask condition {hits}"
+                    )
+    return violations
+
+
+def test_all_model_runners_keep_decode_graph_orthogonal_to_sampling() -> None:
+    model_files = sorted((WORKER_PKG / "models").rglob("*.py"))
+    assert model_files, "expected model runner files under worker/xengine_worker/models/"
+    violations: list[str] = []
+    for path in model_files:
+        rel = path.relative_to(WORKER_PKG).as_posix()
+        violations.extend(
+            scan_decode_graph_sampling_orthogonality(path.read_text(encoding="utf-8"), rel)
+        )
+    assert not violations, "Decode-graph sampling-orthogonality violations:\n" + "\n".join(
+        violations
+    )
+
+
+def test_decode_graph_sampling_orthogonality_guard_catches_regression_and_allows_post_replay() -> None:
+    bad_qwen_pattern = textwrap.dedent(
+        """
+        def launch(self, flags, is_decode, bucket, active_graphs):
+            is_sampling = bool(flags & STEP_FLAG_SAMPLING)
+            is_logit_mask = bool(flags & STEP_FLAG_LOGIT_MASK)
+            need_stochastic_path = is_sampling or is_logit_mask
+            use_decode_graph = (
+                is_decode
+                and self.decode_graph_enabled
+                and not need_stochastic_path
+                and bucket in active_graphs
+            )
+            if use_decode_graph:
+                active_graphs[bucket].replay()
+        """
+    )
+    viols = scan_decode_graph_sampling_orthogonality(bad_qwen_pattern, "models/bad.py")
+    assert len(viols) == 1 and "need_stochastic_path" in viols[0]
+
+    bad_direct_replay_guard = textwrap.dedent(
+        """
+        def launch(self, flags, bucket):
+            is_sampling = (flags & STEP_FLAG_SAMPLING) != 0
+            if not is_sampling:
+                self.decode_graphs[bucket].replay()
+        """
+    )
+    viols2 = scan_decode_graph_sampling_orthogonality(bad_direct_replay_guard, "models/bad2.py")
+    assert len(viols2) == 1 and ".replay()" in viols2[0]
+
+    good_post_replay_pattern = textwrap.dedent(
+        """
+        def launch(self, flags, is_decode, bucket, active_graphs):
+            is_sampling = bool(flags & STEP_FLAG_SAMPLING)
+            need_stochastic_path = is_sampling
+            use_decode_graph = is_decode and self.decode_graph_enabled and bucket in active_graphs
+            if use_decode_graph:
+                active_graphs[bucket].replay()
+                if need_stochastic_path:
+                    self._apply_stochastic_sampling()
+        """
+    )
+    assert scan_decode_graph_sampling_orthogonality(good_post_replay_pattern, "models/good.py") == []
+
+
+_BACKEND_FORBIDDEN_IMPORTS: dict[str, frozenset[str]] = {
+    "sail": frozenset({"kernels_sm120", "kernels_ascend", "cuda_driver", "sm120_config", "ascend_config"}),
+    "ascend": frozenset({"kernels_sm120", "kernels_sail", "cuda_driver", "sm120_config", "sail_config"}),
+    "sm120": frozenset({"kernels_sail", "kernels_ascend", "sail_config", "ascend_config"}),
+}
+
+
+def _classify_backend_owner(rel_path: str) -> str | None:
+    if rel_path.startswith("kernels_sail/") or (
+        rel_path.startswith("models/") and "_sail" in Path(rel_path).stem
+    ):
+        return "sail"
+    if rel_path.startswith("kernels_ascend/") or (
+        rel_path.startswith("models/") and "_ascend" in Path(rel_path).stem
+    ):
+        return "ascend"
+    if rel_path.startswith("kernels_sm120/") or (
+        rel_path.startswith("models/")
+        and not Path(rel_path).stem.startswith("_")
+        and "_sail" not in Path(rel_path).stem
+        and "_ascend" not in Path(rel_path).stem
+    ):
+        return "sm120"
+    return None
+
+
+def scan_cross_backend_imports(source: str, rel_path: str) -> list[str]:
+    """Enforce physical isolation between SM120, SAIL, and Ascend hardware backends."""
+    owner = _classify_backend_owner(rel_path)
+    if owner is None:
+        return []
+    forbidden = _BACKEND_FORBIDDEN_IMPORTS[owner]
+    tree = ast.parse(source, filename=rel_path)
+    violations: list[str] = []
+    for node in ast.walk(tree):
+        imported_roots: list[str] = []
+        if isinstance(node, ast.ImportFrom) and node.module and node.module.startswith("xengine_worker."):
+            imported_roots.append(node.module.removeprefix("xengine_worker.").split(".")[0])
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.startswith("xengine_worker."):
+                    imported_roots.append(alias.name.removeprefix("xengine_worker.").split(".")[0])
+        for target_root in imported_roots:
+            if target_root in forbidden:
+                violations.append(
+                    f"[XEngine-Arch-01] {rel_path}:{node.lineno}: `{owner}` backend module imports "
+                    f"foreign backend module `xengine_worker.{target_root}` "
+                    "| breaks hardware backend isolation and fails on non-matching container stacks "
+                    f"| Fix: move shared helpers into `xengine_worker/models/_*_common.py` or a `{owner}`-specific kernel module."
+                )
+    return violations
+
+
+def test_hardware_backends_do_not_cross_import() -> None:
+    violations: list[str] = []
+    for pattern in ("models/**/*.py", "kernels_*/**/*.py"):
+        for path in sorted(WORKER_PKG.glob(pattern)):
+            rel = path.relative_to(WORKER_PKG).as_posix()
+            violations.extend(scan_cross_backend_imports(path.read_text(encoding="utf-8"), rel))
+    assert not violations, "Cross-backend import boundary violations:\n" + "\n".join(violations)
+
+
+def test_cross_backend_import_guard_catches_synthetic_leak() -> None:
+    bad_sail = "from xengine_worker.kernels_sm120.shm_allreduce import HostMappedShmAllReduce\n"
+    hits = scan_cross_backend_imports(bad_sail, "models/deepseek_v41_sail.py")
+    assert len(hits) == 1 and "[XEngine-Arch-01]" in hits[0] and "kernels_sm120" in hits[0]
+
+    bad_ascend = "import xengine_worker.cuda_driver\n"
+    hits2 = scan_cross_backend_imports(bad_ascend, "kernels_ascend/dsv41_ascend_ops.py")
+    assert len(hits2) == 1 and "[XEngine-Arch-01]" in hits2[0] and "cuda_driver" in hits2[0]
+
+    good_sail = "from xengine_worker.kernels_sail.ppu_collectives import PpuAllReduce\n"
+    assert scan_cross_backend_imports(good_sail, "models/deepseek_v41_sail.py") == []
+
+
+_APOLOGETIC_COMMENT_RE = re.compile(
+    r"#\s*(?:hack|workaround|kludge|quick\s*fix|temporary\s+fix|band-?aid)\b",
+    re.IGNORECASE,
+)
+
+
+def scan_apologetic_comments(source: str, rel_path: str) -> list[str]:
+    """Reject apologetic workaround/hack comments that normalize technical debt for agents."""
+    violations: list[str] = []
+    for tok in tokenize.generate_tokens(StringIO(source).readline):
+        if tok.type == tokenize.COMMENT and _APOLOGETIC_COMMENT_RE.search(tok.string):
+            violations.append(
+                f"[XEngine-Slop-01] {rel_path}:{tok.start[0]}: apologetic workaround comment `{tok.string.strip()}` "
+                "| teaches future agents to imitate shortcuts instead of fixing the root cause "
+                "| Fix: fix the underlying API/kernel invariant and keep comments strictly for hardware/ABI facts."
+            )
+    return violations
+
+
+def test_worker_has_zero_apologetic_workaround_comments() -> None:
+    violations: list[str] = []
+    for path in sorted(WORKER_PKG.rglob("*.py")):
+        rel = path.relative_to(WORKER_PKG).as_posix()
+        violations.extend(scan_apologetic_comments(path.read_text(encoding="utf-8"), rel))
+    assert not violations, "Apologetic workaround comments found:\n" + "\n".join(violations)
+
+
+def test_apologetic_comment_guard_catches_synthetic_slop() -> None:
+    bad = "buf.zero_()  # WORKAROUND: clear stale state\n"
+    hits = scan_apologetic_comments(bad, "models/bad.py")
+    assert len(hits) == 1 and "[XEngine-Slop-01]" in hits[0]
+
+    good = "# Hardware invariant: 64-byte cacheline aligned ring slot\n"
+    assert scan_apologetic_comments(good, "models/good.py") == []
+
+
+def test_docs_benchmarks_have_single_canonical_directory() -> None:
+    """Enforce Issue #60 AN-4a: keep `docs/benchmarks/` as the single canonical benchmark archive."""
+    repo_root = WORKER_PKG.parents[1]
+    legacy_dir = repo_root / "docs" / "assets" / "benchmarks"
+    dupes = sorted(p.name for p in legacy_dir.glob("*.json")) if legacy_dir.is_dir() else []
+    assert not dupes, (
+        f"[XEngine-Garden-01] Found {len(dupes)} duplicate benchmark JSON(s) under "
+        "`docs/assets/benchmarks/` | dual-track benchmark archives cause agents to read/update stale files "
+        "| Fix: store benchmark JSON artifacts exclusively under `docs/benchmarks/` and remove `docs/assets/benchmarks/`."
+    )
+
+
+
+

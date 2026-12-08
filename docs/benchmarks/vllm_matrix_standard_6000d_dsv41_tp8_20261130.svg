@@ -1,0 +1,219 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1360 916" width="1360" height="916" style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;">
+<rect width="1360" height="916" fill="#FFFFFF" rx="12"/>
+<text x="36" y="40" fill="#0F172A" font-size="22" font-weight="700">vLLM Matrix Standard 39 格全量对比：zstep (PR #97) vs vLLM 0.31.0</text>
+<text x="36" y="64" fill="#475569" font-size="13">8 × NVIDIA RTX 6000D (SM120, TP=8) · DeepSeek-V4.1-Flash · Context 1K–128K × Concurrency 1–128 (OSL=512) · 全 39 格 0 失败 · zstep 全面领先 2.09×–2.54×</text>
+<rect x="36" y="82" width="12" height="12" rx="2" fill="#94A3B8"/>
+<text x="54" y="93" fill="#0F172A" font-size="12.5" font-weight="500">vLLM 0.31.0 基线</text>
+<rect x="201" y="82" width="12" height="12" rx="2" fill="#10B981"/>
+<text x="219" y="93" fill="#0F172A" font-size="12.5" font-weight="500">zstep Non-Spec (PR #97)</text>
+<rect x="401" y="82" width="12" height="12" rx="2" fill="#3B82F6"/>
+<text x="419" y="93" fill="#0F172A" font-size="12.5" font-weight="500">zstep + DSpark K=5 (PR #97)</text>
+<rect x="36" y="114" width="634" height="376" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="54" y="142" fill="#0F172A" font-size="15" font-weight="700">A. 各上下文峰值总吞吐 Total Throughput (tok/s, 越高越好 ↑)</text>
+<text x="54" y="160" fill="#475569" font-size="11.5">1K–128K 全 7 档 zstep 稳超 vLLM 2.22×–2.54× · 长上下文稳守 14.8–15.3K tok/s</text>
+<line x1="92" y1="436.0" x2="652" y2="436.0" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="84" y="440.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">0K</text>
+<line x1="92" y1="372.5" x2="652" y2="372.5" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="84" y="376.5" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">4K</text>
+<line x1="92" y1="309.0" x2="652" y2="309.0" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="84" y="313.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">9K</text>
+<line x1="92" y1="245.5" x2="652" y2="245.5" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="84" y="249.5" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">13K</text>
+<line x1="92" y1="182.0" x2="652" y2="182.0" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="84" y="186.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">18K</text>
+<rect x="104.0" y="388.4" width="26" height="47.6" rx="3" fill="#94A3B8"/>
+<text x="117.0" y="384.4" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">3.3K</text>
+<rect x="134.0" y="317.3" width="26" height="118.7" rx="3" fill="#10B981"/>
+<text x="147.0" y="313.3" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">8.2K</text>
+<text x="132.0" y="299.3" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">2.54×</text>
+<text x="132.0" y="453" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">1K</text>
+<text x="132.0" y="468" text-anchor="middle" fill="#475569" font-size="10" font-family="monospace">c=128</text>
+<rect x="184.0" y="358.1" width="26" height="77.9" rx="3" fill="#94A3B8"/>
+<text x="197.0" y="354.1" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">5.4K</text>
+<rect x="214.0" y="250.1" width="26" height="185.9" rx="3" fill="#10B981"/>
+<text x="227.0" y="246.1" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">12.8K</text>
+<text x="212.0" y="232.1" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">2.40×</text>
+<text x="212.0" y="453" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">4K</text>
+<text x="212.0" y="468" text-anchor="middle" fill="#475569" font-size="10" font-family="monospace">c=128</text>
+<rect x="264.0" y="350.1" width="26" height="85.9" rx="3" fill="#94A3B8"/>
+<text x="277.0" y="346.1" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">5.9K</text>
+<rect x="294.0" y="237.1" width="26" height="198.9" rx="3" fill="#10B981"/>
+<text x="307.0" y="233.1" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">13.7K</text>
+<text x="292.0" y="219.1" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">2.32×</text>
+<text x="292.0" y="453" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">8K</text>
+<text x="292.0" y="468" text-anchor="middle" fill="#475569" font-size="10" font-family="monospace">c=64</text>
+<rect x="344.0" y="339.4" width="26" height="96.6" rx="3" fill="#94A3B8"/>
+<text x="357.0" y="335.4" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">6.7K</text>
+<rect x="374.0" y="219.7" width="26" height="216.3" rx="3" fill="#10B981"/>
+<text x="387.0" y="215.7" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">14.9K</text>
+<text x="372.0" y="201.7" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">2.24×</text>
+<text x="372.0" y="453" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">16K</text>
+<text x="372.0" y="468" text-anchor="middle" fill="#475569" font-size="10" font-family="monospace">c=64</text>
+<rect x="424.0" y="336.2" width="26" height="99.8" rx="3" fill="#94A3B8"/>
+<text x="437.0" y="332.2" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">6.9K</text>
+<rect x="454.0" y="214.0" width="26" height="222.0" rx="3" fill="#10B981"/>
+<text x="467.0" y="210.0" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">15.3K</text>
+<text x="452.0" y="196.0" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">2.23×</text>
+<text x="452.0" y="453" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">32K</text>
+<text x="452.0" y="468" text-anchor="middle" fill="#475569" font-size="10" font-family="monospace">c=32</text>
+<rect x="504.0" y="336.6" width="26" height="99.4" rx="3" fill="#94A3B8"/>
+<text x="517.0" y="332.6" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">6.8K</text>
+<rect x="534.0" y="215.1" width="26" height="220.9" rx="3" fill="#10B981"/>
+<text x="547.0" y="211.1" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">15.2K</text>
+<text x="532.0" y="197.1" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">2.22×</text>
+<text x="532.0" y="453" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">64K</text>
+<text x="532.0" y="468" text-anchor="middle" fill="#475569" font-size="10" font-family="monospace">c=16</text>
+<rect x="584.0" y="340.2" width="26" height="95.8" rx="3" fill="#94A3B8"/>
+<text x="597.0" y="336.2" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">6.6K</text>
+<rect x="614.0" y="221.5" width="26" height="214.5" rx="3" fill="#10B981"/>
+<text x="627.0" y="217.5" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">14.8K</text>
+<text x="612.0" y="203.5" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">2.24×</text>
+<text x="612.0" y="453" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">128K</text>
+<text x="612.0" y="468" text-anchor="middle" fill="#475569" font-size="10" font-family="monospace">c=16</text>
+<rect x="690" y="114" width="634" height="376" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="708" y="142" fill="#0F172A" font-size="15" font-weight="700">B. 单流解码延迟 c=1 TPOT P50 (ms, 越低越好 ↓)</text>
+<text x="708" y="160" fill="#475569" font-size="11.5">1K → 128K 上下文增长 128×，zstep 恒定 5.26–5.38 ms，较 vLLM 快 2.1×</text>
+<line x1="746" y1="436.0" x2="1300" y2="436.0" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="738" y="440.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">0.0</text>
+<line x1="746" y1="372.5" x2="1300" y2="372.5" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="738" y="376.5" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">3.5</text>
+<line x1="746" y1="309.0" x2="1300" y2="309.0" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="738" y="313.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">7.0</text>
+<line x1="746" y1="245.5" x2="1300" y2="245.5" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="738" y="249.5" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">10.5</text>
+<line x1="746" y1="182.0" x2="1300" y2="182.0" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="738" y="186.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">14.0</text>
+<polyline fill="none" stroke="#94A3B8" stroke-width="3" stroke-dasharray="6,4" points="746.0,224.3 838.3,230.1 930.7,230.4 1023.0,230.6 1115.3,229.9 1207.7,229.8 1300.0,230.1"/>
+<polyline fill="none" stroke="#10B981" stroke-width="3" points="746.0,338.1 838.3,340.3 930.7,340.0 1023.0,339.3 1115.3,339.1 1207.7,338.8 1300.0,338.4"/>
+<circle cx="746.0" cy="224.3" r="4.5" fill="#94A3B8"/>
+<circle cx="746.0" cy="338.1" r="4.5" fill="#10B981"/>
+<text x="746.0" y="215.3" text-anchor="middle" fill="#475569" font-size="10.5" font-weight="600" font-family="monospace">11.64</text>
+<text x="746.0" y="356.1" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">5.38</text>
+<text x="746.0" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">1K</text>
+<circle cx="838.3" cy="230.1" r="4.5" fill="#94A3B8"/>
+<circle cx="838.3" cy="340.3" r="4.5" fill="#10B981"/>
+<text x="838.3" y="221.1" text-anchor="middle" fill="#475569" font-size="10.5" font-weight="600" font-family="monospace">11.32</text>
+<text x="838.3" y="358.3" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">5.26</text>
+<text x="838.3" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">4K</text>
+<circle cx="930.7" cy="230.4" r="4.5" fill="#94A3B8"/>
+<circle cx="930.7" cy="340.0" r="4.5" fill="#10B981"/>
+<text x="930.7" y="221.4" text-anchor="middle" fill="#475569" font-size="10.5" font-weight="600" font-family="monospace">11.30</text>
+<text x="930.7" y="358.0" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">5.28</text>
+<text x="930.7" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">8K</text>
+<circle cx="1023.0" cy="230.6" r="4.5" fill="#94A3B8"/>
+<circle cx="1023.0" cy="339.3" r="4.5" fill="#10B981"/>
+<text x="1023.0" y="221.6" text-anchor="middle" fill="#475569" font-size="10.5" font-weight="600" font-family="monospace">11.30</text>
+<text x="1023.0" y="357.3" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">5.32</text>
+<text x="1023.0" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">16K</text>
+<circle cx="1115.3" cy="229.9" r="4.5" fill="#94A3B8"/>
+<circle cx="1115.3" cy="339.1" r="4.5" fill="#10B981"/>
+<text x="1115.3" y="220.9" text-anchor="middle" fill="#475569" font-size="10.5" font-weight="600" font-family="monospace">11.33</text>
+<text x="1115.3" y="357.1" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">5.33</text>
+<text x="1115.3" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">32K</text>
+<circle cx="1207.7" cy="229.8" r="4.5" fill="#94A3B8"/>
+<circle cx="1207.7" cy="338.8" r="4.5" fill="#10B981"/>
+<text x="1207.7" y="220.8" text-anchor="middle" fill="#475569" font-size="10.5" font-weight="600" font-family="monospace">11.34</text>
+<text x="1207.7" y="356.8" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">5.34</text>
+<text x="1207.7" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">64K</text>
+<circle cx="1300.0" cy="230.1" r="4.5" fill="#94A3B8"/>
+<circle cx="1300.0" cy="338.4" r="4.5" fill="#10B981"/>
+<text x="1300.0" y="221.1" text-anchor="middle" fill="#475569" font-size="10.5" font-weight="600" font-family="monospace">11.32</text>
+<text x="1300.0" y="356.4" text-anchor="middle" fill="#059669" font-size="10.5" font-weight="700" font-family="monospace">5.36</text>
+<text x="1300.0" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">128K</text>
+<rect x="36" y="510" width="634" height="376" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="54" y="538" fill="#0F172A" font-size="15" font-weight="700">C. 单流首字延迟 c=1 TTFT P50 (s, 越低越好 ↓)</text>
+<text x="54" y="556" fill="#475569" font-size="11.5">128K 单流首字 zstep 仅 8.47s vs vLLM 19.20s (提速 2.27×)</text>
+<line x1="92" y1="836.0" x2="652" y2="836.0" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="84" y="840.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">0.0s</text>
+<line x1="92" y1="771.5" x2="652" y2="771.5" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="84" y="775.5" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">5.7s</text>
+<line x1="92" y1="707.0" x2="652" y2="707.0" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="84" y="711.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">11.3s</text>
+<line x1="92" y1="642.5" x2="652" y2="642.5" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="84" y="646.5" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">17.0s</text>
+<line x1="92" y1="578.0" x2="652" y2="578.0" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="84" y="582.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">22.7s</text>
+<rect x="104.0" y="833.7" width="26" height="2.3" rx="3" fill="#94A3B8"/>
+<text x="117.0" y="829.7" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">0.21s</text>
+<rect x="134.0" y="834.0" width="26" height="2.0" rx="3" fill="#10B981"/>
+<text x="147.0" y="830.0" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">0.10s</text>
+<text x="132.0" y="854" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">1K</text>
+<rect x="184.0" y="829.3" width="26" height="6.7" rx="3" fill="#94A3B8"/>
+<text x="197.0" y="825.3" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">0.59s</text>
+<rect x="214.0" y="833.0" width="26" height="3.0" rx="3" fill="#10B981"/>
+<text x="227.0" y="829.0" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">0.27s</text>
+<text x="212.0" y="854" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">4K</text>
+<rect x="264.0" y="823.1" width="26" height="12.9" rx="3" fill="#94A3B8"/>
+<text x="277.0" y="819.1" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">1.13s</text>
+<rect x="294.0" y="830.3" width="26" height="5.7" rx="3" fill="#10B981"/>
+<text x="307.0" y="826.3" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">0.50s</text>
+<text x="292.0" y="854" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">8K</text>
+<rect x="344.0" y="810.7" width="26" height="25.3" rx="3" fill="#94A3B8"/>
+<text x="357.0" y="806.7" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">2.22s</text>
+<rect x="374.0" y="824.8" width="26" height="11.2" rx="3" fill="#10B981"/>
+<text x="387.0" y="820.8" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">0.99s</text>
+<text x="372.0" y="854" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">16K</text>
+<rect x="424.0" y="785.6" width="26" height="50.4" rx="3" fill="#94A3B8"/>
+<text x="437.0" y="781.6" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">4.43s</text>
+<rect x="454.0" y="813.6" width="26" height="22.4" rx="3" fill="#10B981"/>
+<text x="467.0" y="809.6" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">1.97s</text>
+<text x="452.0" y="854" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">32K</text>
+<rect x="504.0" y="732.7" width="26" height="103.3" rx="3" fill="#94A3B8"/>
+<text x="517.0" y="728.7" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">9.07s</text>
+<rect x="534.0" y="790.1" width="26" height="45.9" rx="3" fill="#10B981"/>
+<text x="547.0" y="786.1" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">4.03s</text>
+<text x="532.0" y="854" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">64K</text>
+<rect x="584.0" y="617.4" width="26" height="218.6" rx="3" fill="#94A3B8"/>
+<text x="597.0" y="613.4" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">19.2s</text>
+<rect x="614.0" y="739.5" width="26" height="96.5" rx="3" fill="#10B981"/>
+<text x="627.0" y="735.5" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">8.47s</text>
+<text x="612.0" y="854" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">128K</text>
+<rect x="690" y="510" width="634" height="376" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="708" y="538" fill="#0F172A" font-size="15" font-weight="700">D. ShareGPT 真实文本配套扫描 Output Throughput (tok/s, ↑)</text>
+<text x="708" y="556" fill="#475569" font-size="11.5">c=1 DSpark 达 296.5 tok/s (3.21× vs vLLM, τ=3.19) · c=32 Non-Spec 达 1,307.6 tok/s</text>
+<line x1="746" y1="836.0" x2="1306" y2="836.0" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="738" y="840.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">0</text>
+<line x1="746" y1="771.5" x2="1306" y2="771.5" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="738" y="775.5" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">375</text>
+<line x1="746" y1="707.0" x2="1306" y2="707.0" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="738" y="711.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">750</text>
+<line x1="746" y1="642.5" x2="1306" y2="642.5" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="738" y="646.5" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">1125</text>
+<line x1="746" y1="578.0" x2="1306" y2="578.0" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="738" y="582.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">1500</text>
+<rect x="760.0" y="820.1" width="26" height="15.9" rx="3" fill="#94A3B8"/>
+<text x="773.0" y="816.1" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">92</text>
+<rect x="789.0" y="804.2" width="26" height="31.8" rx="3" fill="#10B981"/>
+<text x="802.0" y="800.2" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">185</text>
+<rect x="818.0" y="785.0" width="26" height="51.0" rx="3" fill="#3B82F6"/>
+<text x="831.0" y="781.0" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">297</text>
+<text x="802.0" y="854" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">c=1</text>
+<rect x="872.0" y="794.9" width="26" height="41.1" rx="3" fill="#94A3B8"/>
+<text x="885.0" y="790.9" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">239</text>
+<rect x="901.0" y="748.6" width="26" height="87.4" rx="3" fill="#10B981"/>
+<text x="914.0" y="744.6" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">508</text>
+<rect x="930.0" y="735.3" width="26" height="100.7" rx="3" fill="#3B82F6"/>
+<text x="943.0" y="731.3" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">585</text>
+<text x="914.0" y="854" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">c=4</text>
+<rect x="984.0" y="773.3" width="26" height="62.7" rx="3" fill="#94A3B8"/>
+<text x="997.0" y="769.3" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">365</text>
+<rect x="1013.0" y="701.1" width="26" height="134.9" rx="3" fill="#10B981"/>
+<text x="1026.0" y="697.1" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">784</text>
+<rect x="1042.0" y="712.1" width="26" height="123.9" rx="3" fill="#3B82F6"/>
+<text x="1055.0" y="708.1" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">720</text>
+<text x="1026.0" y="854" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">c=8</text>
+<rect x="1096.0" y="751.0" width="26" height="85.0" rx="3" fill="#94A3B8"/>
+<text x="1109.0" y="747.0" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">494</text>
+<rect x="1125.0" y="660.6" width="26" height="175.4" rx="3" fill="#10B981"/>
+<text x="1138.0" y="656.6" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">1020</text>
+<rect x="1154.0" y="656.5" width="26" height="179.5" rx="3" fill="#3B82F6"/>
+<text x="1167.0" y="652.5" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">1043</text>
+<text x="1138.0" y="854" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">c=16</text>
+<rect x="1208.0" y="731.2" width="26" height="104.8" rx="3" fill="#94A3B8"/>
+<text x="1221.0" y="727.2" text-anchor="middle" fill="#475569" font-size="9.5" font-weight="500" font-family="monospace">610</text>
+<rect x="1237.0" y="611.1" width="26" height="224.9" rx="3" fill="#10B981"/>
+<text x="1250.0" y="607.1" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">1308</text>
+<rect x="1266.0" y="643.2" width="26" height="192.8" rx="3" fill="#3B82F6"/>
+<text x="1279.0" y="639.2" text-anchor="middle" fill="#0F172A" font-size="9.5" font-weight="700" font-family="monospace">1121</text>
+<text x="1250.0" y="854" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">c=32</text>
+</svg>

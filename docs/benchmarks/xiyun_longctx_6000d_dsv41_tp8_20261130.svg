@@ -1,0 +1,227 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1360 916" width="1360" height="916" style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'PingFang SC', 'Microsoft YaHei', sans-serif;">
+<rect width="1360" height="916" fill="#FFFFFF" rx="12"/>
+<text x="36" y="40" fill="#0F172A" font-size="22" font-weight="700">DeepSeek-V4.1-Flash 长上下文实测对比：zstep (PR #97 P0+P1+P2) vs 西云算力 PDF</text>
+<text x="36" y="64" fill="#475569" font-size="13">8 × NVIDIA RTX 6000D (SM120, TP=8) · 32K→1K @ P20 &amp; 100K→1K @ P10 (0% / 90% Cache) · 0 失败 / 0 抢占 / 0 Triton 重编译</text>
+<rect x="36" y="82" width="12" height="12" rx="2" fill="#94A3B8"/>
+<text x="54" y="93" fill="#0F172A" font-size="12.5" font-weight="500">优化前基线 (DSpark/Non-Spec)</text>
+<rect x="266" y="82" width="12" height="12" rx="2" fill="#38BDF8"/>
+<text x="284" y="93" fill="#0F172A" font-size="12.5" font-weight="500">zstep Non-Spec (P2)</text>
+<rect x="441" y="82" width="12" height="12" rx="2" fill="#F59E0B"/>
+<text x="459" y="93" fill="#0F172A" font-size="12.5" font-weight="500">西云 PRO 6000D PDF</text>
+<rect x="616" y="82" width="12" height="12" rx="2" fill="#10B981"/>
+<text x="634" y="93" fill="#0F172A" font-size="12.5" font-weight="500">zstep DSpark K=5 (PR #97)</text>
+<rect x="36" y="114" width="634" height="376" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="54" y="142" fill="#0F172A" font-size="15" font-weight="700">A. 输出吞吐对比 Output Throughput (tok/s, 越高越好 ↑)</text>
+<text x="54" y="160" fill="#475569" font-size="11.5">32K 90% 达 1,511.3 tok/s (+27.8% vs 西云) · 100K 0% 达 144.6 tok/s (反超西云)</text>
+<line x1="92" y1="438.0" x2="650" y2="438.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="84" y="442.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">0</text>
+<line x1="92" y1="374.0" x2="650" y2="374.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="84" y="378.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">425</text>
+<line x1="92" y1="310.0" x2="650" y2="310.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="84" y="314.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">850</text>
+<line x1="92" y1="246.0" x2="650" y2="246.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="84" y="250.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">1275</text>
+<line x1="92" y1="182.0" x2="650" y2="182.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="84" y="186.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">1700</text>
+<rect x="101.5" y="378.4" width="27.9" height="59.6" rx="3" fill="#94A3B8"/>
+<text x="115.4" y="373.4" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">396</text>
+<rect x="132.4" y="264.4" width="27.9" height="173.6" rx="3" fill="#38BDF8"/>
+<text x="146.3" y="259.4" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">1153</text>
+<rect x="163.2" y="259.9" width="27.9" height="178.1" rx="3" fill="#F59E0B"/>
+<text x="177.2" y="254.9" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">1183</text>
+<rect x="194.1" y="210.4" width="27.9" height="227.6" rx="3" fill="#10B981"/>
+<text x="208.1" y="205.4" text-anchor="middle" fill="#0F172A" font-size="10" font-weight="700" font-family="monospace">1511</text>
+<text x="161.8" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">32K P20</text>
+<text x="161.8" y="472" text-anchor="middle" fill="#475569" font-size="11">90% Cache</text>
+<rect x="241.0" y="416.4" width="27.9" height="21.6" rx="3" fill="#94A3B8"/>
+<text x="254.9" y="411.4" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">144</text>
+<rect x="271.9" y="379.7" width="27.9" height="58.3" rx="3" fill="#38BDF8"/>
+<text x="285.8" y="374.7" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">387</text>
+<rect x="302.8" y="369.6" width="27.9" height="68.4" rx="3" fill="#F59E0B"/>
+<text x="316.7" y="364.6" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">454</text>
+<rect x="333.6" y="375.4" width="27.9" height="62.6" rx="3" fill="#10B981"/>
+<text x="347.6" y="370.4" text-anchor="middle" fill="#0F172A" font-size="10" font-weight="700" font-family="monospace">416</text>
+<text x="301.2" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">32K P20</text>
+<text x="301.2" y="472" text-anchor="middle" fill="#475569" font-size="11">0% Cache</text>
+<rect x="380.5" y="352.4" width="27.9" height="85.6" rx="3" fill="#94A3B8"/>
+<text x="394.4" y="347.4" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">568</text>
+<rect x="411.4" y="347.6" width="27.9" height="90.4" rx="3" fill="#38BDF8"/>
+<text x="425.3" y="342.6" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">601</text>
+<rect x="442.2" y="334.5" width="27.9" height="103.5" rx="3" fill="#F59E0B"/>
+<text x="456.2" y="329.5" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">687</text>
+<rect x="473.1" y="336.6" width="27.9" height="101.4" rx="3" fill="#10B981"/>
+<text x="487.1" y="331.6" text-anchor="middle" fill="#0F172A" font-size="10" font-weight="700" font-family="monospace">674</text>
+<text x="440.8" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">100K P10</text>
+<text x="440.8" y="472" text-anchor="middle" fill="#475569" font-size="11">90% Cache</text>
+<rect x="520.0" y="418.3" width="27.9" height="19.7" rx="3" fill="#94A3B8"/>
+<text x="533.9" y="413.3" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">131</text>
+<rect x="550.9" y="417.3" width="27.9" height="20.7" rx="3" fill="#38BDF8"/>
+<text x="564.8" y="412.3" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">137</text>
+<rect x="581.8" y="416.6" width="27.9" height="21.4" rx="3" fill="#F59E0B"/>
+<text x="595.7" y="411.6" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">142</text>
+<rect x="612.6" y="416.2" width="27.9" height="21.8" rx="3" fill="#10B981"/>
+<text x="626.6" y="411.2" text-anchor="middle" fill="#0F172A" font-size="10" font-weight="700" font-family="monospace">145</text>
+<text x="580.2" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">100K P10</text>
+<text x="580.2" y="472" text-anchor="middle" fill="#475569" font-size="11">0% Cache</text>
+<rect x="690" y="114" width="634" height="376" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="708" y="142" fill="#0F172A" font-size="15" font-weight="700">B. 解码单 token 延迟 Mean TPOT (ms, 越低越好 ↓)</text>
+<text x="708" y="160" fill="#475569" font-size="11.5">zstep DSpark 在全部 4 个长上下文场景全面反超西云 (-2.5% 至 -24.1%)</text>
+<line x1="746" y1="438.0" x2="1304" y2="438.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="738" y="442.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">0</text>
+<line x1="746" y1="374.0" x2="1304" y2="374.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="738" y="378.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">14</text>
+<line x1="746" y1="310.0" x2="1304" y2="310.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="738" y="314.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">28</text>
+<line x1="746" y1="246.0" x2="1304" y2="246.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="738" y="250.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">42</text>
+<line x1="746" y1="182.0" x2="1304" y2="182.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="738" y="186.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">56</text>
+<rect x="755.5" y="315.3" width="27.9" height="122.7" rx="3" fill="#94A3B8"/>
+<text x="769.4" y="310.3" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">26.8</text>
+<rect x="786.4" y="371.7" width="27.9" height="66.3" rx="3" fill="#38BDF8"/>
+<text x="800.3" y="366.7" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">14.5</text>
+<rect x="817.2" y="385.5" width="27.9" height="52.5" rx="3" fill="#F59E0B"/>
+<text x="831.2" y="380.5" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">11.5</text>
+<rect x="848.1" y="398.2" width="27.9" height="39.8" rx="3" fill="#10B981"/>
+<text x="862.1" y="393.2" text-anchor="middle" fill="#0F172A" font-size="10" font-weight="700" font-family="monospace">8.71</text>
+<text x="815.8" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">32K P20</text>
+<text x="815.8" y="472" text-anchor="middle" fill="#475569" font-size="11">90% Cache</text>
+<rect x="895.0" y="212.9" width="27.9" height="225.1" rx="3" fill="#94A3B8"/>
+<text x="908.9" y="207.9" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">49.2</text>
+<rect x="925.9" y="298.3" width="27.9" height="139.7" rx="3" fill="#38BDF8"/>
+<text x="939.8" y="293.3" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">30.6</text>
+<rect x="956.8" y="297.8" width="27.9" height="140.2" rx="3" fill="#F59E0B"/>
+<text x="970.7" y="292.8" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">30.7</text>
+<rect x="987.6" y="319.8" width="27.9" height="118.2" rx="3" fill="#10B981"/>
+<text x="1001.6" y="314.8" text-anchor="middle" fill="#0F172A" font-size="10" font-weight="700" font-family="monospace">25.9</text>
+<text x="955.2" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">32K P20</text>
+<text x="955.2" y="472" text-anchor="middle" fill="#475569" font-size="11">0% Cache</text>
+<rect x="1034.5" y="380.3" width="27.9" height="57.7" rx="3" fill="#94A3B8"/>
+<text x="1048.4" y="375.3" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">12.6</text>
+<rect x="1065.4" y="382.0" width="27.9" height="56.0" rx="3" fill="#38BDF8"/>
+<text x="1079.3" y="377.0" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">12.3</text>
+<rect x="1096.2" y="396.9" width="27.9" height="41.1" rx="3" fill="#F59E0B"/>
+<text x="1110.2" y="391.9" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">8.99</text>
+<rect x="1127.1" y="401.4" width="27.9" height="36.6" rx="3" fill="#10B981"/>
+<text x="1141.1" y="396.4" text-anchor="middle" fill="#0F172A" font-size="10" font-weight="700" font-family="monospace">8.01</text>
+<text x="1094.8" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">100K P10</text>
+<text x="1094.8" y="472" text-anchor="middle" fill="#475569" font-size="11">90% Cache</text>
+<rect x="1174.0" y="260.2" width="27.9" height="177.8" rx="3" fill="#94A3B8"/>
+<text x="1187.9" y="255.2" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">38.9</text>
+<rect x="1204.9" y="266.6" width="27.9" height="171.4" rx="3" fill="#38BDF8"/>
+<text x="1218.8" y="261.6" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">37.5</text>
+<rect x="1235.8" y="283.3" width="27.9" height="154.7" rx="3" fill="#F59E0B"/>
+<text x="1249.7" y="278.3" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">33.9</text>
+<rect x="1266.6" y="287.2" width="27.9" height="150.8" rx="3" fill="#10B981"/>
+<text x="1280.6" y="282.2" text-anchor="middle" fill="#0F172A" font-size="10" font-weight="700" font-family="monospace">33.0</text>
+<text x="1234.2" y="456" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">100K P10</text>
+<text x="1234.2" y="472" text-anchor="middle" fill="#475569" font-size="11">0% Cache</text>
+<rect x="36" y="510" width="634" height="376" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="54" y="538" fill="#0F172A" font-size="15" font-weight="700">C. 首字延迟 P95 TTFT (s, 越低越好 ↓)</text>
+<text x="54" y="556" fill="#475569" font-size="11.5">P2 修复 candidate_mqa 纯 Prefill 绕过后，100K 0% 降至 59.9s (超西云 -3.1s)</text>
+<line x1="92" y1="834.0" x2="650" y2="834.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="84" y="838.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">0</text>
+<line x1="92" y1="770.0" x2="650" y2="770.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="84" y="774.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">18</text>
+<line x1="92" y1="706.0" x2="650" y2="706.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="84" y="710.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">37</text>
+<line x1="92" y1="642.0" x2="650" y2="642.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="84" y="646.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">56</text>
+<line x1="92" y1="578.0" x2="650" y2="578.0" stroke="#CBD5E1" stroke-dasharray="3,3" stroke-width="1"/>
+<text x="84" y="582.0" text-anchor="end" fill="#475569" font-size="11" font-family="monospace">74</text>
+<rect x="101.5" y="811.3" width="27.9" height="22.7" rx="3" fill="#94A3B8"/>
+<text x="115.4" y="806.3" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">6.56</text>
+<rect x="132.4" y="817.8" width="27.9" height="16.2" rx="3" fill="#38BDF8"/>
+<text x="146.3" y="812.8" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">4.68</text>
+<rect x="163.2" y="830.2" width="27.9" height="3.8" rx="3" fill="#F59E0B"/>
+<text x="177.2" y="825.2" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">1.10</text>
+<rect x="194.1" y="819.1" width="27.9" height="14.9" rx="3" fill="#10B981"/>
+<text x="208.1" y="814.1" text-anchor="middle" fill="#0F172A" font-size="10" font-weight="700" font-family="monospace">4.30</text>
+<text x="161.8" y="852" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">32K P20</text>
+<text x="161.8" y="868" text-anchor="middle" fill="#475569" font-size="11">90% Cache</text>
+<rect x="241.0" y="633.6" width="27.9" height="200.4" rx="3" fill="#94A3B8"/>
+<text x="254.9" y="628.6" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">57.9</text>
+<rect x="271.9" y="705.1" width="27.9" height="128.9" rx="3" fill="#38BDF8"/>
+<text x="285.8" y="700.1" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">37.3</text>
+<rect x="302.8" y="722.6" width="27.9" height="111.4" rx="3" fill="#F59E0B"/>
+<text x="316.7" y="717.6" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">32.2</text>
+<rect x="333.6" y="704.7" width="27.9" height="129.3" rx="3" fill="#10B981"/>
+<text x="347.6" y="699.7" text-anchor="middle" fill="#0F172A" font-size="10" font-weight="700" font-family="monospace">37.4</text>
+<text x="301.2" y="852" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">32K P20</text>
+<text x="301.2" y="868" text-anchor="middle" fill="#475569" font-size="11">0% Cache</text>
+<rect x="380.5" y="807.2" width="27.9" height="26.8" rx="3" fill="#94A3B8"/>
+<text x="394.4" y="802.2" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">7.74</text>
+<rect x="411.4" y="810.2" width="27.9" height="23.8" rx="3" fill="#38BDF8"/>
+<text x="425.3" y="805.2" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">6.88</text>
+<rect x="442.2" y="820.9" width="27.9" height="13.1" rx="3" fill="#F59E0B"/>
+<text x="456.2" y="815.9" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">3.80</text>
+<rect x="473.1" y="809.1" width="27.9" height="24.9" rx="3" fill="#10B981"/>
+<text x="487.1" y="804.1" text-anchor="middle" fill="#0F172A" font-size="10" font-weight="700" font-family="monospace">7.21</text>
+<text x="440.8" y="852" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">100K P10</text>
+<text x="440.8" y="868" text-anchor="middle" fill="#475569" font-size="11">90% Cache</text>
+<rect x="520.0" y="613.4" width="27.9" height="220.6" rx="3" fill="#94A3B8"/>
+<text x="533.9" y="608.4" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">63.8</text>
+<rect x="550.9" y="625.7" width="27.9" height="208.3" rx="3" fill="#38BDF8"/>
+<text x="564.8" y="620.7" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">60.2</text>
+<rect x="581.8" y="616.1" width="27.9" height="217.9" rx="3" fill="#F59E0B"/>
+<text x="595.7" y="611.1" text-anchor="middle" fill="#475569" font-size="10" font-weight="500" font-family="monospace">63.0</text>
+<rect x="612.6" y="626.7" width="27.9" height="207.3" rx="3" fill="#10B981"/>
+<text x="626.6" y="621.7" text-anchor="middle" fill="#0F172A" font-size="10" font-weight="700" font-family="monospace">59.9</text>
+<text x="580.2" y="852" text-anchor="middle" fill="#0F172A" font-size="11.5" font-weight="600">100K P10</text>
+<text x="580.2" y="868" text-anchor="middle" fill="#475569" font-size="11">0% Cache</text>
+<rect x="690" y="510" width="634" height="376" rx="10" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1"/>
+<text x="708" y="538" fill="#0F172A" font-size="15" font-weight="700">D. P2 100K 单步 8K Prefill CUDA Event 耗时拆解 (ms)</text>
+<text x="708" y="556" fill="#475569" font-size="11.5">ctx=98,432, ntok=8,192 · Indexer 8 层从 243.6ms → 128.1ms (-47.4%) · 整步 -18.1%</text>
+<line x1="714.0" y1="580" x2="714.0" y2="795" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="714.0" y="813" text-anchor="middle" fill="#475569" font-size="11" font-family="monospace">0ms</text>
+<line x1="786.8" y1="580" x2="786.8" y2="795" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="786.8" y="813" text-anchor="middle" fill="#475569" font-size="11" font-family="monospace">100ms</text>
+<line x1="859.6" y1="580" x2="859.6" y2="795" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="859.6" y="813" text-anchor="middle" fill="#475569" font-size="11" font-family="monospace">200ms</text>
+<line x1="932.3" y1="580" x2="932.3" y2="795" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="932.3" y="813" text-anchor="middle" fill="#475569" font-size="11" font-family="monospace">300ms</text>
+<line x1="1005.1" y1="580" x2="1005.1" y2="795" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="1005.1" y="813" text-anchor="middle" fill="#475569" font-size="11" font-family="monospace">400ms</text>
+<line x1="1077.9" y1="580" x2="1077.9" y2="795" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="1077.9" y="813" text-anchor="middle" fill="#475569" font-size="11" font-family="monospace">500ms</text>
+<line x1="1150.7" y1="580" x2="1150.7" y2="795" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="1150.7" y="813" text-anchor="middle" fill="#475569" font-size="11" font-family="monospace">600ms</text>
+<line x1="1223.4" y1="580" x2="1223.4" y2="795" stroke="#CBD5E1" stroke-dasharray="3,3"/>
+<text x="1223.4" y="813" text-anchor="middle" fill="#475569" font-size="11" font-family="monospace">700ms</text>
+<text x="714" y="605" fill="#0F172A" font-size="12.5" font-weight="600">优化前 (P0+P1, TBO=ON)</text>
+<rect x="714.0" y="617" width="147.5" height="42" rx="4" fill="#3B82F6"/>
+<text x="788.5" y="643" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="700" font-family="monospace">205ms</text>
+<rect x="863.0" y="617" width="175.8" height="42" rx="4" fill="#EF4444"/>
+<text x="951.7" y="643" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="700" font-family="monospace">244ms</text>
+<rect x="1040.3" y="617" width="85.5" height="42" rx="4" fill="#06B6D4"/>
+<text x="1083.8" y="643" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="700" font-family="monospace">120ms</text>
+<rect x="1127.3" y="617" width="13.4" height="42" rx="4" fill="#8B5CF6"/>
+<rect x="1142.2" y="617" width="51.7" height="42" rx="4" fill="#94A3B8"/>
+<text x="1168.8" y="643" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="700" font-family="monospace">73ms</text>
+<text x="1203.4" y="643" fill="#0F172A" font-size="13" font-weight="700" font-family="monospace">661.5 ms</text>
+<text x="714" y="709" fill="#0F172A" font-size="12.5" font-weight="600">P2 优化后 (candidate_mqa_v2 + SHM Embed)</text>
+<rect x="714.0" y="721" width="146.8" height="42" rx="4" fill="#3B82F6"/>
+<text x="788.2" y="747" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="700" font-family="monospace">204ms</text>
+<rect x="862.3" y="721" width="91.7" height="42" rx="4" fill="#10B981"/>
+<text x="908.9" y="747" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="700" font-family="monospace">128ms</text>
+<rect x="955.5" y="721" width="85.8" height="42" rx="4" fill="#06B6D4"/>
+<text x="999.2" y="747" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="700" font-family="monospace">120ms</text>
+<rect x="1042.8" y="721" width="13.5" height="42" rx="4" fill="#8B5CF6"/>
+<rect x="1057.8" y="721" width="49.2" height="42" rx="4" fill="#94A3B8"/>
+<text x="1083.1" y="747" text-anchor="middle" fill="#FFFFFF" font-size="11" font-weight="700" font-family="monospace">70ms</text>
+<text x="1116.5" y="747" fill="#0F172A" font-size="13" font-weight="700" font-family="monospace">542.0 ms</text>
+<line x1="1108.5" y1="678" x2="1195.4" y2="678" stroke="#10B981" stroke-width="2.5"/>
+<text x="1151.9" y="696" text-anchor="middle" fill="#059669" font-size="12" font-weight="700" font-family="monospace">-119.5 ms (-18.1%)</text>
+<rect x="714" y="846" width="10" height="10" rx="2" fill="#3B82F6"/>
+<text x="728" y="855" fill="#475569" font-size="10.5">FFN MoE (39L)</text>
+<rect x="820" y="846" width="10" height="10" rx="2" fill="#EF4444"/>
+<text x="834" y="855" fill="#475569" font-size="10.5">Indexer (绕过)</text>
+<rect x="920" y="846" width="10" height="10" rx="2" fill="#10B981"/>
+<text x="934" y="855" fill="#475569" font-size="10.5">Indexer (P2稀疏)</text>
+<rect x="1034" y="846" width="10" height="10" rx="2" fill="#06B6D4"/>
+<text x="1048" y="855" fill="#475569" font-size="10.5">30× MLA</text>
+<rect x="1108" y="846" width="10" height="10" rx="2" fill="#8B5CF6"/>
+<text x="1122" y="855" fill="#475569" font-size="10.5">Engram+SWA</text>
+<rect x="1208" y="846" width="10" height="10" rx="2" fill="#94A3B8"/>
+<text x="1222" y="855" fill="#475569" font-size="10.5">Embed+MHC</text>
+</svg>
