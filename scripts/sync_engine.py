@@ -75,6 +75,8 @@ EXACT_PATH_MAP_Z2X: dict[str, str] = {
     "docs/14-ppu-zw810e-sail-dsv41-benchmark.md": "docs/benchmarks/sail/dsv41-evolution.md",
     "docs/24-ppu-zw810e-sail-qwen4-mtp-highconc-benchmark.md": "docs/benchmarks/sail/qwen4-mtp-highconc.md",
     "docs/23-ascend-910c-dsv41-vllm-ascend-benchmark.md": "docs/benchmarks/ascend/910c-dsv41-vs-vllm-ascend.md",
+    "docs/26-ascend-910c-dsv41-wave7-wave8-benchmark.md": "docs/benchmarks/ascend/910c-dsv41-wave7-wave8.md",
+    "docs/27-ascend-910c-qwen38-flash-next-benchmark.md": "docs/benchmarks/ascend/910c-qwen38-flash-next.md",
     "docs/04-phase0-sm120-plan.md": "docs/history/phase0-sm120-plan.md",
     "docs/05-phase1-shm-engine.md": "docs/history/phase1-shm-engine.md",
     "docs/08-phase3-dsv41-optimization-plan.md": "docs/history/phase3-dsv41-optimization-plan.md",
@@ -325,6 +327,7 @@ def _sync_single_file(
     direction: str,
     dry_run: bool,
     force_repo_specific: bool,
+    source_commit: str | None = None,
 ) -> tuple[str, str]:
     src_rel = src_rel.replace("\\", "/").lstrip("./")
     if src_rel in REPO_SPECIFIC_PATHS and not force_repo_specific:
@@ -334,7 +337,16 @@ def _sync_single_file(
     src_path = src_repo / src_rel
     dst_path = dst_repo / dst_rel
 
-    if not src_path.exists():
+    if source_commit is None:
+        raw_bytes = src_path.read_bytes() if src_path.is_file() else None
+    else:
+        proc = subprocess.run(
+            ["git", "-C", str(src_repo), "show", f"{source_commit}:{src_rel}"],
+            capture_output=True,
+        )
+        raw_bytes = proc.stdout if proc.returncode == 0 else None
+
+    if raw_bytes is None:
         if dst_path.exists():
             if not dry_run:
                 dst_path.unlink()
@@ -344,10 +356,12 @@ def _sync_single_file(
     if is_binary_path(src_rel) or is_immutable_benchmark_data(src_rel):
         if not dry_run:
             dst_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_path, dst_path)
+            dst_path.write_bytes(raw_bytes)
+            if source_commit is None and src_path.exists():
+                shutil.copymode(src_path, dst_path)
         return ("COPY-BIN", f"{src_rel} -> {dst_rel}")
 
-    content = src_path.read_text(encoding="utf-8")
+    content = raw_bytes.decode("utf-8")
     transformed = transform_text(content, direction, rel_path=src_rel)
     if direction == "xengine-to-zstep":
         # Remove XEngine-only serde backward-compat alias when syncing back to zstep.
@@ -400,7 +414,8 @@ def _sync_single_file(
     if not dry_run:
         dst_path.parent.mkdir(parents=True, exist_ok=True)
         dst_path.write_text(transformed, encoding="utf-8")
-        shutil.copymode(src_path, dst_path)
+        if source_commit is None and src_path.exists():
+            shutil.copymode(src_path, dst_path)
     return ("SYNC", f"{src_rel} -> {dst_rel}")
 
 
@@ -413,7 +428,9 @@ def cmd_sync(args: argparse.Namespace) -> int:
     else:
         src_repo, dst_repo = xengine_repo, zstep_repo
 
+    source_commit: str | None
     if args.rev == "WORKTREE":
+        source_commit = None
         out = _git(src_repo, "status", "--porcelain")
         files: list[str] = []
         for line in out.splitlines():
@@ -423,9 +440,12 @@ def cmd_sync(args: argparse.Namespace) -> int:
             if " -> " in path_part:
                 path_part = path_part.split(" -> ", 1)[1]
             files.append(path_part)
+    elif ".." in args.rev:
+        source_commit = args.rev.split("..", 1)[1] or "HEAD"
+        files = [f.strip() for f in _git(src_repo, "diff", "--name-only", args.rev).splitlines() if f.strip()]
     else:
-        diff_args = ["diff", "--name-only", args.rev] if ".." in args.rev else ["show", "--pretty=", "--name-only", args.rev]
-        files = [f.strip() for f in _git(src_repo, *diff_args).splitlines() if f.strip()]
+        source_commit = args.rev
+        files = [f.strip() for f in _git(src_repo, "show", "--pretty=", "--name-only", args.rev).splitlines() if f.strip()]
 
     if not files:
         print("[sync_engine] no changed files found for revision:", args.rev)
@@ -441,6 +461,7 @@ def cmd_sync(args: argparse.Namespace) -> int:
             args.direction,
             args.dry_run,
             args.include_repo_specific,
+            source_commit=source_commit,
         )
         print(f"  [{status:18s}] {detail}")
     return 0

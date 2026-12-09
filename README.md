@@ -132,7 +132,7 @@ Full 27-tier 3-way Output TPS tables, 4-panel SVG chart, Hybrid-GDN APC verifica
 
 ### Huawei Ascend 910C (`16-Die Atlas A3`)
 
-Full Wave-4 `DeepSeek-V4.1-Flash` Output TPS benchmarks vs `vllm-ascend` live in **[`docs/benchmarks/ascend/910c-dsv41-vs-vllm-ascend.md`](docs/benchmarks/ascend/910c-dsv41-vs-vllm-ascend.md)**.
+Full 16-Die `DeepSeek-V4.1-Flash` Wave-7/8 and `Qwen3.8-Flash-Next` vs `vllm-ascend 0.34.0` benchmarks live in **[`docs/benchmarks/ascend/910c-dsv41-wave7-wave8.md`](docs/benchmarks/ascend/910c-dsv41-wave7-wave8.md)**, **[`docs/benchmarks/ascend/910c-qwen38-flash-next.md`](docs/benchmarks/ascend/910c-qwen38-flash-next.md)**, and **[`docs/benchmarks/summary_20261208/README.md`](docs/benchmarks/summary_20261208/README.md)**.
 
 ## Runtime Environment Configuration
 
@@ -163,5 +163,5 @@ Browse the full documentation hub at **[`docs/README.md`](docs/README.md)**:
 
 * **Architecture**: [Overview](docs/architecture/overview.md) · [SHM Protocol](docs/architecture/shm-protocol.md) · [Design Rationale](docs/architecture/design-rationale.md) · [Invariants & Lessons](docs/architecture/invariants-and-lessons.md)
 * **Guides**: [Support Matrix](docs/guides/support-matrix.md) · [Online Serving & Nebula](docs/guides/online-serving-and-nebula.md) · [Operations & Recovery](docs/guides/operations-and-recovery.md) · [Release & Licenses](docs/guides/release-and-licenses.md)
-* **Benchmarks**: [Master Overview](docs/benchmarks/overview.md) · [SM120 `DSV4.1` v1.6.0](docs/benchmarks/sm120/dsv41-v160-serving.md) · [SAIL `Qwen4` MTP-3](docs/benchmarks/sail/qwen4-mtp-highconc.md) · [Ascend 910C `DSV4.1`](docs/benchmarks/ascend/910c-dsv41-vs-vllm-ascend.md) · [Raw Ledger](docs/benchmarks/README.md)
+* **Benchmarks**: [2026-12-08 Cross-HW Summary](docs/benchmarks/summary_20261208/README.md) · [Master Overview](docs/benchmarks/overview.md) · [SM120 `DSV4.1` v1.6.0](docs/benchmarks/sm120/dsv41-v160-serving.md) · [SAIL `Qwen4` MTP-3](docs/benchmarks/sail/qwen4-mtp-highconc.md) · [Ascend 910C `DSV4.1` W7/W8](docs/benchmarks/ascend/910c-dsv41-wave7-wave8.md) · [Ascend 910C `Qwen3.8`](docs/benchmarks/ascend/910c-qwen38-flash-next.md) · [Raw Ledger](docs/benchmarks/README.md)
 * **History**: [Phase 0 Plan](docs/history/phase0-sm120-plan.md) · [Phase 1 SHM Engine](docs/history/phase1-shm-engine.md) · [Phase 3 Optimization Plan](docs/history/phase3-dsv41-optimization-plan.md)

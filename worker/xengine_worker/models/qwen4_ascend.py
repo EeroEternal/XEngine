@@ -36,9 +36,11 @@ from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.exec_audit import ExecutionPathAuditor
 from xengine_worker.kernels_ascend.dsv41_ascend_ops import (
     dense_bf16_gemm,
+    get_ascend_op_dispatch,
     get_ascend_ops_extension,
     set_ascend_no_aclnn_mode,
 )
+from xengine_worker.kernels_ascend.op_dispatch import probe_ascend_op_dispatch
 from xengine_worker.kernels_ascend.hccl_collectives import (
     AscendHcclCollectives,
     init_hccl_group,
@@ -390,7 +392,14 @@ class Qwen4AscendStepRunner:
 
         self.no_aclnn = bool(self.ascend_cfg.no_aclnn)
         set_ascend_no_aclnn_mode(self.no_aclnn)
-        self.use_nz_weights = bool(self.ascend_cfg.use_nz_weights) and not self.no_aclnn
+        self._op_dispatch = probe_ascend_op_dispatch(
+            no_aclnn=self.no_aclnn,
+            torch_npu_mod=torch_npu,
+            aot_ext=None,
+        )
+        self.use_nz_weights = (
+            bool(self.ascend_cfg.use_nz_weights) and self._op_dispatch.nz_format_cast
+        )
         torch.npu.set_device(self.rank)
         torch.npu.set_compile_mode(jit_compile=False)
         torch.npu.config.allow_internal_format = self.use_nz_weights
@@ -401,17 +410,9 @@ class Qwen4AscendStepRunner:
         self.eps = float(self.cfg.rms_norm_eps)
         self.sm_scale = 1.0 / math.sqrt(self.cfg.head_dim)
         self.enable_npugraph = bool(self.ascend_cfg.enable_npugraph)
-        self.has_chunk_gdn = (not self.no_aclnn) and hasattr(
-            torch_npu, "npu_chunk_gated_delta_rule"
-        )
-        self.has_fia_op = (not self.no_aclnn) and hasattr(
-            torch_npu, "npu_fused_infer_attention_score"
-        )
-        self.has_grouped_matmul = (
-            (not self.no_aclnn)
-            and hasattr(torch_npu, "npu_grouped_matmul")
-            and hasattr(torch_npu, "npu_moe_init_routing_v2")
-        )
+        self.has_chunk_gdn = self._op_dispatch.chunk_gdn
+        self.has_fia_op = self._op_dispatch.fia_attn
+        self.has_grouped_matmul = self._op_dispatch.grouped_matmul
         self.disable_sparse_indexer = bool(self.runtime_config.qwen4_disable_sparse_indexer)
         self.max_model_len = min(
             int(self.cfg.max_position_embeddings),
@@ -455,9 +456,12 @@ class Qwen4AscendStepRunner:
             cfg_spec_k if cfg_spec_k > 0 else int(getattr(self.geometry, "num_spec_tokens", 0))
         )
         cfg_mtp_cap = int(self.runtime_config.qwen4_mtp_max_batch_size)
-        self.mtp_max_batch_size = (
-            cfg_mtp_cap if cfg_mtp_cap > 0 else DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE
+        default_mtp_cap = (
+            128
+            if (self.max_seqs >= 128 and 0 < self.num_spec_tokens <= 4)
+            else DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE
         )
+        self.mtp_max_batch_size = cfg_mtp_cap if cfg_mtp_cap > 0 else default_mtp_cap
         self.sample_capacity = compute_qwen4_sample_capacity(
             self.max_seqs, self.max_step_tokens, self.num_spec_tokens
         )
@@ -472,6 +476,9 @@ class Qwen4AscendStepRunner:
         if self.rank == 0:
             _ = get_ascend_ops_extension(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
             _ = get_qwen4_ascend_ops(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
+            self._op_dispatch = get_ascend_op_dispatch(
+                refresh=True, aot_ops_lib=self.ascend_cfg.aot_ops_lib
+            )
             from xengine_worker.kernels_ascend.aclrt_runtime import probe_ascend_capabilities
 
             caps = probe_ascend_capabilities(
@@ -479,8 +486,7 @@ class Qwen4AscendStepRunner:
             )
             print(
                 f"[xengine-qwen4-ascend] capabilities {caps.format_summary()} "
-                f"no_aclnn={int(self.no_aclnn)} chunk_gdn={int(self.has_chunk_gdn)} "
-                f"fia={int(self.has_fia_op)} gmm={int(self.has_grouped_matmul)}",
+                f"dispatch({self._op_dispatch.format_summary()})",
                 flush=True,
             )
         self.hccl_group = init_hccl_group(
@@ -492,6 +498,12 @@ class Qwen4AscendStepRunner:
         if dist.is_initialized():
             dist.barrier()
         self.ops = get_qwen4_ascend_ops(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
+        self._op_dispatch = get_ascend_op_dispatch(
+            refresh=True, aot_ops_lib=self.ascend_cfg.aot_ops_lib
+        )
+        self.has_chunk_gdn = self._op_dispatch.chunk_gdn
+        self.has_fia_op = self._op_dispatch.fia_attn
+        self.has_grouped_matmul = self._op_dispatch.grouped_matmul
         self.use_mix_w8a8_moe = (
             (
                 self.ascend_cfg.moe_backend in ("auto", "mix_w8a8")
@@ -500,14 +512,23 @@ class Qwen4AscendStepRunner:
             )
             and self.ops.has_mix_w8a8_moe()
             and self.e_per_rank <= 128
-            and self.cfg.hidden_size == 2048
-            and self.cfg.moe_intermediate_size == 512
+            and self.cfg.hidden_size in (2048, 2560)
+            and self.cfg.moe_intermediate_size in (512, 640)
+            and self.cfg.num_experts_per_tok <= 16
         )
         self.use_hybrid_w8a8_gmm_prefill = (
             self.use_mix_w8a8_moe
             and self.has_grouped_matmul
-            and hasattr(torch_npu, "npu_dynamic_quant")
+            and self._op_dispatch.dynamic_quant != "torch"
             and self.e_per_rank <= 64
+            and self.cfg.num_experts <= 256
+        )
+        self.use_w8a8_gmm_moe = (
+            not self.use_mix_w8a8_moe
+            and self.ascend_cfg.moe_backend in ("auto", "w8a8_gmm")
+            and self.has_grouped_matmul
+            and hasattr(torch_npu, "npu_dynamic_quant")
+            and not self.no_aclnn
         )
 
         use_file_p2p_boot = self.world_size > 1 and (
@@ -658,7 +679,11 @@ class Qwen4AscendStepRunner:
             moe_label = (
                 "mix_w8a8+gmm"
                 if self.use_hybrid_w8a8_gmm_prefill
-                else ("mix_w8a8" if self.use_mix_w8a8_moe else "bf16_gmm")
+                else (
+                    "mix_w8a8"
+                    if self.use_mix_w8a8_moe
+                    else ("w8a8_gmm" if self.use_w8a8_gmm_moe else "bf16_gmm")
+                )
             )
             print(
                 f"[xengine-qwen4-ascend] ready in {load_s:.1f}s | TP={self.world_size} EP={self.world_size} "
@@ -760,6 +785,26 @@ class Qwen4AscendStepRunner:
                 w13_nz=w13_nz,
                 w13_sc=w13_sc,
                 w2_nz=w2_nz,
+                w2_sc=w2_sc,
+                w13_gmm_i8=w13_gmm_i8,
+                w13_gmm_sc_bf16=w13_gmm_sc_bf16,
+                w2_gmm_i8=w2_gmm_i8,
+                w2_gmm_sc_bf16=w2_gmm_sc_bf16,
+            )
+
+        if self.use_w8a8_gmm_moe:
+            w13_sc, w13_gmm_i8, w13_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                gu_slice.to(dev), gmm_only=True, use_nz=nz
+            )
+            w2_sc, w2_gmm_i8, w2_gmm_sc_bf16 = quant_pack_qwen4_w8a8_nz(
+                dn_slice.to(dev), gmm_only=True, use_nz=nz
+            )
+            return _MoeWeights(
+                w_router_shared_t=w_router_shared_t,
+                w_shared_down_t=w_shared_down_t,
+                w_experts_gu_t=None,
+                w_experts_down_t=None,
+                w13_sc=w13_sc,
                 w2_sc=w2_sc,
                 w13_gmm_i8=w13_gmm_i8,
                 w13_gmm_sc_bf16=w13_gmm_sc_bf16,
@@ -1002,7 +1047,11 @@ class Qwen4AscendStepRunner:
         dev = self.device
         num_pages = self.num_kv_pages + 1
         state_slots = self.max_seqs + 1
-        save_slots = self.max_seqs * 8 if self.num_spec_tokens > 0 else 1
+        save_slots = (
+            min(self.max_seqs, self.mtp_max_batch_size) * 4
+            if self.num_spec_tokens > 0
+            else 1
+        )
         mt = self.max_step_tokens
         max_b = self.max_seqs
         h = self.cfg.hidden_size
@@ -1224,7 +1273,7 @@ class Qwen4AscendStepRunner:
         self.moe_partial_buf = torch.empty((mt_pad, h), dtype=torch.bfloat16, device=dev)
         self.mix_moe_ws: Qwen4MixMoeWorkspace | None = (
             Qwen4MixMoeWorkspace(
-                max_tokens=256,
+                max_tokens=1024 if not self.use_hybrid_w8a8_gmm_prefill else 256,
                 hidden_size=h,
                 inter_size=self.cfg.moe_intermediate_size,
                 max_slots=256,
@@ -1415,6 +1464,39 @@ class Qwen4AscendStepRunner:
                     dst_full[rows:rows_pad].zero_()
                 return comm.reduce_scatter_bf16(dst_full, output=self.sp_rs_buf[:local_rows])
             return comm.all_reduce_bf16(dst_full, output=self.ar_out_buf[:rows])
+
+        if (
+            self.use_w8a8_gmm_moe
+            and moe.w13_gmm_i8 is not None
+            and moe.w13_gmm_sc_bf16 is not None
+            and moe.w13_sc is not None
+            and moe.w2_gmm_i8 is not None
+            and moe.w2_gmm_sc_bf16 is not None
+        ):
+            routed_partial = qwen4_moe_w8a8_grouped_matmul(
+                mx,
+                tid,
+                tw,
+                moe.w13_gmm_i8,
+                moe.w13_gmm_sc_bf16,
+                moe.w13_sc,
+                moe.w2_gmm_i8,
+                moe.w2_gmm_sc_bf16,
+                self.moe_zero_row,
+                num_experts=self.cfg.num_experts,
+                e_lo=self.e_lo,
+                e_hi=self.e_hi,
+            )
+            moe_partial = routed_partial + shared_partial * sg
+            if in_sp:
+                if rows_pad > rows:
+                    self.sp_ag_buf[:rows].copy_(moe_partial)
+                    self.sp_ag_buf[rows:rows_pad].zero_()
+                    return comm.reduce_scatter_bf16(
+                        self.sp_ag_buf[:rows_pad], output=self.sp_rs_buf[:local_rows]
+                    )
+                return comm.reduce_scatter_bf16(moe_partial, output=self.sp_rs_buf[:local_rows])
+            return comm.all_reduce_bf16(moe_partial, output=self.ar_out_buf[:rows])
 
         assert moe.w_experts_gu_t is not None and moe.w_experts_down_t is not None
         routed_partial = qwen4_moe_bf16_grouped_matmul(
@@ -2996,7 +3078,7 @@ class Qwen4AscendStepRunner:
             n_acc = len(seq.accepted_tokens)
             if q_len > 1 and 1 <= n_acc < q_len:
                 dst_list.append(int(seq.req_slot))
-                src_list.append(int(seq.batch_index) * 8 + (n_acc - 1))
+                src_list.append(int(seq.batch_index) * 4 + (n_acc - 1))
         num_rb = len(dst_list)
         if num_rb == 0:
             return

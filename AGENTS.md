@@ -9,6 +9,8 @@
     `./scripts/sync_engine.sh sync --direction xengine-to-zstep --zstep-repo ../zstep --rev <rev>`
   - Sync from `zstep` to `XEngine`:
     `./scripts/sync_engine.sh sync --direction zstep-to-xengine --zstep-repo ../zstep --rev <rev>`
+  - Or run directly from `evolith` (supports `promote-candidate`, `sync-rev`, and `check-drift`):
+    `evolith zstep-sync-engines --mode check-drift --zstep-repo ../zstep --xengine-repo ../XEngine`
   - Always preview with `--dry-run` first, then verify both repositories via
     their respective `./scripts/ci_linux.sh --quiet` runs.
 - Keep identifier naming clean and bijective (`xe-*` / `xengine_worker` /

@@ -26,6 +26,16 @@ VALID_QWEN_GDN_DECODE_MODES: tuple[str, ...] = (
     "split_2op",
     "split_3op",
 )
+VALID_QWEN_GDN_PREFILL_MODES: tuple[str, ...] = (
+    "auto",
+    "flashinfer",
+    "triton_wy",
+    "recurrent",
+)
+VALID_QWEN_GDN_STATE_DTYPES: tuple[str, ...] = (
+    "fp32",
+    "bf16",
+)
 VALID_NVFP4_ACT_MODES: frozenset[str] = frozenset({"a4", "a8"})
 
 _SM120_POLICY_ENV_MAP: dict[str, str] = {
@@ -48,6 +58,8 @@ _SM120_POLICY_ENV_MAP: dict[str, str] = {
     "prefill_tbo_ar_blocks": "XENGINE_PREFILL_TBO_AR_BLOCKS",
     "qwen_enable_fused_gdn": "XENGINE_QWEN_ENABLE_FUSED_GDN",
     "qwen_gdn_decode_mode": "XENGINE_QWEN_GDN_DECODE_MODE",
+    "qwen_gdn_prefill_mode": "XENGINE_QWEN_GDN_PREFILL_MODE",
+    "qwen_gdn_state_dtype": "XENGINE_QWEN_GDN_STATE_DTYPE",
     "sm120_fp8_fmha_zero_c_qk": "XENGINE_SM120_FP8_FMHA_ZERO_C_QK",
     "sm120_fp8_fmha_score_recycling": "XENGINE_SM120_FP8_FMHA_SCORE_RECYCLING",
     "sm120_nvfp4_legacy_preprocess": "XENGINE_SM120_NVFP4_LEGACY_PREPROCESS",
@@ -90,6 +102,30 @@ def parse_qwen_gdn_decode_mode(environ: Mapping[str, str] | None = None) -> str:
     return mode_cfg
 
 
+def parse_qwen_gdn_prefill_mode(environ: Mapping[str, str] | None = None) -> str:
+    """Parse and validate ``XENGINE_QWEN_GDN_PREFILL_MODE``."""
+    env = os.environ if environ is None else environ
+    mode_cfg = env.get("XENGINE_QWEN_GDN_PREFILL_MODE", "auto").strip() or "auto"
+    if mode_cfg not in VALID_QWEN_GDN_PREFILL_MODES:
+        raise ValueError(
+            f"Unsupported XENGINE_QWEN_GDN_PREFILL_MODE={mode_cfg!r}; "
+            f"expected one of {VALID_QWEN_GDN_PREFILL_MODES!r}"
+        )
+    return mode_cfg
+
+
+def parse_qwen_gdn_state_dtype(environ: Mapping[str, str] | None = None) -> str:
+    """Parse and validate ``XENGINE_QWEN_GDN_STATE_DTYPE``."""
+    env = os.environ if environ is None else environ
+    dtype_cfg = env.get("XENGINE_QWEN_GDN_STATE_DTYPE", "fp32").strip().lower() or "fp32"
+    if dtype_cfg not in VALID_QWEN_GDN_STATE_DTYPES:
+        raise ValueError(
+            f"Unsupported XENGINE_QWEN_GDN_STATE_DTYPE={dtype_cfg!r}; "
+            f"expected one of {VALID_QWEN_GDN_STATE_DTYPES!r}"
+        )
+    return dtype_cfg
+
+
 @dataclass(frozen=True)
 class Sm120RuntimeConfig:
     """Validated SM120 backend runtime policy parsed from ``XENGINE_*`` / policy JSON."""
@@ -118,6 +154,8 @@ class Sm120RuntimeConfig:
     nvfp4_act_mode: str = "a4"
     qwen_enable_fused_gdn: bool = True
     qwen_gdn_decode_mode: str = "auto"
+    qwen_gdn_prefill_mode: str = "auto"
+    qwen_gdn_state_dtype: str = "fp32"
     fp8_fmha_zero_c_qk: bool = True
     fp8_fmha_score_recycling: bool = False
     nvfp4_legacy_preprocess: bool = False
@@ -247,6 +285,8 @@ class Sm120RuntimeConfig:
             nvfp4_act_mode=nvfp4_act_mode,
             qwen_enable_fused_gdn=parse_qwen_fused_gdn_enabled(env),
             qwen_gdn_decode_mode=parse_qwen_gdn_decode_mode(env),
+            qwen_gdn_prefill_mode=parse_qwen_gdn_prefill_mode(env),
+            qwen_gdn_state_dtype=parse_qwen_gdn_state_dtype(env),
             fp8_fmha_zero_c_qk=_flag(
                 "XENGINE_SM120_FP8_FMHA_ZERO_C_QK", default=True, environ=env
             ),

@@ -352,16 +352,55 @@ __device__ __forceinline__ float conv1d_silu_bf16_round(
     return __bfloat162float(__float2bfloat16_rn(silu_f32(acc)));
 }
 
+template <typename StateT>
+__device__ __forceinline__ float4 load_state4_vk(const StateT* head_base, int v_row, int lane);
+
+template <>
+__device__ __forceinline__ float4 load_state4_vk<float>(
+    const float* head_base, int v_row, int lane) {
+    return reinterpret_cast<const float4*>(head_base)[v_row * 32 + lane];
+}
+
+template <>
+__device__ __forceinline__ float4 load_state4_vk<__nv_bfloat16>(
+    const __nv_bfloat16* head_base, int v_row, int lane) {
+    const uint2 packed = reinterpret_cast<const uint2*>(head_base)[v_row * 32 + lane];
+    const float2 lo = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.x));
+    const float2 hi = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&packed.y));
+    return make_float4(lo.x, lo.y, hi.x, hi.y);
+}
+
+template <typename StateT>
+__device__ __forceinline__ void store_state4_vk(StateT* head_base, int v_row, int lane, float4 v);
+
+template <>
+__device__ __forceinline__ void store_state4_vk<float>(
+    float* head_base, int v_row, int lane, float4 v) {
+    reinterpret_cast<float4*>(head_base)[v_row * 32 + lane] = v;
+}
+
+template <>
+__device__ __forceinline__ void store_state4_vk<__nv_bfloat16>(
+    __nv_bfloat16* head_base, int v_row, int lane, float4 v) {
+    const __nv_bfloat162 lo = __floats2bfloat162_rn(v.x, v.y);
+    const __nv_bfloat162 hi = __floats2bfloat162_rn(v.z, v.w);
+    uint2 packed;
+    packed.x = *reinterpret_cast<const uint32_t*>(&lo);
+    packed.y = *reinterpret_cast<const uint32_t*>(&hi);
+    reinterpret_cast<uint2*>(head_base)[v_row * 32 + lane] = packed;
+}
+
 // Single-launch SM120 Cluster-2 (`__cluster_dims__(2, 1, 1)`, 512 threads) `[V, K]` GDN Decode:
-// CTA 0 computes Q_kh + V_{2*kh}, CTA 1 computes K_kh + V_{2*kh+1}, all 8 `float4` state rows per
+// CTA 0 computes Q_kh + V_{2*kh}, CTA 1 computes K_kh + V_{2*kh+1}, all 8 state rows per
 // warp are preloaded before DSMEM Q/K exchange, and GatedRMSNormSiLU runs CTA-locally.
+template <typename StateT>
 __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_fused_cluster2_512_vk_kernel(
     const __nv_bfloat16* __restrict__ qkvzba,
     __nv_bfloat16* __restrict__ conv_state,
     const __nv_bfloat16* __restrict__ conv_w,
     const float* __restrict__ a_log,
     const __nv_bfloat16* __restrict__ dt_bias,
-    float* __restrict__ ssm_state_vk,
+    StateT* __restrict__ ssm_state_vk,
     const float* __restrict__ norm_w,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ req_slot_ids,
@@ -391,7 +430,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
 
     const bool active = (row < num_active_rows);
     float4 st_regs[8];
-    float4* state_base4 = nullptr;
+    StateT* state_base = nullptr;
     const __nv_bfloat16* row_ptr = nullptr;
 
     if (active) {
@@ -399,8 +438,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
         const int pos = positions[row];
         row_ptr = qkvzba + row * stride_qkvzba_row;
         __nv_bfloat16* conv_slot = conv_state + slot * stride_conv_slot;
-        state_base4 = reinterpret_cast<float4*>(
-            ssm_state_vk + slot * stride_ssm_slot + vh * stride_ssm_head);
+        state_base = ssm_state_vk + slot * stride_ssm_slot + vh * stride_ssm_head;
 
         if (pos == 0) {
             #pragma unroll
@@ -411,7 +449,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
             const int v_base = warp_id * 8;
             #pragma unroll
             for (int r = 0; r < 8; ++r) {
-                st_regs[r] = state_base4[(v_base + r) * 32 + lane];
+                st_regs[r] = load_state4_vk(state_base, v_base + r, lane);
             }
         }
 
@@ -483,7 +521,7 @@ __global__ __cluster_dims__(2, 1, 1) __launch_bounds__(512, 1) void gdn_decode_f
             st4.y += k4.y * delta;
             st4.z += k4.z * delta;
             st4.w += k4.w * delta;
-            state_base4[vr * 32 + lane] = st4;
+            store_state4_vk(state_base, vr, lane, st4);
             const float out_p = st4.x * q4.x + st4.y * q4.y + st4.z * q4.z + st4.w * q4.w;
             const float out_v = warp_reduce_sum(out_p);
             if (lane == 0) {
@@ -574,13 +612,14 @@ __global__ void gdn_decode_prologue_conv_qknorm_kernel(
     }
 }
 
+template <typename StateT>
 __global__ __launch_bounds__(512, 1) void gdn_decode_vhead512_epilogue_vk_kernel(
     const float* __restrict__ qk_norm,
     const __nv_bfloat16* __restrict__ v_conv,
     const __nv_bfloat16* __restrict__ qkvzba,
     const float* __restrict__ a_log,
     const __nv_bfloat16* __restrict__ dt_bias,
-    float* __restrict__ ssm_state_vk,
+    StateT* __restrict__ ssm_state_vk,
     const float* __restrict__ norm_w,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ req_slot_ids,
@@ -611,8 +650,7 @@ __global__ __launch_bounds__(512, 1) void gdn_decode_vhead512_epilogue_vk_kernel
 
     const int64_t slot = req_slot_ids[row];
     const int pos = positions[row];
-    float4* state_base4 = reinterpret_cast<float4*>(
-        ssm_state_vk + slot * stride_ssm_slot + vh * stride_ssm_head);
+    StateT* state_base = ssm_state_vk + slot * stride_ssm_slot + vh * stride_ssm_head;
     const int v_base = warp_id * 8;
 
     float4 st_regs[8];
@@ -624,7 +662,7 @@ __global__ __launch_bounds__(512, 1) void gdn_decode_vhead512_epilogue_vk_kernel
     } else {
         #pragma unroll
         for (int r = 0; r < 8; ++r) {
-            st_regs[r] = state_base4[(v_base + r) * 32 + lane];
+            st_regs[r] = load_state4_vk(state_base, v_base + r, lane);
         }
     }
 
@@ -652,7 +690,7 @@ __global__ __launch_bounds__(512, 1) void gdn_decode_vhead512_epilogue_vk_kernel
         st4.y += k4.y * delta;
         st4.z += k4.z * delta;
         st4.w += k4.w * delta;
-        state_base4[vr * 32 + lane] = st4;
+        store_state4_vk(state_base, vr, lane, st4);
         const float out_v =
             warp_reduce_sum(st4.x * q4.x + st4.y * q4.y + st4.z * q4.z + st4.w * q4.w);
         if (lane == 0) {
@@ -683,13 +721,14 @@ __global__ __launch_bounds__(512, 1) void gdn_decode_vhead512_epilogue_vk_kernel
     }
 }
 
+template <typename StateT>
 __global__ void gdn_decode_32tile_vk_kernel(
     const float* __restrict__ qk_norm,
     const __nv_bfloat16* __restrict__ v_conv,
     const __nv_bfloat16* __restrict__ qkvzba,
     const float* __restrict__ a_log,
     const __nv_bfloat16* __restrict__ dt_bias,
-    float* __restrict__ ssm_state_vk,
+    StateT* __restrict__ ssm_state_vk,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ req_slot_ids,
     __nv_bfloat16* __restrict__ raw_out,
@@ -712,8 +751,7 @@ __global__ void gdn_decode_32tile_vk_kernel(
     const int64_t slot = req_slot_ids[row];
     const int pos = positions[row];
     const int v_base = v_blk * 16 + warp_id * 4;
-    float4* state_base4 = reinterpret_cast<float4*>(
-        ssm_state_vk + slot * stride_ssm_slot + vh * stride_ssm_head);
+    StateT* state_base = ssm_state_vk + slot * stride_ssm_slot + vh * stride_ssm_head;
 
     float4 st_regs[4];
     if (pos == 0) {
@@ -724,7 +762,7 @@ __global__ void gdn_decode_32tile_vk_kernel(
     } else {
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            st_regs[r] = state_base4[(v_base + r) * 32 + lane];
+            st_regs[r] = load_state4_vk(state_base, v_base + r, lane);
         }
     }
 
@@ -753,7 +791,7 @@ __global__ void gdn_decode_32tile_vk_kernel(
         st4.y += k4.y * delta;
         st4.z += k4.z * delta;
         st4.w += k4.w * delta;
-        state_base4[vr * 32 + lane] = st4;
+        store_state4_vk(state_base, vr, lane, st4);
         const float out_v =
             warp_reduce_sum(st4.x * q4.x + st4.y * q4.y + st4.z * q4.z + st4.w * q4.w);
         if (lane == 0) {
@@ -909,18 +947,19 @@ __global__ void gdn_qk_l2norm_rows_kernel(
     qk_norm[row * 512 + vec_id * 128 + tid] = v * s_scale;
 }
 
+template <typename StateT>
 __global__ void gdn_prefill_recurrent_vk_kernel(
     const float* __restrict__ qk_norm,
     const __nv_bfloat16* __restrict__ qkv_conv,
     const __nv_bfloat16* __restrict__ qkvzba,
     const float* __restrict__ a_log,
     const __nv_bfloat16* __restrict__ dt_bias,
-    float* __restrict__ ssm_state_vk,
+    StateT* __restrict__ ssm_state_vk,
     const int32_t* __restrict__ query_start_loc,
     const int32_t* __restrict__ positions,
     const int32_t* __restrict__ req_slot_ids,
     __nv_bfloat16* __restrict__ raw_out,
-    float* __restrict__ cached_ssm_state_vk,
+    StateT* __restrict__ cached_ssm_state_vk,
     const int32_t* __restrict__ restore_slot_ids,
     const int32_t* __restrict__ save_slot_ids,
     int64_t stride_qkvzba_row,
@@ -948,8 +987,7 @@ __global__ void gdn_prefill_recurrent_vk_kernel(
     const int64_t slot = req_slot_ids[q_start];
     const int start_pos = positions[q_start];
     const int v_base = v_blk * 16 + warp_id * 4;
-    float4* state_base4 = reinterpret_cast<float4*>(
-        ssm_state_vk + slot * stride_ssm_slot + v_head * stride_ssm_head);
+    StateT* state_base = ssm_state_vk + slot * stride_ssm_slot + v_head * stride_ssm_head;
 
     const int restore_slot =
         (restore_slot_ids != nullptr && cached_ssm_state_vk != nullptr)
@@ -957,20 +995,20 @@ __global__ void gdn_prefill_recurrent_vk_kernel(
             : -1;
     float4 st[4];
     if (restore_slot >= 0 && restore_slot < num_cached_slots) {
-        const float4* cached_base4 = reinterpret_cast<const float4*>(
+        const StateT* cached_base =
             cached_ssm_state_vk
             + static_cast<int64_t>(restore_slot) * stride_cached_ssm_slot
-            + v_head * stride_cached_ssm_head);
+            + v_head * stride_cached_ssm_head;
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
-            st[r] = cached_base4[(v_base + r) * 32 + lane];
+            st[r] = load_state4_vk(cached_base, v_base + r, lane);
         }
     } else {
         #pragma unroll
         for (int r = 0; r < 4; ++r) {
             st[r] = (start_pos == 0)
                 ? make_float4(0.f, 0.f, 0.f, 0.f)
-                : state_base4[(v_base + r) * 32 + lane];
+                : load_state4_vk(state_base, v_base + r, lane);
         }
     }
 
@@ -1012,13 +1050,13 @@ __global__ void gdn_prefill_recurrent_vk_kernel(
         if (save_slot_ids != nullptr && cached_ssm_state_vk != nullptr) {
             const int32_t save_slot = save_slot_ids[row];
             if (save_slot >= 0 && save_slot < num_cached_slots) {
-                float4* cached_base4 = reinterpret_cast<float4*>(
+                StateT* cached_base =
                     cached_ssm_state_vk
                     + static_cast<int64_t>(save_slot) * stride_cached_ssm_slot
-                    + v_head * stride_cached_ssm_head);
+                    + v_head * stride_cached_ssm_head;
                 #pragma unroll
                 for (int r = 0; r < 4; ++r) {
-                    cached_base4[(v_base + r) * 32 + lane] = st[r];
+                    store_state4_vk(cached_base, v_base + r, lane, st[r]);
                 }
             }
         }
@@ -1026,7 +1064,7 @@ __global__ void gdn_prefill_recurrent_vk_kernel(
 
     #pragma unroll
     for (int r = 0; r < 4; ++r) {
-        state_base4[(v_base + r) * 32 + lane] = st[r];
+        store_state4_vk(state_base, v_base + r, lane, st[r]);
     }
 }
 
@@ -1114,6 +1152,621 @@ __global__ void decode_publish_tokens_kernel(
             last_tokens[slot] = tok;
         }
     }
+}
+
+__global__ void gdn_prefill_conv_prep_cuda_kernel(
+    const __nv_bfloat16* __restrict__ qkvzba,
+    __nv_bfloat16* __restrict__ conv_state,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const float* __restrict__ a_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ req_slot_ids,
+    __nv_bfloat16* __restrict__ q_out,
+    __nv_bfloat16* __restrict__ k_out,
+    __nv_bfloat16* __restrict__ v_out,
+    float* __restrict__ g_out,
+    float* __restrict__ beta_out,
+    __nv_bfloat16* __restrict__ cached_conv_state,
+    const int32_t* __restrict__ restore_slot_ids,
+    const int32_t* __restrict__ save_slot_ids,
+    int64_t stride_in_row,
+    int64_t stride_state_slot,
+    int64_t stride_cached_conv_slot,
+    int num_cached_slots,
+    float q_scale,
+    int output_g_exp,
+    int inline_state_update) {
+    constexpr int kBlockT = 64;
+    const int seq_idx = blockIdx.x;
+    const int t_chunk = blockIdx.y;
+    const int head_idx = blockIdx.z;  // 0..1: Q, 2..3: K, 4..7: V
+    const int tid = threadIdx.x;      // 0..127
+    const int c = head_idx * 128 + tid;
+
+    const int64_t q_start = query_start_loc[seq_idx];
+    const int64_t q_end = query_start_loc[seq_idx + 1];
+    const int64_t t_start = q_start + static_cast<int64_t>(t_chunk) * kBlockT;
+    if (t_start >= q_end) {
+        return;
+    }
+    const int64_t t_end = (t_start + kBlockT < q_end) ? (t_start + kBlockT) : q_end;
+
+    const int64_t slot = req_slot_ids[q_start];
+    const int start_pos = positions[q_start];
+    __nv_bfloat16* st = conv_state + slot * stride_state_slot + c * 3;
+
+    float s0 = 0.0f;
+    float s1 = 0.0f;
+    float s2 = 0.0f;
+    if (t_chunk > 0) {
+        s0 = __bfloat162float(qkvzba[(t_start - 3) * stride_in_row + c]);
+        s1 = __bfloat162float(qkvzba[(t_start - 2) * stride_in_row + c]);
+        s2 = __bfloat162float(qkvzba[(t_start - 1) * stride_in_row + c]);
+    } else {
+        const int restore_slot =
+            (restore_slot_ids != nullptr && cached_conv_state != nullptr)
+                ? restore_slot_ids[seq_idx]
+                : -1;
+        if (restore_slot >= 0 && restore_slot < num_cached_slots) {
+            const __nv_bfloat16* cst =
+                cached_conv_state
+                + static_cast<int64_t>(restore_slot) * stride_cached_conv_slot + c * 3;
+            s0 = __bfloat162float(cst[0]);
+            s1 = __bfloat162float(cst[1]);
+            s2 = __bfloat162float(cst[2]);
+        } else if (start_pos != 0) {
+            s0 = __bfloat162float(st[0]);
+            s1 = __bfloat162float(st[1]);
+            s2 = __bfloat162float(st[2]);
+        }
+    }
+
+    const __nv_bfloat16* cw = conv_w + c * 4;
+    const float w0 = __bfloat162float(cw[0]);
+    const float w1 = __bfloat162float(cw[1]);
+    const float w2 = __bfloat162float(cw[2]);
+    const float w3 = __bfloat162float(cw[3]);
+
+    __shared__ float s_w[4];
+    __shared__ float s_scale;
+
+    for (int64_t row = t_start; row < t_end; ++row) {
+        const float x = __bfloat162float(qkvzba[row * stride_in_row + c]);
+        const float acc = w0 * s0 + w1 * s1 + w2 * s2 + w3 * x;
+        const float y = silu_f32(acc);
+        s0 = s1;
+        s1 = s2;
+        s2 = x;
+
+        if (save_slot_ids != nullptr && cached_conv_state != nullptr) {
+            const int32_t save_slot = save_slot_ids[row];
+            if (save_slot >= 0 && save_slot < num_cached_slots) {
+                __nv_bfloat16* cst =
+                    cached_conv_state
+                    + static_cast<int64_t>(save_slot) * stride_cached_conv_slot + c * 3;
+                cst[0] = __float2bfloat16_rn(s0);
+                cst[1] = __float2bfloat16_rn(s1);
+                cst[2] = __float2bfloat16_rn(s2);
+            }
+        }
+
+        if (head_idx < 4) {
+            const float w_sq = warp_reduce_sum(y * y);
+            if ((tid & 31) == 0) {
+                s_w[tid >> 5] = w_sq;
+            }
+            __syncthreads();
+            if (tid == 0) {
+                const float sq = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+                const float sc = (head_idx < 2) ? q_scale : 1.0f;
+                s_scale = rsqrtf(sq + 1.0e-6f) * sc;
+            }
+            __syncthreads();
+            const __nv_bfloat16 y_norm = __float2bfloat16_rn(y * s_scale);
+            if (head_idx < 2) {
+                q_out[(row * 2 + head_idx) * 128 + tid] = y_norm;
+            } else {
+                k_out[(row * 2 + (head_idx - 2)) * 128 + tid] = y_norm;
+            }
+        } else {
+            const int vh = head_idx - 4;
+            v_out[(row * 4 + vh) * 128 + tid] = __float2bfloat16_rn(y);
+        }
+    }
+
+    if (head_idx >= 4 && tid < kBlockT) {
+        const int vh = head_idx - 4;
+        const int64_t r = t_start + tid;
+        if (r < t_end) {
+            const __nv_bfloat16* row_ptr = qkvzba + r * stride_in_row;
+            const float b_val = __bfloat162float(row_ptr[1536 + vh]);
+            const float a_val = __bfloat162float(row_ptr[1540 + vh]);
+            const float neg_a = -expf(a_log[vh]);
+            const float db = __bfloat162float(dt_bias[vh]);
+            const float g_val = neg_a * softplus_f32(a_val + db);
+            g_out[r * 4 + vh] = output_g_exp ? expf(g_val) : g_val;
+            beta_out[r * 4 + vh] = 1.0f / (1.0f + expf(-b_val));
+        }
+    }
+
+    if (inline_state_update && t_end == q_end) {
+        st[0] = __float2bfloat16_rn(s0);
+        st[1] = __float2bfloat16_rn(s1);
+        st[2] = __float2bfloat16_rn(s2);
+    }
+}
+
+__global__ void gdn_conv1d_state_update_varlen_cuda_kernel(
+    const __nv_bfloat16* __restrict__ qkvzba,
+    __nv_bfloat16* __restrict__ conv_state,
+    const __nv_bfloat16* __restrict__ cached_conv_state,
+    const int32_t* __restrict__ restore_slot_ids,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ req_slot_ids,
+    int64_t stride_in_row,
+    int64_t stride_state_slot,
+    int64_t stride_cached_conv_slot,
+    int num_cached_slots) {
+    const int seq_idx = blockIdx.x;
+    const int c = blockIdx.y * 128 + threadIdx.x;
+    const int64_t q_start = query_start_loc[seq_idx];
+    const int64_t q_end = query_start_loc[seq_idx + 1];
+    const int64_t q_len = q_end - q_start;
+    if (q_len <= 0) {
+        return;
+    }
+
+    const int64_t slot = req_slot_ids[q_start];
+    const int start_pos = positions[q_start];
+    __nv_bfloat16* st = conv_state + slot * stride_state_slot + c * 3;
+
+    __nv_bfloat16 s0 = __float2bfloat16_rn(0.0f);
+    __nv_bfloat16 s1 = __float2bfloat16_rn(0.0f);
+    __nv_bfloat16 s2 = __float2bfloat16_rn(0.0f);
+    if (q_len >= 3) {
+        s0 = qkvzba[(q_end - 3) * stride_in_row + c];
+        s1 = qkvzba[(q_end - 2) * stride_in_row + c];
+        s2 = qkvzba[(q_end - 1) * stride_in_row + c];
+    } else {
+        __nv_bfloat16 prev1 = __float2bfloat16_rn(0.0f);
+        __nv_bfloat16 prev2 = __float2bfloat16_rn(0.0f);
+        const int restore_slot =
+            (restore_slot_ids != nullptr && cached_conv_state != nullptr)
+                ? restore_slot_ids[seq_idx]
+                : -1;
+        if (restore_slot >= 0 && restore_slot < num_cached_slots) {
+            const __nv_bfloat16* cst =
+                cached_conv_state
+                + static_cast<int64_t>(restore_slot) * stride_cached_conv_slot + c * 3;
+            prev1 = cst[1];
+            prev2 = cst[2];
+        } else if (start_pos != 0) {
+            prev1 = st[1];
+            prev2 = st[2];
+        }
+        if (q_len == 2) {
+            s0 = prev2;
+            s1 = qkvzba[(q_end - 2) * stride_in_row + c];
+            s2 = qkvzba[(q_end - 1) * stride_in_row + c];
+        } else {
+            s0 = prev1;
+            s1 = prev2;
+            s2 = qkvzba[(q_end - 1) * stride_in_row + c];
+        }
+    }
+    st[0] = s0;
+    st[1] = s1;
+    st[2] = s2;
+}
+
+template <typename StateT>
+__global__ void gdn_ssm_state_gather_cuda_kernel(
+    const StateT* __restrict__ ssm_state_vk,
+    const StateT* __restrict__ cached_ssm_state_vk,
+    const int32_t* __restrict__ restore_slot_ids,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ req_slot_ids,
+    StateT* __restrict__ packed_init,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_cached_ssm_slot,
+    int64_t stride_cached_ssm_head,
+    int num_cached_slots) {
+    const int seq_idx = blockIdx.x;
+    const int hv_blk = blockIdx.y;
+    const int v_head = hv_blk >> 4;
+    const int v_blk = hv_blk & 15;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int v_row = v_blk * 8 + warp_id;
+
+    const int64_t q_start = query_start_loc[seq_idx];
+    const int64_t q_end = query_start_loc[seq_idx + 1];
+    float4 val = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (q_start < q_end) {
+        const int restore_slot =
+            (restore_slot_ids != nullptr && cached_ssm_state_vk != nullptr)
+                ? restore_slot_ids[seq_idx]
+                : -1;
+        if (restore_slot >= 0 && restore_slot < num_cached_slots) {
+            const StateT* src =
+                cached_ssm_state_vk
+                + static_cast<int64_t>(restore_slot) * stride_cached_ssm_slot
+                + v_head * stride_cached_ssm_head;
+            val = load_state4_vk(src, v_row, lane);
+        } else if (positions[q_start] != 0) {
+            const int64_t slot = req_slot_ids[q_start];
+            const StateT* src = ssm_state_vk + slot * stride_ssm_slot + v_head * stride_ssm_head;
+            val = load_state4_vk(src, v_row, lane);
+        }
+    }
+    StateT* dst = packed_init + (static_cast<int64_t>(seq_idx) * 4 + v_head) * (128 * 128);
+    store_state4_vk(dst, v_row, lane, val);
+}
+
+template <typename StateT>
+__global__ void gdn_ssm_state_scatter_cuda_kernel(
+    const StateT* __restrict__ packed_final,
+    StateT* __restrict__ ssm_state_vk,
+    const StateT* __restrict__ state_checkpoints,
+    const int32_t* __restrict__ ckpt_cu_starts,
+    StateT* __restrict__ cached_ssm_state_vk,
+    const int32_t* __restrict__ save_slot_ids,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ req_slot_ids,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_cached_ssm_slot,
+    int64_t stride_cached_ssm_head,
+    int num_cached_slots,
+    int checkpoint_every_n) {
+    const int seq_idx = blockIdx.x;
+    const int hv_blk = blockIdx.y;
+    const int v_head = hv_blk >> 4;
+    const int v_blk = hv_blk & 15;
+    const int warp_id = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    const int v_row = v_blk * 8 + warp_id;
+
+    const int64_t q_start = query_start_loc[seq_idx];
+    const int64_t q_end = query_start_loc[seq_idx + 1];
+    if (q_start >= q_end) {
+        return;
+    }
+
+    const int64_t slot = req_slot_ids[q_start];
+    const StateT* src = packed_final + (static_cast<int64_t>(seq_idx) * 4 + v_head) * (128 * 128);
+    StateT* dst = ssm_state_vk + slot * stride_ssm_slot + v_head * stride_ssm_head;
+    store_state4_vk(dst, v_row, lane, load_state4_vk(src, v_row, lane));
+
+    if (state_checkpoints != nullptr && ckpt_cu_starts != nullptr &&
+        cached_ssm_state_vk != nullptr && save_slot_ids != nullptr && checkpoint_every_n > 0) {
+        const int ckpt_start = ckpt_cu_starts[seq_idx];
+        const int ckpt_end = ckpt_cu_starts[seq_idx + 1];
+        for (int c = ckpt_start; c < ckpt_end; ++c) {
+            const int local_c = c - ckpt_start;
+            const int64_t row = q_start + static_cast<int64_t>(local_c + 1) * checkpoint_every_n - 1;
+            if (row < q_end) {
+                const int32_t save_slot = save_slot_ids[row];
+                if (save_slot >= 0 && save_slot < num_cached_slots) {
+                    const StateT* csrc =
+                        state_checkpoints + (static_cast<int64_t>(c) * 4 + v_head) * (128 * 128);
+                    StateT* cdst =
+                        cached_ssm_state_vk
+                        + static_cast<int64_t>(save_slot) * stride_cached_ssm_slot
+                        + v_head * stride_cached_ssm_head;
+                    store_state4_vk(cdst, v_row, lane, load_state4_vk(csrc, v_row, lane));
+                }
+            }
+        }
+    }
+}
+
+// Single-launch SM120 Cluster-4 Split-V fused MTP / speculative verify kernel for 1 <= W <= 16.
+// Grid = (num_seqs, 16, 1) with __cluster_dims__(1, 4, 1): 4 CTAs per (seq_idx, v_head), each
+// owning 32 V-rows (8 warps x 4 V-rows, single pass with zero chunk loop). Fuses causal conv1d
+// + SiLU + Q/K L2-norm + [V, K] recurrence + per-token rollback checkpoints + cluster-reduced
+// gated RMSNorm epilogue into one launch.
+constexpr int kMaxGdnMtpTokens = 16;
+
+template <typename StateT>
+__global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_mtp_vk_cuda_kernel(
+    const __nv_bfloat16* __restrict__ qkvzba,
+    __nv_bfloat16* __restrict__ conv_state,
+    const __nv_bfloat16* __restrict__ conv_w,
+    const float* __restrict__ a_log,
+    const __nv_bfloat16* __restrict__ dt_bias,
+    StateT* __restrict__ ssm_state_vk,
+    const float* __restrict__ norm_w,
+    const int32_t* __restrict__ query_start_loc,
+    const int32_t* __restrict__ positions,
+    const int32_t* __restrict__ req_slot_ids,
+    __nv_bfloat16* __restrict__ gated_out,
+    __nv_bfloat16* __restrict__ cached_conv_state,
+    StateT* __restrict__ cached_ssm_state_vk,
+    const int32_t* __restrict__ restore_slot_ids,
+    const int32_t* __restrict__ save_slot_ids,
+    int64_t stride_qkvzba_row,
+    int64_t stride_conv_slot,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_cached_conv_slot,
+    int64_t stride_cached_ssm_slot,
+    int64_t stride_cached_ssm_head,
+    int num_cached_slots,
+    float eps,
+    int gate_mode) {
+    cg::cluster_group cluster = cg::this_cluster();
+    const int seq_idx = blockIdx.x;
+    const int v_head = blockIdx.y >> 2;   // 0..3
+    const int v_chunk = blockIdx.y & 3;   // 0..3 (cluster rank)
+    const int k_head = v_head >> 1;       // 0..1
+    const int tid = threadIdx.x;          // 0..255
+    const int warp_id = tid >> 5;         // 0..7
+    const int lane = tid & 31;            // 0..31
+
+    const int64_t q_start = query_start_loc[seq_idx];
+    const int64_t q_end = query_start_loc[seq_idx + 1];
+    const int w_len = static_cast<int>(q_end - q_start);
+    if (w_len <= 0 || w_len > kMaxGdnMtpTokens) {
+        return;
+    }
+
+    const int64_t slot = req_slot_ids[q_start];
+    const int start_pos = positions[q_start];
+    const int restore_slot =
+        (restore_slot_ids != nullptr && cached_conv_state != nullptr && cached_ssm_state_vk != nullptr)
+            ? restore_slot_ids[seq_idx]
+            : -1;
+    const bool has_restore = (restore_slot >= 0 && restore_slot < num_cached_slots);
+    const bool write_qk_conv = (v_chunk == 0) && ((v_head & 1) == 0);
+
+    __shared__ float s_q[kMaxGdnMtpTokens][128];
+    __shared__ float s_k[kMaxGdnMtpTokens][128];
+    __shared__ __nv_bfloat16 s_v[kMaxGdnMtpTokens][32];
+    __shared__ __nv_bfloat16 s_out[kMaxGdnMtpTokens][32];
+    __shared__ float s_partial_sq[kMaxGdnMtpTokens];
+    __shared__ float s_decay[kMaxGdnMtpTokens];
+    __shared__ float s_beta[kMaxGdnMtpTokens];
+    __shared__ int32_t s_save[kMaxGdnMtpTokens];
+
+    if (tid < w_len) {
+        const int64_t row = q_start + tid;
+        const __nv_bfloat16* row_ptr = qkvzba + row * stride_qkvzba_row;
+        const float b_val = __bfloat162float(row_ptr[1536 + v_head]);
+        const float a_val = __bfloat162float(row_ptr[1540 + v_head]);
+        const float neg_a = -expf(a_log[v_head]);
+        const float db = __bfloat162float(dt_bias[v_head]);
+        s_beta[tid] = 1.0f / (1.0f + expf(-b_val));
+        s_decay[tid] = expf(neg_a * softplus_f32(a_val + db));
+        s_save[tid] = (save_slot_ids != nullptr) ? save_slot_ids[row] : -1;
+    }
+    __syncthreads();
+
+    // Stage 1: Barrier-free causal Conv1d + SiLU over all w_len tokens for Q, K, and this CTA's 32 V channels.
+    const int d = tid & 127;
+    const int c_qk = (tid < 128) ? (k_head * 128 + d) : (256 + k_head * 128 + d);
+    __nv_bfloat16* st_qk = conv_state + slot * stride_conv_slot + c_qk * 3;
+    float qk_s0 = 0.0f, qk_s1 = 0.0f, qk_s2 = 0.0f;
+    if (has_restore) {
+        const __nv_bfloat16* cst =
+            cached_conv_state + static_cast<int64_t>(restore_slot) * stride_cached_conv_slot + c_qk * 3;
+        qk_s0 = __bfloat162float(cst[0]);
+        qk_s1 = __bfloat162float(cst[1]);
+        qk_s2 = __bfloat162float(cst[2]);
+    } else if (start_pos != 0) {
+        qk_s0 = __bfloat162float(st_qk[0]);
+        qk_s1 = __bfloat162float(st_qk[1]);
+        qk_s2 = __bfloat162float(st_qk[2]);
+    }
+    const __nv_bfloat16* cw_qk = conv_w + c_qk * 4;
+    const float wqk0 = __bfloat162float(cw_qk[0]);
+    const float wqk1 = __bfloat162float(cw_qk[1]);
+    const float wqk2 = __bfloat162float(cw_qk[2]);
+    const float wqk3 = __bfloat162float(cw_qk[3]);
+
+    for (int t = 0; t < w_len; ++t) {
+        const int64_t row = q_start + t;
+        const float x_qk = __bfloat162float(qkvzba[row * stride_qkvzba_row + c_qk]);
+        const float y_qk = silu_f32(wqk0 * qk_s0 + wqk1 * qk_s1 + wqk2 * qk_s2 + wqk3 * x_qk);
+        qk_s0 = qk_s1;
+        qk_s1 = qk_s2;
+        qk_s2 = x_qk;
+        const float y_bf = __bfloat162float(__float2bfloat16_rn(y_qk));
+        if (tid < 128) {
+            s_q[t][d] = y_bf;
+        } else {
+            s_k[t][d] = y_bf;
+        }
+        if (write_qk_conv && cached_conv_state != nullptr) {
+            const int32_t save_slot = s_save[t];
+            if (save_slot >= 0 && save_slot < num_cached_slots) {
+                __nv_bfloat16* cst =
+                    cached_conv_state + static_cast<int64_t>(save_slot) * stride_cached_conv_slot + c_qk * 3;
+                cst[0] = __float2bfloat16_rn(qk_s0);
+                cst[1] = __float2bfloat16_rn(qk_s1);
+                cst[2] = __float2bfloat16_rn(qk_s2);
+            }
+        }
+    }
+    // All 8 CTAs in the cluster share `k_head` and read `conv_state[slot, Q/K]`; synchronize
+    // across the cluster before the designated writer updates `conv_state` in-place (prevents WAR).
+    cluster.sync();
+    if (write_qk_conv) {
+        st_qk[0] = __float2bfloat16_rn(qk_s0);
+        st_qk[1] = __float2bfloat16_rn(qk_s1);
+        st_qk[2] = __float2bfloat16_rn(qk_s2);
+    }
+
+    // Threads 0..31 handle this CTA's 32 disjoint V channels.
+    if (tid < 32) {
+        const int c_v = 512 + v_head * 128 + v_chunk * 32 + tid;
+        __nv_bfloat16* st_v = conv_state + slot * stride_conv_slot + c_v * 3;
+        float v_s0 = 0.0f, v_s1 = 0.0f, v_s2 = 0.0f;
+        if (has_restore) {
+            const __nv_bfloat16* cst =
+                cached_conv_state + static_cast<int64_t>(restore_slot) * stride_cached_conv_slot + c_v * 3;
+            v_s0 = __bfloat162float(cst[0]);
+            v_s1 = __bfloat162float(cst[1]);
+            v_s2 = __bfloat162float(cst[2]);
+        } else if (start_pos != 0) {
+            v_s0 = __bfloat162float(st_v[0]);
+            v_s1 = __bfloat162float(st_v[1]);
+            v_s2 = __bfloat162float(st_v[2]);
+        }
+        const __nv_bfloat16* cw_v = conv_w + c_v * 4;
+        const float wv0 = __bfloat162float(cw_v[0]);
+        const float wv1 = __bfloat162float(cw_v[1]);
+        const float wv2 = __bfloat162float(cw_v[2]);
+        const float wv3 = __bfloat162float(cw_v[3]);
+        for (int t = 0; t < w_len; ++t) {
+            const int64_t row = q_start + t;
+            const float x_v = __bfloat162float(qkvzba[row * stride_qkvzba_row + c_v]);
+            const float y_v = silu_f32(wv0 * v_s0 + wv1 * v_s1 + wv2 * v_s2 + wv3 * x_v);
+            v_s0 = v_s1;
+            v_s1 = v_s2;
+            v_s2 = x_v;
+            s_v[t][tid] = __float2bfloat16_rn(y_v);
+            if (cached_conv_state != nullptr) {
+                const int32_t save_slot = s_save[t];
+                if (save_slot >= 0 && save_slot < num_cached_slots) {
+                    __nv_bfloat16* cst =
+                        cached_conv_state + static_cast<int64_t>(save_slot) * stride_cached_conv_slot + c_v * 3;
+                    cst[0] = __float2bfloat16_rn(v_s0);
+                    cst[1] = __float2bfloat16_rn(v_s1);
+                    cst[2] = __float2bfloat16_rn(v_s2);
+                }
+            }
+        }
+        st_v[0] = __float2bfloat16_rn(v_s0);
+        st_v[1] = __float2bfloat16_rn(v_s1);
+        st_v[2] = __float2bfloat16_rn(v_s2);
+    }
+    __syncthreads();
+
+    // Parallel warp-level L2-norm across all w_len tokens (warps 0..3 -> Q, warps 4..7 -> K).
+    const bool is_q_warp = (warp_id < 4);
+    const int norm_widx = warp_id & 3;
+    for (int t = norm_widx; t < w_len; t += 4) {
+        float4* vec4_ptr = reinterpret_cast<float4*>(is_q_warp ? s_q[t] : s_k[t]);
+        float4 v4 = vec4_ptr[lane];
+        const float sq = warp_reduce_sum(v4.x * v4.x + v4.y * v4.y + v4.z * v4.z + v4.w * v4.w);
+        const float sc = rsqrtf(sq + 1.0e-6f) * (is_q_warp ? 0.08838834764831845f : 1.0f);
+        v4.x *= sc;
+        v4.y *= sc;
+        v4.z *= sc;
+        v4.w *= sc;
+        vec4_ptr[lane] = v4;
+    }
+    __syncthreads();
+
+    // Stage 2: Single-pass [V, K] recurrence for this CTA's 32 V-rows (8 warps x 4 V-rows).
+    StateT* state_base = ssm_state_vk + slot * stride_ssm_slot + v_head * stride_ssm_head;
+    const StateT* restore_base = has_restore
+        ? (cached_ssm_state_vk
+           + static_cast<int64_t>(restore_slot) * stride_cached_ssm_slot
+           + v_head * stride_cached_ssm_head)
+        : nullptr;
+
+    const int v_local_base = warp_id * 4;
+    const int v_base = v_chunk * 32 + v_local_base;
+    float4 st[4];
+    if (restore_base != nullptr) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            st[r] = load_state4_vk(restore_base, v_base + r, lane);
+        }
+    } else if (start_pos == 0) {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            st[r] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+    } else {
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            st[r] = load_state4_vk(state_base, v_base + r, lane);
+        }
+    }
+
+    for (int t = 0; t < w_len; ++t) {
+        const float4 q4 = reinterpret_cast<const float4*>(s_q[t])[lane];
+        const float4 k4 = reinterpret_cast<const float4*>(s_k[t])[lane];
+        const float decay = s_decay[t];
+        const float beta = s_beta[t];
+
+        #pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            st[r].x *= decay;
+            st[r].y *= decay;
+            st[r].z *= decay;
+            st[r].w *= decay;
+            const float kv_p = st[r].x * k4.x + st[r].y * k4.y + st[r].z * k4.z + st[r].w * k4.w;
+            const float kv_mem = warp_reduce_sum(kv_p);
+            const float v_val = __bfloat162float(s_v[t][v_local_base + r]);
+            const float delta = (v_val - kv_mem) * beta;
+            st[r].x += k4.x * delta;
+            st[r].y += k4.y * delta;
+            st[r].z += k4.z * delta;
+            st[r].w += k4.w * delta;
+            const float out_p = st[r].x * q4.x + st[r].y * q4.y + st[r].z * q4.z + st[r].w * q4.w;
+            const float out_v = warp_reduce_sum(out_p);
+            if (lane == 0) {
+                s_out[t][v_local_base + r] = __float2bfloat16_rn(out_v);
+            }
+        }
+
+        const int32_t save_slot = s_save[t];
+        if (save_slot >= 0 && save_slot < num_cached_slots && cached_ssm_state_vk != nullptr) {
+            StateT* cached_base =
+                cached_ssm_state_vk
+                + static_cast<int64_t>(save_slot) * stride_cached_ssm_slot
+                + v_head * stride_cached_ssm_head;
+            #pragma unroll
+            for (int r = 0; r < 4; ++r) {
+                store_state4_vk(cached_base, v_base + r, lane, st[r]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < 4; ++r) {
+        store_state4_vk(state_base, v_base + r, lane, st[r]);
+    }
+    __syncthreads();
+
+    // Stage 3: Cluster-4 DSMEM partial sum-of-squares + fused Gated RMSNorm epilogue.
+    for (int t = warp_id; t < w_len; t += 8) {
+        const float xf = __bfloat162float(s_out[t][lane]);
+        const float part_sq = warp_reduce_sum(xf * xf);
+        if (lane == 0) {
+            s_partial_sq[t] = part_sq;
+        }
+    }
+    cluster.sync();
+
+    const int head_col_base = v_head * 128 + v_chunk * 32;
+    const int base_rank = (v_head & 1) * 4;
+    const float w_val = norm_w[v_chunk * 32 + lane];
+    for (int t = warp_id; t < w_len; t += 8) {
+        const float sq0 = *cluster.map_shared_rank(&s_partial_sq[t], base_rank + 0);
+        const float sq1 = *cluster.map_shared_rank(&s_partial_sq[t], base_rank + 1);
+        const float sq2 = *cluster.map_shared_rank(&s_partial_sq[t], base_rank + 2);
+        const float sq3 = *cluster.map_shared_rank(&s_partial_sq[t], base_rank + 3);
+        const float inv_rms = rsqrtf((sq0 + sq1 + sq2 + sq3) * (1.0f / 128.0f) + eps);
+        const int64_t row = q_start + t;
+        const float xf = __bfloat162float(s_out[t][lane]);
+        const float nf = __bfloat162float(__float2bfloat16_rn(xf * inv_rms));
+        const float zf = __bfloat162float(
+            qkvzba[row * stride_qkvzba_row + 1024 + head_col_base + lane]);
+        const float out_f = (nf * w_val) * gate_act_f32(zf, gate_mode);
+        gated_out[row * 512 + head_col_base + lane] = __float2bfloat16_rn(out_f);
+    }
+    // Keep all peer CTAs alive until every CTA in the cluster finishes reading DSMEM.
+    cluster.sync();
 }
 
 }  // namespace
@@ -1225,7 +1878,7 @@ void launch_gdn_decode_cluster2_vk_cuda(
     const void* conv_w_ptr,
     const float* a_log_ptr,
     const void* dt_bias_ptr,
-    float* ssm_state_vk_ptr,
+    void* ssm_state_vk_ptr,
     const float* norm_w_ptr,
     const int32_t* positions_ptr,
     const int32_t* req_slot_ids_ptr,
@@ -1238,30 +1891,52 @@ void launch_gdn_decode_cluster2_vk_cuda(
     int num_active_rows,
     float eps,
     int gate_mode,
+    int state_is_bf16,
     std::uintptr_t stream_handle) {
     if (num_rows <= 0) {
         return;
     }
     cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
     dim3 grid(2 * 2, static_cast<unsigned int>(num_rows), 1);
-    gdn_decode_fused_cluster2_512_vk_kernel<<<grid, 512, 0, stream>>>(
-        reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
-        reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
-        reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
-        a_log_ptr,
-        reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
-        ssm_state_vk_ptr,
-        norm_w_ptr,
-        positions_ptr,
-        req_slot_ids_ptr,
-        reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
-        stride_qkvzba_row,
-        stride_conv_slot,
-        stride_ssm_slot,
-        stride_ssm_head,
-        num_active_rows,
-        eps,
-        gate_mode);
+    if (state_is_bf16) {
+        gdn_decode_fused_cluster2_512_vk_kernel<__nv_bfloat16><<<grid, 512, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
+            a_log_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+            reinterpret_cast<__nv_bfloat16*>(ssm_state_vk_ptr),
+            norm_w_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
+            stride_qkvzba_row,
+            stride_conv_slot,
+            stride_ssm_slot,
+            stride_ssm_head,
+            num_active_rows,
+            eps,
+            gate_mode);
+    } else {
+        gdn_decode_fused_cluster2_512_vk_kernel<float><<<grid, 512, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
+            a_log_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+            reinterpret_cast<float*>(ssm_state_vk_ptr),
+            norm_w_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
+            stride_qkvzba_row,
+            stride_conv_slot,
+            stride_ssm_slot,
+            stride_ssm_head,
+            num_active_rows,
+            eps,
+            gate_mode);
+    }
     XENGINE_CUDA_CHECK(cudaGetLastError());
 }
 
@@ -1271,7 +1946,7 @@ void launch_gdn_decode_split_vk_cuda(
     const void* conv_w_ptr,
     const float* a_log_ptr,
     const void* dt_bias_ptr,
-    float* ssm_state_vk_ptr,
+    void* ssm_state_vk_ptr,
     const float* norm_w_ptr,
     const int32_t* positions_ptr,
     const int32_t* req_slot_ids_ptr,
@@ -1288,6 +1963,7 @@ void launch_gdn_decode_split_vk_cuda(
     float eps,
     int mode,
     int gate_mode,
+    int state_is_bf16,
     std::uintptr_t stream_handle) {
     if (num_rows <= 0) {
         return;
@@ -1307,39 +1983,76 @@ void launch_gdn_decode_split_vk_cuda(
         num_active_rows);
     if (mode == 0) {
         dim3 g_vh(static_cast<unsigned int>(num_rows), 4, 1);
-        gdn_decode_vhead512_epilogue_vk_kernel<<<g_vh, 512, 0, stream>>>(
-            qk_norm_scratch_ptr,
-            reinterpret_cast<const __nv_bfloat16*>(v_conv_scratch_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
-            a_log_ptr,
-            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
-            ssm_state_vk_ptr,
-            norm_w_ptr,
-            positions_ptr,
-            req_slot_ids_ptr,
-            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
-            stride_qkvzba_row,
-            stride_ssm_slot,
-            stride_ssm_head,
-            num_active_rows,
-            eps,
-            gate_mode);
+        if (state_is_bf16) {
+            gdn_decode_vhead512_epilogue_vk_kernel<__nv_bfloat16><<<g_vh, 512, 0, stream>>>(
+                qk_norm_scratch_ptr,
+                reinterpret_cast<const __nv_bfloat16*>(v_conv_scratch_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+                a_log_ptr,
+                reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+                reinterpret_cast<__nv_bfloat16*>(ssm_state_vk_ptr),
+                norm_w_ptr,
+                positions_ptr,
+                req_slot_ids_ptr,
+                reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
+                stride_qkvzba_row,
+                stride_ssm_slot,
+                stride_ssm_head,
+                num_active_rows,
+                eps,
+                gate_mode);
+        } else {
+            gdn_decode_vhead512_epilogue_vk_kernel<float><<<g_vh, 512, 0, stream>>>(
+                qk_norm_scratch_ptr,
+                reinterpret_cast<const __nv_bfloat16*>(v_conv_scratch_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+                a_log_ptr,
+                reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+                reinterpret_cast<float*>(ssm_state_vk_ptr),
+                norm_w_ptr,
+                positions_ptr,
+                req_slot_ids_ptr,
+                reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
+                stride_qkvzba_row,
+                stride_ssm_slot,
+                stride_ssm_head,
+                num_active_rows,
+                eps,
+                gate_mode);
+        }
     } else {
         dim3 g_32(static_cast<unsigned int>(num_rows), 32, 1);
-        gdn_decode_32tile_vk_kernel<<<g_32, 128, 0, stream>>>(
-            qk_norm_scratch_ptr,
-            reinterpret_cast<const __nv_bfloat16*>(v_conv_scratch_ptr),
-            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
-            a_log_ptr,
-            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
-            ssm_state_vk_ptr,
-            positions_ptr,
-            req_slot_ids_ptr,
-            reinterpret_cast<__nv_bfloat16*>(raw_out_ptr),
-            stride_qkvzba_row,
-            stride_ssm_slot,
-            stride_ssm_head,
-            num_active_rows);
+        if (state_is_bf16) {
+            gdn_decode_32tile_vk_kernel<__nv_bfloat16><<<g_32, 128, 0, stream>>>(
+                qk_norm_scratch_ptr,
+                reinterpret_cast<const __nv_bfloat16*>(v_conv_scratch_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+                a_log_ptr,
+                reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+                reinterpret_cast<__nv_bfloat16*>(ssm_state_vk_ptr),
+                positions_ptr,
+                req_slot_ids_ptr,
+                reinterpret_cast<__nv_bfloat16*>(raw_out_ptr),
+                stride_qkvzba_row,
+                stride_ssm_slot,
+                stride_ssm_head,
+                num_active_rows);
+        } else {
+            gdn_decode_32tile_vk_kernel<float><<<g_32, 128, 0, stream>>>(
+                qk_norm_scratch_ptr,
+                reinterpret_cast<const __nv_bfloat16*>(v_conv_scratch_ptr),
+                reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+                a_log_ptr,
+                reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+                reinterpret_cast<float*>(ssm_state_vk_ptr),
+                positions_ptr,
+                req_slot_ids_ptr,
+                reinterpret_cast<__nv_bfloat16*>(raw_out_ptr),
+                stride_qkvzba_row,
+                stride_ssm_slot,
+                stride_ssm_head,
+                num_active_rows);
+        }
         gdn_rmsnorm_gated_silu_decode_cuda_kernel<<<static_cast<unsigned int>(num_rows), 128, 0, stream>>>(
             reinterpret_cast<const __nv_bfloat16*>(raw_out_ptr),
             reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
@@ -1359,7 +2072,7 @@ void launch_gdn_prefill_vk_cuda(
     const void* conv_w_ptr,
     const float* a_log_ptr,
     const void* dt_bias_ptr,
-    float* ssm_state_vk_ptr,
+    void* ssm_state_vk_ptr,
     const float* norm_w_ptr,
     const int32_t* query_start_loc_ptr,
     const int32_t* positions_ptr,
@@ -1369,7 +2082,7 @@ void launch_gdn_prefill_vk_cuda(
     void* raw_out_ptr,
     void* gated_out_ptr,
     void* cached_conv_state_ptr,
-    float* cached_ssm_state_vk_ptr,
+    void* cached_ssm_state_vk_ptr,
     const int32_t* restore_slot_ids_ptr,
     const int32_t* save_slot_ids_ptr,
     int64_t stride_qkvzba_row,
@@ -1384,6 +2097,7 @@ void launch_gdn_prefill_vk_cuda(
     int total_rows,
     float eps,
     int gate_mode,
+    int state_is_bf16,
     std::uintptr_t stream_handle) {
     if (total_rows <= 0 || num_seqs <= 0) {
         return;
@@ -1414,26 +2128,49 @@ void launch_gdn_prefill_vk_cuda(
         total_rows);
 
     dim3 grid_rec(static_cast<unsigned int>(num_seqs), 32, 1);
-    gdn_prefill_recurrent_vk_kernel<<<grid_rec, 128, 0, stream>>>(
-        qk_norm_scratch_ptr,
-        reinterpret_cast<const __nv_bfloat16*>(v_conv_scratch_ptr),
-        reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
-        a_log_ptr,
-        reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
-        ssm_state_vk_ptr,
-        query_start_loc_ptr,
-        positions_ptr,
-        req_slot_ids_ptr,
-        reinterpret_cast<__nv_bfloat16*>(raw_out_ptr),
-        cached_ssm_state_vk_ptr,
-        restore_slot_ids_ptr,
-        save_slot_ids_ptr,
-        stride_qkvzba_row,
-        stride_ssm_slot,
-        stride_ssm_head,
-        stride_cached_ssm_slot,
-        stride_cached_ssm_head,
-        num_cached_slots);
+    if (state_is_bf16) {
+        gdn_prefill_recurrent_vk_kernel<__nv_bfloat16><<<grid_rec, 128, 0, stream>>>(
+            qk_norm_scratch_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(v_conv_scratch_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+            a_log_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+            reinterpret_cast<__nv_bfloat16*>(ssm_state_vk_ptr),
+            query_start_loc_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            reinterpret_cast<__nv_bfloat16*>(raw_out_ptr),
+            reinterpret_cast<__nv_bfloat16*>(cached_ssm_state_vk_ptr),
+            restore_slot_ids_ptr,
+            save_slot_ids_ptr,
+            stride_qkvzba_row,
+            stride_ssm_slot,
+            stride_ssm_head,
+            stride_cached_ssm_slot,
+            stride_cached_ssm_head,
+            num_cached_slots);
+    } else {
+        gdn_prefill_recurrent_vk_kernel<float><<<grid_rec, 128, 0, stream>>>(
+            qk_norm_scratch_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(v_conv_scratch_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+            a_log_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+            reinterpret_cast<float*>(ssm_state_vk_ptr),
+            query_start_loc_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            reinterpret_cast<__nv_bfloat16*>(raw_out_ptr),
+            reinterpret_cast<float*>(cached_ssm_state_vk_ptr),
+            restore_slot_ids_ptr,
+            save_slot_ids_ptr,
+            stride_qkvzba_row,
+            stride_ssm_slot,
+            stride_ssm_head,
+            stride_cached_ssm_slot,
+            stride_cached_ssm_head,
+            num_cached_slots);
+    }
 
     gdn_rmsnorm_gated_silu_cuda_kernel<<<static_cast<unsigned int>(total_rows), 128, 0, stream>>>(
         reinterpret_cast<const __nv_bfloat16*>(raw_out_ptr),
@@ -1445,5 +2182,315 @@ void launch_gdn_prefill_vk_cuda(
         eps,
         gate_mode);
 
+    XENGINE_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_gdn_prefill_conv_prep_cuda(
+    const void* qkvzba_ptr,
+    void* conv_state_ptr,
+    const void* conv_w_ptr,
+    const float* a_log_ptr,
+    const void* dt_bias_ptr,
+    const int32_t* query_start_loc_ptr,
+    const int32_t* positions_ptr,
+    const int32_t* req_slot_ids_ptr,
+    void* q_out_ptr,
+    void* k_out_ptr,
+    void* v_out_ptr,
+    float* g_out_ptr,
+    float* beta_out_ptr,
+    void* cached_conv_state_ptr,
+    const int32_t* restore_slot_ids_ptr,
+    const int32_t* save_slot_ids_ptr,
+    int64_t stride_qkvzba_row,
+    int64_t stride_conv_slot,
+    int64_t stride_cached_conv_slot,
+    int num_cached_slots,
+    int num_seqs,
+    int max_seq_len,
+    float q_scale,
+    int output_g_exp,
+    std::uintptr_t stream_handle) {
+    if (num_seqs <= 0 || max_seq_len <= 0) {
+        return;
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    const int max_t_chunks = (max_seq_len + 63) / 64;
+    const int inline_state_update = (max_t_chunks == 1) ? 1 : 0;
+
+    dim3 grid_prep(
+        static_cast<unsigned int>(num_seqs),
+        static_cast<unsigned int>(max_t_chunks),
+        8);
+    gdn_prefill_conv_prep_cuda_kernel<<<grid_prep, 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+        reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
+        reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
+        a_log_ptr,
+        reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+        query_start_loc_ptr,
+        positions_ptr,
+        req_slot_ids_ptr,
+        reinterpret_cast<__nv_bfloat16*>(q_out_ptr),
+        reinterpret_cast<__nv_bfloat16*>(k_out_ptr),
+        reinterpret_cast<__nv_bfloat16*>(v_out_ptr),
+        g_out_ptr,
+        beta_out_ptr,
+        reinterpret_cast<__nv_bfloat16*>(cached_conv_state_ptr),
+        restore_slot_ids_ptr,
+        save_slot_ids_ptr,
+        stride_qkvzba_row,
+        stride_conv_slot,
+        stride_cached_conv_slot,
+        num_cached_slots,
+        q_scale,
+        output_g_exp,
+        inline_state_update);
+
+    if (!inline_state_update) {
+        dim3 grid_upd(static_cast<unsigned int>(num_seqs), 8, 1);
+        gdn_conv1d_state_update_varlen_cuda_kernel<<<grid_upd, 128, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(cached_conv_state_ptr),
+            restore_slot_ids_ptr,
+            query_start_loc_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            stride_qkvzba_row,
+            stride_conv_slot,
+            stride_cached_conv_slot,
+            num_cached_slots);
+    }
+    XENGINE_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_gdn_ssm_state_gather_cuda(
+    const void* ssm_state_vk_ptr,
+    const void* cached_ssm_state_vk_ptr,
+    const int32_t* restore_slot_ids_ptr,
+    const int32_t* query_start_loc_ptr,
+    const int32_t* positions_ptr,
+    const int32_t* req_slot_ids_ptr,
+    void* packed_init_ptr,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_cached_ssm_slot,
+    int64_t stride_cached_ssm_head,
+    int num_cached_slots,
+    int num_seqs,
+    int state_is_bf16,
+    std::uintptr_t stream_handle) {
+    if (num_seqs <= 0) {
+        return;
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    dim3 grid(static_cast<unsigned int>(num_seqs), 64, 1);
+    if (state_is_bf16) {
+        gdn_ssm_state_gather_cuda_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(ssm_state_vk_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(cached_ssm_state_vk_ptr),
+            restore_slot_ids_ptr,
+            query_start_loc_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            reinterpret_cast<__nv_bfloat16*>(packed_init_ptr),
+            stride_ssm_slot,
+            stride_ssm_head,
+            stride_cached_ssm_slot,
+            stride_cached_ssm_head,
+            num_cached_slots);
+    } else {
+        gdn_ssm_state_gather_cuda_kernel<float><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const float*>(ssm_state_vk_ptr),
+            reinterpret_cast<const float*>(cached_ssm_state_vk_ptr),
+            restore_slot_ids_ptr,
+            query_start_loc_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            reinterpret_cast<float*>(packed_init_ptr),
+            stride_ssm_slot,
+            stride_ssm_head,
+            stride_cached_ssm_slot,
+            stride_cached_ssm_head,
+            num_cached_slots);
+    }
+    XENGINE_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_gdn_ssm_state_scatter_cuda(
+    const void* packed_final_ptr,
+    void* ssm_state_vk_ptr,
+    const void* state_checkpoints_ptr,
+    const int32_t* ckpt_cu_starts_ptr,
+    void* cached_ssm_state_vk_ptr,
+    const int32_t* save_slot_ids_ptr,
+    const int32_t* query_start_loc_ptr,
+    const int32_t* req_slot_ids_ptr,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_cached_ssm_slot,
+    int64_t stride_cached_ssm_head,
+    int num_cached_slots,
+    int checkpoint_every_n,
+    int num_seqs,
+    int state_is_bf16,
+    std::uintptr_t stream_handle) {
+    if (num_seqs <= 0) {
+        return;
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    dim3 grid(static_cast<unsigned int>(num_seqs), 64, 1);
+    if (state_is_bf16) {
+        gdn_ssm_state_scatter_cuda_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(packed_final_ptr),
+            reinterpret_cast<__nv_bfloat16*>(ssm_state_vk_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(state_checkpoints_ptr),
+            ckpt_cu_starts_ptr,
+            reinterpret_cast<__nv_bfloat16*>(cached_ssm_state_vk_ptr),
+            save_slot_ids_ptr,
+            query_start_loc_ptr,
+            req_slot_ids_ptr,
+            stride_ssm_slot,
+            stride_ssm_head,
+            stride_cached_ssm_slot,
+            stride_cached_ssm_head,
+            num_cached_slots,
+            checkpoint_every_n);
+    } else {
+        gdn_ssm_state_scatter_cuda_kernel<float><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const float*>(packed_final_ptr),
+            reinterpret_cast<float*>(ssm_state_vk_ptr),
+            reinterpret_cast<const float*>(state_checkpoints_ptr),
+            ckpt_cu_starts_ptr,
+            reinterpret_cast<float*>(cached_ssm_state_vk_ptr),
+            save_slot_ids_ptr,
+            query_start_loc_ptr,
+            req_slot_ids_ptr,
+            stride_ssm_slot,
+            stride_ssm_head,
+            stride_cached_ssm_slot,
+            stride_cached_ssm_head,
+            num_cached_slots,
+            checkpoint_every_n);
+    }
+    XENGINE_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_gdn_rmsnorm_gated_cuda(
+    const void* raw_out_ptr,
+    const void* qkvzba_ptr,
+    const float* norm_w_ptr,
+    void* gated_out_ptr,
+    int64_t stride_qkvzba_row,
+    int total_rows,
+    float eps,
+    int gate_mode,
+    std::uintptr_t stream_handle) {
+    if (total_rows <= 0) {
+        return;
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    gdn_rmsnorm_gated_silu_cuda_kernel<<<static_cast<unsigned int>(total_rows), 128, 0, stream>>>(
+        reinterpret_cast<const __nv_bfloat16*>(raw_out_ptr),
+        reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+        norm_w_ptr,
+        reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
+        stride_qkvzba_row,
+        total_rows,
+        eps,
+        gate_mode);
+    XENGINE_CUDA_CHECK(cudaGetLastError());
+}
+
+void launch_gdn_verify_mtp_vk_cuda(
+    const void* qkvzba_ptr,
+    void* conv_state_ptr,
+    const void* conv_w_ptr,
+    const float* a_log_ptr,
+    const void* dt_bias_ptr,
+    void* ssm_state_vk_ptr,
+    const float* norm_w_ptr,
+    const int32_t* query_start_loc_ptr,
+    const int32_t* positions_ptr,
+    const int32_t* req_slot_ids_ptr,
+    void* gated_out_ptr,
+    void* cached_conv_state_ptr,
+    void* cached_ssm_state_vk_ptr,
+    const int32_t* restore_slot_ids_ptr,
+    const int32_t* save_slot_ids_ptr,
+    int64_t stride_qkvzba_row,
+    int64_t stride_conv_slot,
+    int64_t stride_ssm_slot,
+    int64_t stride_ssm_head,
+    int64_t stride_cached_conv_slot,
+    int64_t stride_cached_ssm_slot,
+    int64_t stride_cached_ssm_head,
+    int num_cached_slots,
+    int num_seqs,
+    float eps,
+    int gate_mode,
+    int state_is_bf16,
+    std::uintptr_t stream_handle) {
+    if (num_seqs <= 0) {
+        return;
+    }
+    cudaStream_t stream = reinterpret_cast<cudaStream_t>(stream_handle);
+    dim3 grid(static_cast<unsigned int>(num_seqs), 16, 1);
+    if (state_is_bf16) {
+        gdn_verify_mtp_vk_cuda_kernel<__nv_bfloat16><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
+            a_log_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+            reinterpret_cast<__nv_bfloat16*>(ssm_state_vk_ptr),
+            norm_w_ptr,
+            query_start_loc_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
+            reinterpret_cast<__nv_bfloat16*>(cached_conv_state_ptr),
+            reinterpret_cast<__nv_bfloat16*>(cached_ssm_state_vk_ptr),
+            restore_slot_ids_ptr,
+            save_slot_ids_ptr,
+            stride_qkvzba_row,
+            stride_conv_slot,
+            stride_ssm_slot,
+            stride_ssm_head,
+            stride_cached_conv_slot,
+            stride_cached_ssm_slot,
+            stride_cached_ssm_head,
+            num_cached_slots,
+            eps,
+            gate_mode);
+    } else {
+        gdn_verify_mtp_vk_cuda_kernel<float><<<grid, 256, 0, stream>>>(
+            reinterpret_cast<const __nv_bfloat16*>(qkvzba_ptr),
+            reinterpret_cast<__nv_bfloat16*>(conv_state_ptr),
+            reinterpret_cast<const __nv_bfloat16*>(conv_w_ptr),
+            a_log_ptr,
+            reinterpret_cast<const __nv_bfloat16*>(dt_bias_ptr),
+            reinterpret_cast<float*>(ssm_state_vk_ptr),
+            norm_w_ptr,
+            query_start_loc_ptr,
+            positions_ptr,
+            req_slot_ids_ptr,
+            reinterpret_cast<__nv_bfloat16*>(gated_out_ptr),
+            reinterpret_cast<__nv_bfloat16*>(cached_conv_state_ptr),
+            reinterpret_cast<float*>(cached_ssm_state_vk_ptr),
+            restore_slot_ids_ptr,
+            save_slot_ids_ptr,
+            stride_qkvzba_row,
+            stride_conv_slot,
+            stride_ssm_slot,
+            stride_ssm_head,
+            stride_cached_conv_slot,
+            stride_cached_ssm_slot,
+            stride_cached_ssm_head,
+            num_cached_slots,
+            eps,
+            gate_mode);
+    }
     XENGINE_CUDA_CHECK(cudaGetLastError());
 }
