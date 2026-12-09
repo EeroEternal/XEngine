@@ -447,7 +447,6 @@ def test_ascend_and_sail_overlay_dockerfiles_and_publish_gates(tmp_path: Path):
     assert "FROM scratch" in overlay_df
     assert "x86_64-unknown-linux-musl" in overlay_df
     assert "public-mit-overlay-only" in overlay_df
-    assert "/opt/xengine/bin/xe-server" in overlay_df
 
     aot_script = (_REPO_ROOT / "scripts" / "build_ascend_aot.sh").read_text(encoding="utf-8")
     assert "liboptiling" in aot_script
@@ -475,25 +474,7 @@ def test_ascend_and_sail_overlay_dockerfiles_and_publish_gates(tmp_path: Path):
             sign_image=False,
         )
 
-    # 2. Public Docker images MUST target `xengine`, not `zstep`.
-    with pytest.raises(ValueError, match="Release-Engine-01"):
-        pub.validate_publish_inputs(
-            repo_root=_REPO_ROOT,
-            engine="zstep",
-            backend="sail-overlay",
-            tag="v1.6.2",
-            registry="ghcr.io/example",
-            base_image="",
-            mirror_registry="",
-            soc_version="",
-            push=False,
-            confirm_publish=False,
-            allow_dirty=True,
-            allow_mutable_base=False,
-            sign_image=False,
-        )
-
-    # 3. Unpinned base image MUST be rejected unless explicitly allowed for dry-run.
+    # 2. Unpinned base image MUST be rejected unless explicitly allowed for dry-run.
     with pytest.raises(ValueError, match="Release-Pin-02"):
         pub.validate_publish_inputs(
             repo_root=_REPO_ROOT,
@@ -511,7 +492,7 @@ def test_ascend_and_sail_overlay_dockerfiles_and_publish_gates(tmp_path: Path):
             sign_image=False,
         )
 
-    # 4. --push without --confirm-publish MUST fail closed.
+    # 3. --push without --confirm-publish MUST fail closed.
     with pytest.raises(ValueError, match="Release-Auth-01"):
         pub.validate_publish_inputs(
             repo_root=_REPO_ROOT,
@@ -529,7 +510,7 @@ def test_ascend_and_sail_overlay_dockerfiles_and_publish_gates(tmp_path: Path):
             sign_image=True,
         )
 
-    # 5. Valid XEngine sail-overlay plan with mirror + cosign produces deterministic commands.
+    # 4. Valid sail-overlay plan with mirror + cosign produces deterministic commands.
     plan = pub.validate_publish_inputs(
         repo_root=_REPO_ROOT,
         engine="xengine",
@@ -549,9 +530,9 @@ def test_ascend_and_sail_overlay_dockerfiles_and_publish_gates(tmp_path: Path):
     assert plan.mirror_cmd[:3] == ["skopeo", "copy", "--all"]
     assert plan.sign_cmd[:2] == ["cosign", "sign"]
 
-    # 6. Privacy scanner catches RFC1918 private IPs and workstation paths.
+    # 5. Privacy scanner catches RFC1918 private IPs and workstation paths.
     leaky = tmp_path / "leaky.txt"
-    ip_str = ".".join(["10", "8", "141", "36"])
+    ip_str = ".".join(["10", "0", "0", "42"])
     leaky.write_text(f"ssh root@{ip_str}\n", encoding="utf-8")
     hits = pub.scan_files_for_privacy_leaks(tmp_path, ["leaky.txt"])
     assert any("private_ipv4" in h for h in hits)

@@ -3,7 +3,7 @@
 # IMPORTANT LICENSE BOUNDARY:
 #   T-Head SAIL SDK / HGGC / triton-for-sail / alixpu are proprietary vendor components
 #   and MUST NOT be pushed to public container registries. This image uses `FROM scratch`
-#   to publish ONLY MIT-licensed XEngine binaries, Python worker sources, and approved
+#   to publish ONLY MIT-licensed xengine binaries, Python worker sources, and approved
 #   policy JSON so licensed customers can layer them onto their internal SAIL base image:
 #
 #     FROM <your-licensed-intranet-sail-base>@sha256:<digest>
@@ -40,7 +40,7 @@ ARG XENGINE_GIT_REV
 LABEL org.opencontainers.image.source="https://github.com/EeroEternal/XEngine" \
       org.opencontainers.image.revision="${XENGINE_GIT_REV}" \
       org.opencontainers.image.licenses="MIT" \
-      org.opencontainers.image.description="MIT-only XEngine static binaries, worker, and policy overlay for T-Head PPU-ZW810E SAIL (no vendor SDK bundled)" \
+      org.opencontainers.image.description="MIT-only xengine static binaries, worker, and policy overlay for T-Head PPU-ZW810E SAIL (no vendor SDK bundled)" \
       xengine.backend="sail-overlay" \
       xengine.policy_file="${POLICY_FILE}" \
       xengine.redistribution="public-mit-overlay-only"

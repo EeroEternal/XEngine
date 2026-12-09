@@ -405,6 +405,16 @@ def _sync_single_file(
                 f'        std::env::temp_dir().join(format!("{stem}{{}}", std::process::id())),\n'
                 f"    );",
             )
+        transformed = transformed.replace(
+            '        Err(err) => return Err(format!("invalid XENGINE_GIT_SHA environment variable: {err}")),',
+            "        Err(err) => {\n"
+            '            return Err(format!(\n'
+            '                "invalid XENGINE_GIT_SHA environment variable: {err}"\n'
+            "            ));\n"
+            "        }",
+        )
+        if dst_rel == "docs/guides/support-matrix.md":
+            transformed = transformed.replace("(../worker/", "(../../worker/")
         if dst_rel == "crates/xe-server/src/lib.rs":
             # Ensure archived zstep_top2 parity JSON reports keep deserializing in XEngine.
             if (

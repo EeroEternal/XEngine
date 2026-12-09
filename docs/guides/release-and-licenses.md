@@ -46,11 +46,11 @@ python3 scripts/generate_release_manifest.py --check dist/xengine_release_manife
 
 ## 3. Container Build Reproducibility & Public Registry Publishing (`scripts/publish_release_image.py`)
 
-Before cutting a public `XEngine` release image (`Dockerfile.sm120`, `Dockerfile.ascend`, `Dockerfile.sail-overlay`, or intranet `Dockerfile.sail`):
+Before cutting a release image (`Dockerfile.sm120`, `Dockerfile.ascend`, `Dockerfile.sail-overlay`, or intranet `Dockerfile.sail`):
 1. Record the exact base image digest (`image@sha256:...`), not just a mutable tag.
 2. Run `./scripts/ci_linux.sh --local` on the tagged commit and verify all Rust, `ruff`, and CPU/SHM/AST tests pass.
 3. Run the GPU/NPU/PPU container test subset (`test_sampler.py`, `test_cuda_driver_and_runahead.py`, `test_dram_kv_tier.py`, `test_topk_canon.py`) and `python -m xengine_worker.capabilities --model-dir <checkpoint>` inside the target image.
-4. Validate and execute public publishing with `scripts/publish_release_image.py` (runs on a GCP or intranet Linux orchestrator, never GitHub Actions; dry-run by default; fail-closed against proprietary `sail` full-image uploads, unpinned base images, dirty trees, and privacy leaks):
+4. Validate and execute public publishing with `scripts/publish_release_image.py` (runs on a Linux orchestrator / GCP VM, never GitHub Actions; dry-run by default; fail-closed against proprietary `sail` full-image uploads, unpinned base images, dirty trees, and privacy leaks):
 
 ```bash
 # Dry-run plan + manifest + privacy/license gates (safe default)

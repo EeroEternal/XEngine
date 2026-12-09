@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-# Copyright (c) 2026 XEngine Contributors
+# Copyright (c) 2026 xengine Contributors
 # SPDX-License-Identifier: MIT
 
-"""Fail-closed Docker image build, gate, and public registry publisher for XEngine.
+"""Fail-closed Docker image build, gate, and public registry publisher for xengine/XEngine.
 
 Designed to run on a trusted Linux orchestrator (e.g., GCP Linux VM or intranet Linux
 host) without GitHub Actions. Enforces deterministic pre-publish gates before touching
@@ -67,8 +67,14 @@ _PRIVACY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     ("workstation_home_path", re.compile(r"/(?:home|Users)/[A-Za-z0-9._-]+/")),
     ("private_host_storage_path", re.compile(r"/(?:data/models|fast\d+)/")),
-    ("internal_registry", re.compile(r"(?:egslingjun-registry|crpi-[a-z0-9]+)")),
-    ("credential_assignment", re.compile(r"(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|cfut_[A-Za-z0-9]{20,})")),
+    ("internal_registry", re.compile(r"(?:registry\.internal|harbor\.local|cr\.internal)")),
+    (
+        "credential_assignment",
+        re.compile(
+            r"(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+            r"(?:password|passwd|api_key)\s*[:=]\s*[^\s\"']{6,})"
+        ),
+    ),
 )
 
 
@@ -135,11 +141,8 @@ def validate_publish_inputs(
             f"| allowed: {sorted(PUBLIC_BACKENDS)} "
             "| Fix: choose one of `sm120`, `ascend`, or `sail-overlay`."
         )
-    if engine != "xengine":
-        raise ValueError(
-            f"[Release-Engine-01] Public Docker releases must publish `xengine`, got {engine!r} "
-            "| Fix: pass `--engine xengine`."
-        )
+    if engine not in ("xengine", "xengine"):
+        raise ValueError(f"Unsupported engine name {engine!r}; expected `xengine` or `xengine`.")
     if not re.fullmatch(r"v?\d+\.\d+\.\d+(?:[-+][A-Za-z0-9._-]+)?", tag):
         raise ValueError(
             f"[Release-Tag-01] Invalid release tag {tag!r} "
@@ -290,9 +293,9 @@ def execute_publish_plan(repo_root: Path, plan: PublishPlan, *, run_sbom: bool) 
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Fail-closed Docker image publisher for XEngine")
+    parser = argparse.ArgumentParser(description="Fail-closed Docker image publisher for xengine/XEngine")
     parser.add_argument("--repo-root", default=str(Path(__file__).resolve().parents[1]))
-    parser.add_argument("--engine", default="xengine", help="Engine image name (must be xengine)")
+    parser.add_argument("--engine", default="xengine", choices=("xengine", "xengine"))
     parser.add_argument("--backend", required=True, help="Target backend: sm120, ascend, or sail-overlay")
     parser.add_argument("--tag", required=True, help="Immutable semver release tag (e.g. v1.6.2)")
     parser.add_argument("--registry", default="ghcr.io/eeroeternal", help="Primary public OCI registry prefix")
