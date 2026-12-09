@@ -27,6 +27,7 @@ from contextlib import ExitStack, suppress
 import ctypes
 from datetime import timedelta
 import gc
+import importlib
 import os
 from pathlib import Path
 import select
@@ -59,6 +60,7 @@ from xengine_worker.step_trace import StepTracer
 
 OPCODE_NORMAL_STEP = 1
 OPCODE_KV_TRANSFER = 4
+OPCODE_ENCODE_MULTIMODAL = 5
 OPCODE_SHUTDOWN = 99
 WORKER_STATUS_READY = 1
 WORKER_STATUS_RUNNING = 2
@@ -464,7 +466,7 @@ class RuntimeLoop:
                 import torch
 
                 with suppress(ImportError):
-                    import torch_npu  # noqa: F401
+                    importlib.import_module("torch_npu")
 
                 from xengine_worker.capabilities import (
                     UnsupportedCombinationError,
@@ -786,6 +788,20 @@ class RuntimeLoop:
                                 "StepOpcode::KvTransfer"
                             )
                         gpu_exec_us = int(transfer_fn(plan, header))
+                        self._complete_step(header.step_id, [], gpu_exec_us, watched_count)
+                        continue
+                    if header.opcode == OPCODE_ENCODE_MULTIMODAL:
+                        if pending is not None:
+                            self._finish_pending(pending, watched_count)
+                            pending = None
+                        self._prefill_runahead.drain()
+                        encode_mm_fn = getattr(self.runner, "encode_multimodal", None)
+                        if not callable(encode_mm_fn):
+                            raise RuntimeError(
+                                f"runner {type(self.runner).__name__} does not support "
+                                "StepOpcode::EncodeMultimodal"
+                            )
+                        gpu_exec_us = int(encode_mm_fn(plan, header))
                         self._complete_step(header.step_id, [], gpu_exec_us, watched_count)
                         continue
                     if header.opcode != OPCODE_NORMAL_STEP:

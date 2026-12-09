@@ -26,11 +26,15 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used))]
 
 mod coordinator;
+pub mod multimodal;
 mod serving;
 
 pub use coordinator::{
     CoordinatorMetrics, DEFAULT_HEARTBEAT_TIMEOUT, EngineConfig, EngineError, SpeculativeConfig,
     SpeculativeMethod, WorkerCoordinator, WorkerLaunchConfig,
+};
+pub use multimodal::{
+    MultimodalRequestPayload, StagedMmItemSpec, StagedMmManifestSpec, stage_multimodal_payload,
 };
 pub use serving::{
     AggregateMetric, BENCHMARK_RANDOM_SEED, BenchmarkProvenance, BenchmarkTierResult,
@@ -45,17 +49,6 @@ pub use serving::{
     spawn_mock, spawn_serve_loop, spawn_serve_loop_with_state, splitmix64,
 };
 pub use xe_kv::{DEFAULT_LOADING_AREA_RATIO, DramTierConfig, DramTierStats};
-
-/// Compatibility alias retained for external branches migrating off legacy `ModeB*` names.
-pub type ModeBConfig = EngineConfig;
-/// Compatibility alias retained for external branches migrating off legacy `ModeB*` names.
-pub type ModeBCoordinator = WorkerCoordinator;
-/// Compatibility alias retained for external branches migrating off legacy `ModeB*` names.
-pub type ModeBError = EngineError;
-/// Compatibility alias retained for external branches migrating off legacy `ModeB*` names.
-pub type ModeBMetrics = CoordinatorMetrics;
-/// Compatibility alias retained for external branches migrating off legacy `ModeB*` names.
-pub type ModeBServingEngine = ServingEngine;
 
 /// Select the smallest captured CUDA Graph bucket `>= active_rows`, or `0` (eager)
 /// if `active_rows` exceeds the largest captured graph bucket.
