@@ -102,7 +102,10 @@ DIR_PREFIX_MAP_X2Z: tuple[tuple[str, str], ...] = tuple(
 REPO_SPECIFIC_PATHS: frozenset[str] = frozenset(
     {
         ".zstep-sync-sha",
+        "README.md",
+        "AGENTS.md",
         "scripts/auto_sync_from_zstep.sh",
+        "scripts/ci_linux.sh",
         "scripts/sync_engine.py",
         "scripts/sync_engine.sh",
         "worker/tests/test_sync_engine.py",
