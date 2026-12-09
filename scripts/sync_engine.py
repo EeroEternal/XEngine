@@ -101,6 +101,8 @@ DIR_PREFIX_MAP_X2Z: tuple[tuple[str, str], ...] = tuple(
 # Files that stay repo-specific and are skipped during automatic patch sync unless forced.
 REPO_SPECIFIC_PATHS: frozenset[str] = frozenset(
     {
+        ".zstep-sync-sha",
+        "scripts/auto_sync_from_zstep.sh",
         "scripts/sync_engine.py",
         "scripts/sync_engine.sh",
         "worker/tests/test_sync_engine.py",
