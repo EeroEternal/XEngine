@@ -9,7 +9,7 @@
 #     --build-arg XENGINE_GIT_REV=$(git rev-parse HEAD) \
 #     -t ghcr.io/<org>/xengine:vX.Y.Z-ascend910c .
 
-ARG RUST_IMAGE=rust:1.85-bookworm
+ARG RUST_IMAGE=rust:1.100-bookworm
 ARG BASE_IMAGE=quay.io/ascend/vllm-ascend:latest
 ARG SOC_VERSION=Ascend910_9392
 ARG BUILD_AOT_OPS=1
