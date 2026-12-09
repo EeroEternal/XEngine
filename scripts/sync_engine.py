@@ -396,6 +396,15 @@ def _sync_single_file(
             '"docs" / "19-support-matrix-and-dependencies.md"',
             '"docs" / "guides" / "support-matrix.md"',
         )
+        # Keep rustfmt <=100-col wrapping where `zstep` (5) -> `xengine` (7) crosses width limit.
+        for var, stem in (("dsv41_dir", "xengine_dsv41_cfg_"), ("qwen4_dir", "xengine_qwen4_apc_")):
+            transformed = transformed.replace(
+                f"    let {var} =\n"
+                f'        TempModelDir(std::env::temp_dir().join(format!("{stem}{{}}", std::process::id())));',
+                f"    let {var} = TempModelDir(\n"
+                f'        std::env::temp_dir().join(format!("{stem}{{}}", std::process::id())),\n'
+                f"    );",
+            )
         if dst_rel == "crates/xe-server/src/lib.rs":
             # Ensure archived zstep_top2 parity JSON reports keep deserializing in XEngine.
             if (

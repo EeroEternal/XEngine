@@ -165,6 +165,9 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     let apc_64 = parse(&["--model-dir", "/tmp/qwen35", "--apc-gdn-node-tokens", "64"])
         .expect("64-token hybrid GDN APC");
     assert_eq!(apc_64.resolved_apc_geometry().expect("apc64"), (4, 255));
+    let apc_512 = parse(&["--model-dir", "/tmp/qwen35", "--apc-gdn-node-tokens", "512"])
+        .expect("512-token hybrid GDN APC");
+    assert_eq!(apc_512.resolved_apc_geometry().expect("apc512"), (32, 255));
     let with_kv_events = parse(&[
         "--model-dir",
         "/tmp/qwen35",
@@ -218,8 +221,9 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     .expect("last flag wins");
     assert!(reenabled.enable_prefix_caching);
 
-    let pid = std::process::id();
-    let dsv41_dir = TempModelDir(std::env::temp_dir().join(format!("xengine_dsv41_cfg_{pid}")));
+    let dsv41_dir = TempModelDir(
+        std::env::temp_dir().join(format!("xengine_dsv41_cfg_{}", std::process::id())),
+    );
     std::fs::create_dir_all(&dsv41_dir.0).expect("dsv41 temp dir");
     std::fs::write(
         dsv41_dir.0.join("config.json"),
@@ -338,7 +342,9 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
 
     // Issue #196: Qwen4 enables real hybrid-GDN APC (8 pages/node, 255 recurrent checkpoints)
     // and never silently accepts `--enable-prefix-caching` only to turn it off.
-    let qwen4_dir = TempModelDir(std::env::temp_dir().join(format!("xengine_qwen4_apc_{pid}")));
+    let qwen4_dir = TempModelDir(
+        std::env::temp_dir().join(format!("xengine_qwen4_apc_{}", std::process::id())),
+    );
     std::fs::create_dir_all(&qwen4_dir.0).expect("qwen4 temp dir");
     std::fs::write(
         qwen4_dir.0.join("config.json"),
