@@ -150,6 +150,26 @@ def _parse_qwen4_ple_offload(environ: Mapping[str, str] | None = None) -> str:
     )
 
 
+def _parse_qwen4_expert_offload_layers(environ: Mapping[str, str] | None = None) -> int:
+    """Parse `XENGINE_QWEN4_EXPERT_OFFLOAD_LAYERS` (`auto` -> -1, or non-negative layer count)."""
+    env = os.environ if environ is None else environ
+    raw = env.get("XENGINE_QWEN4_EXPERT_OFFLOAD_LAYERS")
+    if raw is None or not raw.strip():
+        return -1
+    token = raw.strip().lower()
+    if token == "auto":
+        return -1
+    try:
+        val = int(token)
+    except ValueError as exc:
+        raise ValueError(
+            f"Unsupported XENGINE_QWEN4_EXPERT_OFFLOAD_LAYERS={raw!r}; expected auto or integer >= 0"
+        ) from exc
+    if val < 0:
+        raise ValueError(f"XENGINE_QWEN4_EXPERT_OFFLOAD_LAYERS must be >= 0 (got {val})")
+    return val
+
+
 @dataclass(frozen=True)
 class WorkerRuntimeConfig:
     """Typed snapshot of effective `XENGINE_*` worker runtime configuration."""
@@ -243,6 +263,7 @@ class WorkerRuntimeConfig:
     qwen4_disable_sparse_indexer: bool = False
     qwen4_mtp_max_batch_size: int = 0
     qwen4_ple_offload: str = "auto"
+    qwen4_expert_offload_layers: int = -1
     hy4_engram_host_offload: bool = True
     hy4_enable_fused_ihc: bool = True
 
@@ -528,6 +549,7 @@ class WorkerRuntimeConfig:
             ),
             qwen4_mtp_max_batch_size=qwen4_mtp_max_batch_size,
             qwen4_ple_offload=_parse_qwen4_ple_offload(env),
+            qwen4_expert_offload_layers=_parse_qwen4_expert_offload_layers(env),
             hy4_engram_host_offload=env_flag(
                 "XENGINE_HY4_ENGRAM_HOST_OFFLOAD", default=True, environ=env
             ),
