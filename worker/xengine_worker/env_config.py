@@ -264,6 +264,7 @@ class WorkerRuntimeConfig:
     qwen4_mtp_max_batch_size: int = 0
     qwen4_ple_offload: str = "auto"
     qwen4_expert_offload_layers: int = -1
+    disable_vision: bool = False
     hy4_engram_host_offload: bool = True
     hy4_enable_fused_ihc: bool = True
 
@@ -550,6 +551,7 @@ class WorkerRuntimeConfig:
             qwen4_mtp_max_batch_size=qwen4_mtp_max_batch_size,
             qwen4_ple_offload=_parse_qwen4_ple_offload(env),
             qwen4_expert_offload_layers=_parse_qwen4_expert_offload_layers(env),
+            disable_vision=env_flag("XENGINE_DISABLE_VISION", default=False, environ=env),
             hy4_engram_host_offload=env_flag(
                 "XENGINE_HY4_ENGRAM_HOST_OFFLOAD", default=True, environ=env
             ),
