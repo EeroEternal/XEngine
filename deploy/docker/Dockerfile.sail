@@ -8,7 +8,7 @@
 #     --build-arg XENGINE_GIT_REV=$(git rev-parse HEAD) \
 #     -t xengine:sail-zw810e .
 
-ARG RUST_IMAGE=rust:1.85-bookworm
+ARG RUST_IMAGE=rust:1.100-bookworm
 ARG BASE_IMAGE=ppu-sail:1.7-py312
 ARG POLICY_FILE=docs/benchmarks/sail_zw810e_dsv41_approved_policy.json
 ARG XENGINE_GIT_REV=unknown
