@@ -76,6 +76,7 @@ fn test_state(phase: EngineState, handle: Option<ServeLoopHandle>) -> Arc<AppSta
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
     })
 }
 
@@ -296,8 +297,9 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     assert_eq!(dsv41_small.resolved_swa_kv_pages(), 0);
     let dsv41_dram =
         parse(&["--model-dir", dsv41_path, "--dram-kv-blocks", "1024"]).expect("dsv41 dram ok");
-    assert_eq!(dsv41_dram.resolved_num_kv_pages(), 4_096);
-    assert_eq!(dsv41_dram.resolved_swa_kv_pages(), 0);
+    assert_eq!(dsv41_dram.dram_tier.swa_skip_replay_blocks, 1);
+    assert_eq!(dsv41_dram.resolved_num_kv_pages(), 10_240);
+    assert_eq!(dsv41_dram.resolved_swa_kv_pages(), 2_048);
     let dsv41_dspark = parse(&[
         "--model-dir",
         dsv41_path,
@@ -433,14 +435,13 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
             "XENGINE_SWA_KV_PAGES={bad_env:?} must fail loudly"
         );
     }
-    assert!(
-        parse_with_swa_env(
-            &["--model-dir", dsv41_path, "--dram-kv-blocks", "1024"],
-            Some("1024"),
-        )
-        .is_err(),
-        "XENGINE_SWA_KV_PAGES > 0 with --dram-kv-blocks > 0 must fail loudly"
-    );
+    let dsv41_swa_and_dram = parse_with_swa_env(
+        &["--model-dir", dsv41_path, "--dram-kv-blocks", "1024"],
+        Some("1024"),
+    )
+    .expect("XENGINE_SWA_KV_PAGES > 0 coexists with --dram-kv-blocks > 0 under SWA-skip L2");
+    assert_eq!(dsv41_swa_and_dram.resolved_swa_kv_pages(), 1024);
+    assert_eq!(dsv41_swa_and_dram.dram_tier.swa_skip_replay_blocks, 1);
 
     // Issue #196: Qwen4 enables real hybrid-GDN APC (8 pages/node, 255 recurrent checkpoints)
     // and never silently accepts `--enable-prefix-caching` only to turn it off.
@@ -695,6 +696,7 @@ async fn startup_publication_and_drain_during_starting_plus_early_stream_fault()
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
     });
     publish_launched_handle(&ready_state, fail0_handle.clone());
     assert_eq!(ready_state.phase(), EngineState::Ready);
@@ -1043,6 +1045,7 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
     });
     let address = spawn_server(apc_state).await;
     let (status, _, prom) =
@@ -1231,6 +1234,7 @@ fn metrics_exposes_spec_decode_three_state_contract() {
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
     };
     let prom_idle = render_metrics(&idle_spec_state);
     assert!(
@@ -1387,6 +1391,7 @@ async fn bearer_auth_protects_v1_admin_and_metrics_while_keeping_probes_open() {
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
     });
     let address = spawn_server(state).await;
 
@@ -1534,6 +1539,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
     });
     let mut remote_metrics_locked = Request::builder()
         .method("GET")
@@ -1611,6 +1617,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
     });
     let keyed_adm_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -2000,6 +2007,7 @@ async fn tool_calling_non_streaming_and_streaming_deepseek_dsml() {
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
     });
     let address = spawn_server(state).await;
 
@@ -2156,6 +2164,7 @@ fn json_test_state(handle: ServeLoopHandle) -> Arc<AppState> {
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
     })
 }
 
@@ -3085,6 +3094,7 @@ fn vision_test_state(
         created_at: 0,
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
     })
 }
 

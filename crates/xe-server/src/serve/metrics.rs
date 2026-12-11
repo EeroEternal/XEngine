@@ -192,6 +192,11 @@ pub(super) fn render_metrics(state: &AppState) -> String {
         "xengine:triton_recompilations_total {}\n",
         metrics.triton_recompilations.load(Ordering::Relaxed)
     ));
+    out.push_str("# HELP xengine:kv_events_dropped_total ZMQ KV cache events dropped due to full non-blocking queue\n# TYPE xengine:kv_events_dropped_total counter\n");
+    out.push_str(&format!(
+        "xengine:kv_events_dropped_total {}\n",
+        state.kv_events_dropped.load(Ordering::Relaxed)
+    ));
     out.push_str(&format!(
         "# xengine uptime_seconds {:.3}\n",
         state.started.elapsed().as_secs_f64()
