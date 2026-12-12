@@ -224,6 +224,8 @@ def test_worker_runtime_config_sail_policy_and_env_precedence(tmp_path) -> None:
         ({"XENGINE_PP_ENGRAM_GPU_LAYERS": "-1"}, "XENGINE_PP_ENGRAM_GPU_LAYERS"),
         ({"XENGINE_KV_DRAM_CODEC": "snappy"}, "XENGINE_KV_DRAM_CODEC"),
         ({"XENGINE_NVFP4_ACT_MODE": "a16"}, "XENGINE_NVFP4_ACT_MODE"),
+        ({"XENGINE_EP_PLACEMENT_SCOPE": "rack"}, "XENGINE_EP_PLACEMENT_SCOPE"),
+        ({"XENGINE_EP_ACTIVE_EXTRA_REPLICAS": "-1"}, "XENGINE_EP_ACTIVE_EXTRA_REPLICAS"),
     ],
 )
 def test_worker_runtime_config_rejects_invalid_values(
