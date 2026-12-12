@@ -34,9 +34,7 @@ fn append_prefix_cache_counters(out: &mut String, queries: u64, hits: u64, evict
     out.push_str(
         "# HELP xengine:prefix_cache_evictions_total Cached KV pages evicted from Automatic Prefix Caching (APC)\n# TYPE xengine:prefix_cache_evictions_total counter\n",
     );
-    out.push_str(&format!(
-        "xengine:prefix_cache_evictions_total {evictions}\n"
-    ));
+    out.push_str(&format!("xengine:prefix_cache_evictions_total {evictions}\n"));
 }
 
 fn append_spec_decode_metrics(out: &mut String, metrics: &OnlineMetrics) {
@@ -196,6 +194,41 @@ pub(super) fn render_metrics(state: &AppState) -> String {
     out.push_str(&format!(
         "xengine:kv_events_dropped_total {}\n",
         state.kv_events_dropped.load(Ordering::Relaxed)
+    ));
+    let ret_summary = state
+        .retention
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .summary();
+    out.push_str("# HELP xengine:kv_retention_active_branches Active agent branches tracked for Belady R-weighted KV retention\n# TYPE xengine:kv_retention_active_branches gauge\n");
+    out.push_str(&format!(
+        "xengine:kv_retention_active_branches {}\n",
+        ret_summary.active_branches
+    ));
+    out.push_str("# HELP xengine:kv_retention_tracked_blocks KV prefix blocks with active branch reference counts (R > 0)\n# TYPE xengine:kv_retention_tracked_blocks gauge\n");
+    out.push_str(&format!(
+        "xengine:kv_retention_tracked_blocks {}\n",
+        ret_summary.tracked_hashes
+    ));
+    out.push_str("# HELP xengine:step_prefill_uncached_tokens_total Cumulative uncached prefill tokens executed across GPU steps\n# TYPE xengine:step_prefill_uncached_tokens_total counter\n");
+    out.push_str(&format!(
+        "xengine:step_prefill_uncached_tokens_total {}\n",
+        metrics.step_prefill_uncached_tokens.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP xengine:step_prefill_cached_tokens_total Cumulative cached prefix tokens observed across prefill steps\n# TYPE xengine:step_prefill_cached_tokens_total counter\n");
+    out.push_str(&format!(
+        "xengine:step_prefill_cached_tokens_total {}\n",
+        metrics.step_prefill_cached_tokens.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP xengine:step_decode_tokens_total Cumulative decode tokens executed across GPU steps\n# TYPE xengine:step_decode_tokens_total counter\n");
+    out.push_str(&format!(
+        "xengine:step_decode_tokens_total {}\n",
+        metrics.step_decode_tokens.load(Ordering::Relaxed)
+    ));
+    out.push_str("# HELP xengine:step_duration_seconds_total Cumulative GPU step duration in seconds\n# TYPE xengine:step_duration_seconds_total counter\n");
+    out.push_str(&format!(
+        "xengine:step_duration_seconds_total {:.6}\n",
+        metrics.step_duration_micros.load(Ordering::Relaxed) as f64 / 1e6
     ));
     out.push_str(&format!(
         "# xengine uptime_seconds {:.3}\n",
