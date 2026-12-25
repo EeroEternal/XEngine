@@ -2931,6 +2931,26 @@ class Qwen4ExpSailStepRunner:
                             aux_save_conv_state=self._apc_ple_conv_state if aux_ple else None,
                             aux_save_slot_ids=self._apc_save_slot_ids_gpu[:n_ple_w] if aux_ple else None,
                         )
+                self._apc_restore_src_gpu[0] = 0
+                self._apc_restore_dst_gpu[0] = self.dummy_slot
+                qwen4_batch_rollback_states(
+                    conv_states=self.conv_states,
+                    conv_scratch=self._apc_conv_states,
+                    ssm_states=self.ssm_states,
+                    ssm_scratch=self._apc_ssm_states,
+                    dst_slots=self._apc_restore_dst_gpu,
+                    src_slots=self._apc_restore_src_gpu,
+                    num_rb=1,
+                    ple_conv_state=self.ple_conv_state if self.ple is not None else None,
+                    ple_conv_scratch=self._apc_ple_conv_state if self.ple is not None else None,
+                )
+                self._apc_conv_states.zero_()
+                self._apc_ssm_states.zero_()
+                if self._apc_ple_conv_state is not None:
+                    self._apc_ple_conv_state.zero_()
+                if self._apc_ple_tok_hist is not None:
+                    self._apc_ple_tok_hist.fill_(self.cfg.eos_token_id)
+                self._apc_save_slot_ids_gpu.fill_(-1)
             # Pre-compile MoE Triton align fallback (num_pairs > 65536) for BM=64 & non-16-divisible counts
             if lin_layer is not None:
                 min_triton_rows = (65536 // self.cfg.num_experts_per_tok) + 1
@@ -2956,26 +2976,6 @@ class Qwen4ExpSailStepRunner:
                             moe_ws=self.moe_ws,
                             x_zero_row_idx=z_idx,
                         )
-                self._apc_restore_src_gpu[0] = 0
-                self._apc_restore_dst_gpu[0] = self.dummy_slot
-                qwen4_batch_rollback_states(
-                    conv_states=self.conv_states,
-                    conv_scratch=self._apc_conv_states,
-                    ssm_states=self.ssm_states,
-                    ssm_scratch=self._apc_ssm_states,
-                    dst_slots=self._apc_restore_dst_gpu,
-                    src_slots=self._apc_restore_src_gpu,
-                    num_rb=1,
-                    ple_conv_state=self.ple_conv_state if self.ple is not None else None,
-                    ple_conv_scratch=self._apc_ple_conv_state if self.ple is not None else None,
-                )
-                self._apc_conv_states.zero_()
-                self._apc_ssm_states.zero_()
-                if self._apc_ple_conv_state is not None:
-                    self._apc_ple_conv_state.zero_()
-                if self._apc_ple_tok_hist is not None:
-                    self._apc_ple_tok_hist.fill_(self.cfg.eos_token_id)
-                self._apc_save_slot_ids_gpu.fill_(-1)
             self.conv_states.zero_()
             self.ssm_states.zero_()
             self.ple_conv_state.zero_()

@@ -433,6 +433,164 @@ def test_mtp_full_graph_bucket_selection_and_ratchet() -> None:
     assert "min_triton_rows = (65536 // self.cfg.num_experts_per_tok) + 1" in sail_src
 
 
+def test_qwen4_warmup_prefill_kernels_guards_all_apc_buffers() -> None:
+    """Ratchet: every _apc_* dereference in _warmup_prefill_kernels must stay behind non-None guards."""
+    tree = ast.parse(QWEN4_SAIL_PATH.read_text(encoding="utf-8"))
+    warmup_fn: ast.FunctionDef | None = None
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == "_warmup_prefill_kernels":
+            warmup_fn = node
+            break
+    assert warmup_fn is not None, "_warmup_prefill_kernels not found in qwen4_exp_sail.py"
+
+    def _non_none_apc_attrs(expr: ast.AST, alias_map: dict[str, set[str]]) -> set[str]:
+        guarded: set[str] = set()
+        if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
+            for val in expr.values:
+                guarded |= _non_none_apc_attrs(val, alias_map)
+        elif (
+            isinstance(expr, ast.Compare)
+            and len(expr.ops) == 1
+            and isinstance(expr.ops[0], ast.IsNot)
+            and isinstance(expr.comparators[0], ast.Constant)
+            and expr.comparators[0].value is None
+            and isinstance(expr.left, ast.Attribute)
+            and isinstance(expr.left.value, ast.Name)
+            and expr.left.value.id == "self"
+            and expr.left.attr.startswith("_apc_")
+        ):
+            guarded.add(expr.left.attr)
+        elif isinstance(expr, ast.Name) and expr.id in alias_map:
+            guarded |= alias_map[expr.id]
+        return guarded
+
+    def _has_checkpoint_count_guard(expr: ast.AST) -> bool:
+        if isinstance(expr, ast.BoolOp) and isinstance(expr.op, ast.And):
+            return any(_has_checkpoint_count_guard(v) for v in expr.values)
+        return (
+            isinstance(expr, ast.Compare)
+            and len(expr.ops) == 1
+            and isinstance(expr.ops[0], ast.Gt)
+            and isinstance(expr.left, ast.Attribute)
+            and isinstance(expr.left.value, ast.Name)
+            and expr.left.value.id == "self"
+            and expr.left.attr == "num_recurrent_checkpoints"
+            and isinstance(expr.comparators[0], ast.Constant)
+            and expr.comparators[0].value == 0
+        )
+
+    violations: list[str] = []
+    restore_under_ckpt_guard = False
+    moe_triton_under_ckpt_guard = False
+
+    def _walk_stmt(
+        stmt: ast.stmt,
+        guarded_attrs: set[str],
+        under_ckpt_guard: bool,
+        alias_map: dict[str, set[str]],
+    ) -> None:
+        nonlocal restore_under_ckpt_guard, moe_triton_under_ckpt_guard
+        if isinstance(stmt, ast.Assign):
+            if (
+                len(stmt.targets) == 1
+                and isinstance(stmt.targets[0], ast.Name)
+                and stmt.targets[0].id == "min_triton_rows"
+            ):
+                moe_triton_under_ckpt_guard = under_ckpt_guard
+            if len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
+                derived = _non_none_apc_attrs(stmt.value, alias_map)
+                if derived:
+                    alias_map = {**alias_map, stmt.targets[0].id: derived}
+        if isinstance(stmt, ast.If):
+            extra = _non_none_apc_attrs(stmt.test, alias_map)
+            ckpt_here = under_ckpt_guard or _has_checkpoint_count_guard(stmt.test)
+            local_aliases = dict(alias_map)
+            for child in stmt.body:
+                _walk_stmt(child, guarded_attrs | extra, ckpt_here, local_aliases)
+                if isinstance(child, ast.Assign) and len(child.targets) == 1 and isinstance(child.targets[0], ast.Name):
+                    derived = _non_none_apc_attrs(child.value, local_aliases)
+                    if derived:
+                        local_aliases[child.targets[0].id] = derived
+            for child in stmt.orelse:
+                _walk_stmt(child, guarded_attrs, under_ckpt_guard, dict(alias_map))
+            return
+        if isinstance(stmt, ast.For):
+            loop_aliases = dict(alias_map)
+            if (
+                isinstance(stmt.target, ast.Name)
+                and isinstance(stmt.iter, ast.IfExp)
+                and isinstance(stmt.iter.test, ast.Name)
+                and stmt.iter.test.id in alias_map
+            ):
+                loop_aliases[stmt.target.id] = alias_map[stmt.iter.test.id]
+            for child in stmt.body:
+                _walk_stmt(child, guarded_attrs, under_ckpt_guard, loop_aliases)
+            for child in stmt.orelse:
+                _walk_stmt(child, guarded_attrs, under_ckpt_guard, dict(alias_map))
+            return
+        if isinstance(stmt, ast.With):
+            for child in stmt.body:
+                _walk_stmt(child, guarded_attrs, under_ckpt_guard, dict(alias_map))
+            return
+
+        def _walk_expr(expr: ast.AST, expr_guarded: set[str]) -> None:
+            nonlocal restore_under_ckpt_guard
+            if isinstance(expr, ast.IfExp):
+                _walk_expr(expr.test, expr_guarded)
+                _walk_expr(expr.body, expr_guarded | _non_none_apc_attrs(expr.test, alias_map))
+                _walk_expr(expr.orelse, expr_guarded)
+                return
+            if isinstance(expr, ast.Subscript) and isinstance(expr.value, ast.Attribute):
+                if (
+                    isinstance(expr.value.value, ast.Name)
+                    and expr.value.value.id == "self"
+                    and expr.value.attr.startswith("_apc_")
+                ):
+                    if expr.value.attr == "_apc_restore_src_gpu":
+                        restore_under_ckpt_guard = under_ckpt_guard
+                    if expr.value.attr not in expr_guarded:
+                        violations.append(
+                            f"line {expr.lineno}: unguarded subscript self.{expr.value.attr}[...]"
+                        )
+            elif isinstance(expr, ast.Call) and isinstance(expr.func, ast.Attribute):
+                recv = expr.func.value
+                if (
+                    isinstance(recv, ast.Attribute)
+                    and isinstance(recv.value, ast.Name)
+                    and recv.value.id == "self"
+                    and recv.attr.startswith("_apc_")
+                ):
+                    if recv.attr not in expr_guarded:
+                        violations.append(
+                            f"line {expr.lineno}: unguarded method call self.{recv.attr}.{expr.func.attr}()"
+                        )
+            for child in ast.iter_child_nodes(expr):
+                _walk_expr(child, expr_guarded)
+
+        _walk_expr(stmt, guarded_attrs)
+
+    top_aliases: dict[str, set[str]] = {}
+    for stmt in warmup_fn.body:
+        _walk_stmt(stmt, set(), False, top_aliases)
+
+    assert not violations, (
+        "[XEngine-Qwen4-APC-Warmup-01] `_warmup_prefill_kernels()` dereferences `_apc_*` buffers "
+        f"without a non-None guard: {violations} "
+        "| when XENGINE_NUM_RECURRENT_CHECKPOINTS=0 (default), `_apc_*` buffers are None and "
+        "startup crashes with TypeError/AttributeError "
+        "| Fix: keep all APC warmup/restore/cleanup inside `if self.num_recurrent_checkpoints > 0 "
+        "and self._apc_* is not None:`."
+    )
+    assert restore_under_ckpt_guard, (
+        "[XEngine-Qwen4-APC-Warmup-02] `_apc_restore_src_gpu` warmup must be inside the "
+        "`self.num_recurrent_checkpoints > 0` guard"
+    )
+    assert not moe_triton_under_ckpt_guard, (
+        "[XEngine-Qwen4-APC-Warmup-03] MoE Triton align fallback warmup (`min_triton_rows`) "
+        "must remain outside the APC guard so non-APC startup still pre-compiles BM=64 MoE kernels"
+    )
+
+
 def test_qwen4_apc_chunk_alignment_and_restored_bypass_reset() -> None:
     # 1. Pure 128-token APC checkpoints in a 256-token prefill -> chunk-aligned (64)
     saves_256 = [-1] * 256

@@ -2324,22 +2324,20 @@ mod tests {
 
         // Regression test: crossing the 256 KiB (60K-token) boundary when appending a
         // slightly longer user question must preserve every prefix cut strictly before the tail.
+        let prewarm_suffix = "Question 0: Briefly acknowledge receipt.";
+        let query_suffix = "Question 1: Provide a concise structured analysis of item 1.";
         let unit = "Balancing memory bandwidth, KV cache capacity, and compute throughput.\n";
         let mut boundary_prefix = unit.repeat((256 * 1024) / unit.len());
-        while boundary_prefix.len() + "Question 0: Briefly acknowledge receipt.".len() > 256 * 1024
-        {
+        while boundary_prefix.len() + 1 + prewarm_suffix.len() > 256 * 1024 {
             boundary_prefix.truncate(boundary_prefix.len() - unit.len());
         }
-        boundary_prefix.push_str(&"a".repeat(
-            256 * 1024 - boundary_prefix.len() - "Question 0: Briefly acknowledge receipt.".len(),
-        ));
+        boundary_prefix
+            .push_str(&"a".repeat(256 * 1024 - boundary_prefix.len() - 1 - prewarm_suffix.len()));
         boundary_prefix.push('\n');
-        let prewarm_text = format!("{boundary_prefix}Question 0: Briefly acknowledge receipt.");
-        let query_text = format!(
-            "{boundary_prefix}Question 1: Provide a concise structured analysis of item 1."
-        );
-        assert!(prewarm_text.len() <= 256 * 1024 + 1);
-        assert!(query_text.len() > 256 * 1024 + 1);
+        let prewarm_text = format!("{boundary_prefix}{prewarm_suffix}");
+        let query_text = format!("{boundary_prefix}{query_suffix}");
+        assert_eq!(prewarm_text.len(), 256 * 1024);
+        assert!(query_text.len() > 256 * 1024);
         let pw_cuts = ranges(&prewarm_text);
         let q_cuts = ranges(&query_text);
         assert!(pw_cuts.len() >= 16);
@@ -2348,6 +2346,28 @@ mod tests {
             &q_cuts[..pw_cuts.len() - 1],
             "all prefix chunks must remain identical across the 256 KiB boundary"
         );
+        tok.encode_plain(&prewarm_text)
+            .expect("prime 256 KiB prewarm");
+        let mid_cut = pw_cuts[pw_cuts.len() / 2];
+        let mid_slice = &prewarm_text[mid_cut.0..mid_cut.1];
+        let cached_mid = tok
+            .plain_segment_cache
+            .read()
+            .expect("cache")
+            .get(mid_slice)
+            .expect("cached mid chunk");
+        let query_ids = tok.encode_plain(&query_text).expect("encode 256 KiB query");
+        let expected_query = plain_ref
+            .encode(query_text.as_str(), false)
+            .expect("sequential 256 KiB query");
+        assert_eq!(query_ids, expected_query.get_ids());
+        let cached_mid_after = tok
+            .plain_segment_cache
+            .read()
+            .expect("cache")
+            .get(mid_slice)
+            .expect("cached mid chunk after query");
+        assert!(Arc::ptr_eq(&cached_mid, &cached_mid_after));
 
         let _ = std::fs::remove_dir_all(&base);
     }
