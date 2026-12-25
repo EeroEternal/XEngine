@@ -58,6 +58,26 @@ python -m xengine_worker.capabilities \
 Pass `--json` for machine-readable output. The command exits `0` when all checks pass and `1`
 when an unsupported combination or missing required runtime dependency is detected.
 
+### Weight Footprint
+
+When the checkpoint ships a Hugging Face safetensors index (`model.safetensors.index.json`
+or `quant_model_weights.safetensors.index.json`), preflight also asks whether the weights
+can physically fit on the devices it is about to use. `metadata.total_size` is divided by
+`world_size` and compared against 90% of the `hbm_gib_per_device` declared for the matching
+matrix row (64 GiB on both Ascend rows):
+
+- an already-quantized checkpoint (`w8a8`, `w4a8`, `fp8`, `mxfp4`, `int8`, `int4`) above the
+  budget is an **error**, because its on-disk size is its resident size;
+- an unquantized checkpoint above the budget only **warns**, because online quantization may
+  shrink the resident footprint;
+- weights above 81% of the budget warn even when they fit;
+- a missing index yields **no verdict**: summing every `*.safetensors` would charge auxiliary
+  shards that never reach device HBM.
+
+The check is deliberately coarse. It does not model per-layer sharding imbalance, activation
+peaks or KV cache, so a passing verdict is a necessary condition, not proof that serving will
+fit.
+
 ---
 
 ## 3. vLLM Compatibility & Dependency Boundary

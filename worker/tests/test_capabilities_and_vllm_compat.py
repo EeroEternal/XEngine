@@ -259,3 +259,87 @@ def test_support_matrix_doc_matches_capability_matrix_and_runners() -> None:
     assert dsv.supports_multimodal == ("image",)
 
     assert capabilities_main(["--render-markdown"]) == 0
+
+
+def test_estimate_weight_bytes_reads_only_the_weight_index(tmp_path: Path) -> None:
+    """Auxiliary files must not be charged to device HBM, so only the index is consulted."""
+    from xengine_worker.capabilities import estimate_weight_bytes
+
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    (plain / "model.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 1234}, "weight_map": {}}), encoding="utf-8"
+    )
+    assert estimate_weight_bytes(plain) == 1234
+
+    quantized = tmp_path / "quantized"
+    quantized.mkdir()
+    (quantized / "quant_model_weights.safetensors.index.json").write_text(
+        json.dumps({"metadata": {"total_size": 5678}, "weight_map": {}}), encoding="utf-8"
+    )
+    assert estimate_weight_bytes(quantized) == 5678
+
+    # A directory with huge auxiliary shards but no index stays unknown instead of guessing.
+    auxiliary = tmp_path / "auxiliary"
+    auxiliary.mkdir()
+    (auxiliary / "model-engram-1.safetensors").write_bytes(b"\0" * 64)
+    assert estimate_weight_bytes(auxiliary) is None
+
+    # Malformed or metadata-less indexes are ignored rather than raising.
+    broken = tmp_path / "broken"
+    broken.mkdir()
+    (broken / "model.safetensors.index.json").write_text("{not json", encoding="utf-8")
+    assert estimate_weight_bytes(broken) is None
+    (broken / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {}}), encoding="utf-8"
+    )
+    assert estimate_weight_bytes(broken) is None
+
+
+def test_weight_footprint_gate_rejects_a_checkpoint_that_cannot_fit(tmp_path: Path) -> None:
+    """An already-quantized checkpoint above the per-device HBM budget must fail preflight."""
+
+    def write_model(name: str, total_bytes: int | None, scheme: str | None) -> Path:
+        directory = tmp_path / name
+        directory.mkdir()
+        config: dict[str, object] = {"model_type": "deepseek_v41"}
+        if scheme is not None:
+            config["quantization_config"] = {"quant_method": scheme}
+        (directory / "config.json").write_text(json.dumps(config), encoding="utf-8")
+        (directory / "tokenizer.json").write_text("{}", encoding="utf-8")
+        if total_bytes is not None:
+            (directory / "model.safetensors.index.json").write_text(
+                json.dumps({"metadata": {"total_size": total_bytes}, "weight_map": {}}),
+                encoding="utf-8",
+            )
+        return directory
+
+    gib = 1 << 30
+
+    # 475 GiB over 8 devices is 59.4 GiB/die, above the 57.6 GiB budget of a 64 GiB part.
+    # This is the measured DeepSeek-V4.1-Flash shape on 8x 910B4: preflight used to PASS.
+    too_big = write_model("dsv41-too-big", int(475 * gib), "fp8")
+    diag = run_startup_diagnostics(model_dir=too_big, backend="ascend", world_size=8, pp_size=1)
+    assert not diag.ok
+    assert any("per device" in err and "HBM budget" in err for err in diag.errors)
+    assert "status=FAIL" in diag.format_report()
+
+    # The same checkpoint on 16 devices fits with room for KV cache.
+    diag16 = run_startup_diagnostics(model_dir=too_big, backend="ascend", world_size=16, pp_size=1)
+    assert diag16.ok, diag16.format_report()
+
+    # Unquantized weights stay advisory: online quantization can shrink the resident footprint.
+    bf16_big = write_model("dsv41-bf16-big", int(475 * gib), None)
+    diag_bf16 = run_startup_diagnostics(
+        model_dir=bf16_big, backend="ascend", world_size=8, pp_size=1
+    )
+    assert diag_bf16.ok
+    assert any("per device" in warning for warning in diag_bf16.warnings)
+
+    # Without an index the footprint is unknown, so no verdict is emitted either way.
+    unknown = write_model("dsv41-no-index", None, "fp8")
+    diag_unknown = run_startup_diagnostics(
+        model_dir=unknown, backend="ascend", world_size=8, pp_size=1
+    )
+    assert diag_unknown.ok
+    assert not [w for w in diag_unknown.warnings if "HBM budget" in w]
