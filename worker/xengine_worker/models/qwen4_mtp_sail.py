@@ -190,6 +190,10 @@ class Qwen4MtpSailDrafter:
         self._cpu_stage_event = torch.cuda.Event()
         self._cpu_stage_dirty: bool = False
         self._pending_chunk_tail: dict[int, tuple[int, torch.Tensor]] = {}
+        self._bt_cache_valid: bool = False
+        self._bt_cache_slots: tuple[int, ...] = ()
+        self._bt_cache_b: int = 0
+        self._bt_cache_cols: int = 0
 
         self.mtp_full_graphs: dict[int, torch.cuda.CUDAGraph] = {}
         self.longctx_mtp_full_graphs: dict[int, dict[int, torch.cuda.CUDAGraph]] = {}
@@ -329,6 +333,7 @@ class Qwen4MtpSailDrafter:
         self.idx_k_raw_tail.zero_()
         self._pending_chunk_tail.clear()
         self._bypassed_slots.clear()
+        self._bt_cache_valid = False
 
     def capture_graphs(
         self, graph_pool: Any, capture_stream: torch.cuda.Stream
@@ -714,7 +719,7 @@ class Qwen4MtpSailDrafter:
                 eps=self.eps,
                 n_q_heads=runner.n_q_heads_local,
             )
-            qwen4_qsa_idx_compress_prefill(
+            tile_q_fused = qwen4_qsa_idx_compress_prefill(
                 qkv_idx,
                 layer.idx_k_norm_w,
                 runner.cos_gpu,
@@ -730,6 +735,8 @@ class Qwen4MtpSailDrafter:
                 eps=self.eps,
                 n_q_heads=runner.n_q_heads_local,
                 rope_positions=eff_rope_pos,
+                idx_q_norm_w=layer.idx_q_norm_w if (is_longctx and eff_max_q <= 8) else None,
+                tile_q_out=runner.idx_q_buf if (is_longctx and eff_max_q <= 8) else None,
             )
             if is_longctx:
                 attn_out = qwen4_paged_gqa_prefill_sparse_varlen_gated(
@@ -761,6 +768,7 @@ class Qwen4MtpSailDrafter:
                     page_size=runner.page_block_tokens,
                     n_q_heads=runner.n_q_heads_local,
                     rope_positions=eff_rope_pos,
+                    tile_q_ready=tile_q_fused,
                 )
             else:
                 attn_out = qwen4_paged_gqa_prefill_varlen_gated(
@@ -1123,6 +1131,19 @@ class Qwen4MtpSailDrafter:
             max_col = pt_cols - 1
             deltas_np = getattr(runner, "_slot_mrope_deltas_np", None)
             has_deltas = deltas_np is not None and bool(np.any(deltas_np))
+            cur_slots = tuple(item[0] for item in active_items)
+            prefix_cols = self._bt_cache_cols - 1
+            reuse_bt_prefix = (
+                self._bt_cache_valid
+                and b == self._bt_cache_b
+                and cur_slots == self._bt_cache_slots
+                and pt_cols >= self._bt_cache_cols
+                and prefix_cols >= 1
+                and all(
+                    np.array_equal(active_items[i][3][:prefix_cols], bt_c[i, :prefix_cols])
+                    for i in range(n_active)
+                )
+            )
             for idx_s, (req_slot, mtp_tokens, mtp_positions, pt_row, _, src_rows_np) in enumerate(
                 active_items
             ):
@@ -1145,7 +1166,10 @@ class Qwen4MtpSailDrafter:
                 p_col = np.clip(pos_i64 // blk, 0, max_col)
                 phys_p = pt_row[p_col].astype(np.int64)
                 sm_c[cur : cur + m_i] = phys_p * blk + (pos_i64 % blk)
-                bt_c[idx_s] = pt_row
+                if reuse_bt_prefix:
+                    bt_c[idx_s, prefix_cols:pt_cols] = pt_row[prefix_cols:pt_cols]
+                else:
+                    bt_c[idx_s] = pt_row
                 lp = last_positions[idx_s]
                 sl_c[idx_s] = lp + 1
                 last_rows_c[idx_s] = cur + m_i - 1
@@ -1189,7 +1213,10 @@ class Qwen4MtpSailDrafter:
                 qsl_c[n_active + 1 : b + 1] = cur
                 sl_c[n_active:b] = 1
                 last_rows_c[n_active:b] = 0
-                bt_c[n_active:b] = self.dummy_kv_page
+                if reuse_bt_prefix:
+                    bt_c[n_active:b, prefix_cols:pt_cols] = self.dummy_kv_page
+                else:
+                    bt_c[n_active:b] = self.dummy_kv_page
                 rs_t[n_active:b] = runner.dummy_slot
                 if k > 1:
                     pos_t[: k - 1, n_active:b] = 0
@@ -1198,9 +1225,18 @@ class Qwen4MtpSailDrafter:
                     sl_t[: k - 1, n_active:b] = 1
 
             self._full_slab.copy_to_device()
-            self.block_table_gpu[:b, :pt_cols].copy_(
-                self.block_table_cpu[:b, :pt_cols], non_blocking=True
-            )
+            if reuse_bt_prefix:
+                self.block_table_gpu[:b, prefix_cols:pt_cols].copy_(
+                    self.block_table_cpu[:b, prefix_cols:pt_cols], non_blocking=True
+                )
+            else:
+                self.block_table_gpu[:b, :pt_cols].copy_(
+                    self.block_table_cpu[:b, :pt_cols], non_blocking=True
+                )
+            self._bt_cache_valid = True
+            self._bt_cache_slots = cur_slots
+            self._bt_cache_b = b
+            self._bt_cache_cols = pt_cols
 
             assert active_full_graph is not None
             active_full_graph.replay()
@@ -1216,6 +1252,7 @@ class Qwen4MtpSailDrafter:
             }
 
         # Fallback Step 0 (prefill chunks with max_m > K+1 or near max_ctx)
+        self._bt_cache_valid = False
         if n_active == 1:
             req_slot, mtp_tokens, mtp_positions, pt_row, mtp_hidden, _ = active_items[0]
             sample_h, multi_h = self._stage_and_run_seq(

@@ -1622,3 +1622,85 @@ fn isolated_requests_skip_idle_wait_until_overlap_is_observed() {
     history.observe_submit(true);
     assert!(!history.expect_overlap());
 }
+
+#[test]
+fn apc_prefix_hit_coalesces_after_isolated_prewarm() {
+    let mut history = BurstHistory::default();
+    // Simulate a c=1 prewarm followed by the first request of a shared-prefix c=8 burst.
+    history.observe_submit(true);
+    history.observe_submit(true);
+    assert!(!history.expect_overlap());
+
+    let block = IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS;
+    let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
+    let tree = PrefixTree::new(block as u32).expect("tree");
+    let shared_prefix = vec![7i32; block * 4];
+    let pages = (0..4)
+        .map(|_| pool.allocate(1).expect("page"))
+        .collect::<Vec<_>>();
+    let lease = tree
+        .extend_prefix(tree.match_prefix(&[]), &shared_prefix, pages)
+        .expect("extend");
+    drop(lease);
+
+    let mut prompt = shared_prefix;
+    prompt.extend_from_slice(&[9i32; 527]);
+    let gap = Duration::from_millis(4);
+    let warm_req = PendingRequest {
+        request_id: 2,
+        prompt_tokens: prompt,
+        cache_key_tokens: None,
+        multimodal: None,
+        target_output_len: 512,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+    };
+    let burst_tree =
+        adaptive_idle_burst_tree(Some(&tree), true, gap, true, &history, Some(&warm_req));
+    assert!(burst_tree.is_some());
+    let short_burst = burst_tree.is_some_and(|t| history.should_wait(&warm_req, t, 16_384, 16_384));
+    assert!(short_burst);
+    let wait_rem = idle_burst_coalesce_remaining(IdleBurstCoalesceState {
+        short_burst,
+        single_dp_gap: gap,
+        first_gap: gap,
+        attention_dp_width: 1,
+        max_prefill_coalesce_wait_ms: 4,
+        max_seqs: 64,
+        max_waiting: 64,
+        queued_prefill_tokens: 527,
+        max_step_tokens: 16_384,
+        active_empty: true,
+        waiting_len: 1,
+        front_elapsed: Some(Duration::ZERO),
+        last_elapsed: Some(Duration::ZERO),
+    });
+    assert!(wait_rem.is_some());
+
+    // Cold long prompt after isolated prewarm must NOT enter adaptive idle wait.
+    let cold_req = PendingRequest {
+        request_id: 3,
+        prompt_tokens: vec![42i32; block * 4],
+        cache_key_tokens: None,
+        multimodal: None,
+        target_output_len: 512,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+    };
+    assert!(
+        adaptive_idle_burst_tree(Some(&tree), true, gap, true, &history, Some(&cold_req)).is_none()
+    );
+    // Disabled adaptive flag or non-empty active batch also skips burst coalescing.
+    assert!(
+        adaptive_idle_burst_tree(Some(&tree), false, gap, true, &history, Some(&warm_req))
+            .is_none()
+    );
+    assert!(
+        adaptive_idle_burst_tree(Some(&tree), true, gap, false, &history, Some(&warm_req))
+            .is_none()
+    );
+}

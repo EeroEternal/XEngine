@@ -544,12 +544,14 @@ fn run_loop(
                             let cfg = engine.coordinator.config();
                             let chunk_cap = cfg.max_prefill_chunk.max(1);
                             let step_cap = (cfg.geometry.max_step_tokens as usize).max(1);
-                            let burst_tree = engine.prefix_tree.as_ref().filter(|_| {
-                                adaptive
-                                    && !single_dp_gap.is_zero()
-                                    && online.active.is_empty()
-                                    && bursts.expect_overlap()
-                            });
+                            let burst_tree = adaptive_idle_burst_tree(
+                                engine.prefix_tree.as_ref(),
+                                adaptive,
+                                single_dp_gap,
+                                online.active.is_empty(),
+                                &bursts,
+                                online.waiting.front(),
+                            );
                             let short_burst = burst_tree.is_some_and(|tree| {
                                 online.waiting.front().is_some_and(|req| {
                                     bursts.should_wait(req, tree, chunk_cap, step_cap)
@@ -1873,6 +1875,26 @@ impl BurstHistory {
         suffix < IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS
             && self.previous <= IDLE_MULTI_DP_IMMEDIATE_BATCH_SEQS
     }
+}
+
+fn adaptive_idle_burst_tree<'a>(
+    prefix_tree: Option<&'a PrefixTree>,
+    adaptive: bool,
+    single_dp_gap: Duration,
+    active_empty: bool,
+    bursts: &BurstHistory,
+    front: Option<&PendingRequest>,
+) -> Option<&'a PrefixTree> {
+    prefix_tree.filter(|tree| {
+        adaptive
+            && !single_dp_gap.is_zero()
+            && active_empty
+            && (bursts.expect_overlap()
+                || front.is_some_and(|req| {
+                    req.multimodal.is_none()
+                        && req.uncached_prompt_tokens(tree) < req.prompt_tokens.len()
+                }))
+    })
 }
 
 // Only refine the idle timer's estimate when raw lengths would end the wait.
