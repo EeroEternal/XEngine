@@ -1614,3 +1614,42 @@ fn isolated_requests_skip_idle_wait_until_overlap_is_observed() {
     history.observe_submit(true);
     assert!(!history.expect_overlap());
 }
+
+#[test]
+fn apc_prefix_hit_coalesces_after_isolated_prewarm() {
+    let mut history = BurstHistory::default();
+    // Simulate a c=1 prewarm followed by the first request of a shared-prefix c=8 burst.
+    history.observe_submit(true);
+    history.observe_submit(true);
+    assert!(!history.expect_overlap());
+
+    let block = IDLE_SINGLE_DP_LONG_PROMPT_BYPASS_TOKENS;
+    let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
+    let tree = PrefixTree::new(block as u32).expect("tree");
+    let shared_prefix = vec![7i32; block * 4];
+    let pages = (0..4)
+        .map(|_| pool.allocate(1).expect("page"))
+        .collect::<Vec<_>>();
+    let lease = tree
+        .extend_prefix(tree.match_prefix(&[]), &shared_prefix, pages)
+        .expect("extend");
+    drop(lease);
+
+    let mut prompt = shared_prefix;
+    prompt.extend_from_slice(&[9i32; 527]);
+    let req = PendingRequest {
+        request_id: 2,
+        prompt_tokens: prompt,
+        cache_key_tokens: None,
+        multimodal: None,
+        target_output_len: 512,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        permit_time: Instant::now(),
+        submit_time: Instant::now(),
+    };
+    let apc_hit =
+        req.multimodal.is_none() && req.uncached_prompt_tokens(&tree) < req.prompt_tokens.len();
+    assert!(apc_hit);
+    assert!(history.should_wait(&req, &tree, 16_384, 16_384));
+}

@@ -205,11 +205,11 @@ fn collect_eos_from_json_value(dst: &mut Vec<u32>, value: &serde_json::Value) {
 
 const PLAIN_CACHE_MIN_BYTES: usize = 16;
 const PLAIN_CACHE_MAX_ENTRY_BYTES: usize = 256 * 1024;
-const PLAIN_CACHE_MAX_ENTRIES: usize = 256;
-const PLAIN_CACHE_MAX_TOTAL_BYTES: usize = 4 * 1024 * 1024;
+const PLAIN_CACHE_MAX_ENTRIES: usize = 1024;
+const PLAIN_CACHE_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const PARALLEL_PLAIN_MIN_BYTES: usize = 4 * 1024;
 const PARALLEL_PLAIN_TARGET_CHUNK_BYTES: usize = 2 * 1024;
-const PARALLEL_PLAIN_MAX_CHUNKS: usize = 128;
+const PARALLEL_PLAIN_MAX_CHUNKS: usize = 256;
 // Cap helper threads to 16 so multi-socket / 8-NUMA hosts (e.g. 192-core Kunpeng 920)
 // stay within one NUMA domain and avoid cross-socket contention on tokenizers' BPE cache RwLock.
 const PARALLEL_PLAIN_MAX_WORKERS: usize = 16;
@@ -318,6 +318,20 @@ fn is_safe_qwen4_plain_split_boundary(bytes: &[u8], i: usize) -> bool {
     false
 }
 
+fn prefix_stable_chunk_step(pos: usize, min_bytes: usize) -> usize {
+    // Depend strictly on byte offset `pos` (never on total `bytes.len()`) so extending
+    // a shared prefix across 256 KiB / 512 KiB boundaries never invalidates cached chunks.
+    if pos < 64 * 1024 {
+        min_bytes
+    } else if pos < 512 * 1024 {
+        min_bytes.saturating_mul(2)
+    } else if pos < 2 * 1024 * 1024 {
+        min_bytes.saturating_mul(8)
+    } else {
+        min_bytes.saturating_mul(32)
+    }
+}
+
 fn split_parallel_plain_ranges(
     text: &str,
     max_chunks: usize,
@@ -332,16 +346,13 @@ fn split_parallel_plain_ranges(
     if desired_chunks <= 1 {
         return vec![(0, bytes.len())];
     }
-    // Keep safe cuts stable when only the final question changes.
-    let step = bytes
-        .len()
-        .div_ceil(max_chunks)
-        .next_power_of_two()
-        .max(min_bytes);
     let mut ranges = Vec::with_capacity(desired_chunks);
     let mut pos = 0usize;
-    while pos.saturating_add(step) < bytes.len().saturating_sub(1) && ranges.len() + 1 < max_chunks
-    {
+    while ranges.len() + 1 < max_chunks {
+        let step = prefix_stable_chunk_step(pos, min_bytes);
+        if pos.saturating_add(step) >= bytes.len().saturating_sub(1) {
+            break;
+        }
         let mut cut = pos + step;
         while cut < bytes.len() && !is_safe_qwen4_plain_split_boundary(bytes, cut) {
             cut += 1;
@@ -2310,6 +2321,33 @@ mod tests {
             expected.get_ids()
         );
         assert!(Arc::ptr_eq(&before, &cached()));
+
+        // Regression test: crossing the 256 KiB (60K-token) boundary when appending a
+        // slightly longer user question must preserve every prefix cut strictly before the tail.
+        let unit = "Balancing memory bandwidth, KV cache capacity, and compute throughput.\n";
+        let mut boundary_prefix = unit.repeat((256 * 1024) / unit.len());
+        while boundary_prefix.len() + "Question 0: Briefly acknowledge receipt.".len() > 256 * 1024
+        {
+            boundary_prefix.truncate(boundary_prefix.len() - unit.len());
+        }
+        boundary_prefix.push_str(&"a".repeat(
+            256 * 1024 - boundary_prefix.len() - "Question 0: Briefly acknowledge receipt.".len(),
+        ));
+        boundary_prefix.push('\n');
+        let prewarm_text = format!("{boundary_prefix}Question 0: Briefly acknowledge receipt.");
+        let query_text = format!(
+            "{boundary_prefix}Question 1: Provide a concise structured analysis of item 1."
+        );
+        assert!(prewarm_text.len() <= 256 * 1024 + 1);
+        assert!(query_text.len() > 256 * 1024 + 1);
+        let pw_cuts = ranges(&prewarm_text);
+        let q_cuts = ranges(&query_text);
+        assert!(pw_cuts.len() >= 16);
+        assert_eq!(
+            &pw_cuts[..pw_cuts.len() - 1],
+            &q_cuts[..pw_cuts.len() - 1],
+            "all prefix chunks must remain identical across the 256 KiB boundary"
+        );
 
         let _ = std::fs::remove_dir_all(&base);
     }

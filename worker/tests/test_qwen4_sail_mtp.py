@@ -416,6 +416,21 @@ def test_mtp_full_graph_bucket_selection_and_ratchet() -> None:
     assert "are_qwen4_save_slots_chunk_aligned(" in sail_src
     assert "apc_restored_seq_indices=step.restored_seq_indices" in sail_src
     assert "apc_restored_seq_indices:" in mtp_src
+    # Ratchet: Nebula #136 fused MoE shared_down+combine, BN_TOK=32 exp2 sparse GQA,
+    # incremental block_table H2D staging, and empty-cache prefill JIT warmups stay wired.
+    ops_src = (
+        QWEN4_SAIL_PATH.parent.parent / "kernels_sail" / "qwen4_exp_ops.py"
+    ).read_text(encoding="utf-8")
+    assert "_qwen4_moe_ep_fused_shared_down_combine_kernel" in ops_src
+    assert "_qwen4_qsa_idx_compress_and_tile_q_verify_kernel" in ops_src
+    assert "if n_q_heads >= 2 and page_size == 16 and rows >= 2" in ops_src
+    assert "bn_tok = 32 if topk_blocks % (num_splits * 8) == 0 else 16" in ops_src
+    assert "tile_q_ready=tile_q_fused" in sail_src
+    assert "tile_q_ready=tile_q_fused" in mtp_src
+    assert "reuse_bt_prefix" in sail_src
+    assert "reuse_bt_prefix" in mtp_src
+    assert "n_sp_tail = 10" in sail_src
+    assert "min_triton_rows = (65536 // self.cfg.num_experts_per_tok) + 1" in sail_src
 
 
 def test_qwen4_apc_chunk_alignment_and_restored_bypass_reset() -> None:

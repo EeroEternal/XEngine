@@ -544,11 +544,16 @@ fn run_loop(
                             let cfg = engine.coordinator.config();
                             let chunk_cap = cfg.max_prefill_chunk.max(1);
                             let step_cap = (cfg.geometry.max_step_tokens as usize).max(1);
-                            let burst_tree = engine.prefix_tree.as_ref().filter(|_| {
+                            let burst_tree = engine.prefix_tree.as_ref().filter(|tree| {
                                 adaptive
                                     && !single_dp_gap.is_zero()
                                     && online.active.is_empty()
-                                    && bursts.expect_overlap()
+                                    && (bursts.expect_overlap()
+                                        || online.waiting.front().is_some_and(|req| {
+                                            req.multimodal.is_none()
+                                                && req.uncached_prompt_tokens(tree)
+                                                    < req.prompt_tokens.len()
+                                        }))
                             });
                             let short_burst = burst_tree.is_some_and(|tree| {
                                 online.waiting.front().is_some_and(|req| {

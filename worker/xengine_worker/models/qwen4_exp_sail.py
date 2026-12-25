@@ -1263,6 +1263,10 @@ class Qwen4ExpSailStepRunner:
         self.block_table_gpu = torch.full(
             (max_b, self.max_pages_per_seq), self.dummy_kv_page, dtype=torch.int32, device=dev
         )
+        self._bt_cache_valid: bool = False
+        self._bt_cache_slots: tuple[int, ...] = ()
+        self._bt_cache_copy_seqs: int = 0
+        self._bt_cache_pages: int = 0
         self._mtp_pt_buf = np.full(
             (2, max_b, self.max_pages_per_seq), self.dummy_kv_page, dtype=np.int32
         )
@@ -2182,7 +2186,11 @@ class Qwen4ExpSailStepRunner:
                                 n_q_heads=self.n_q_heads_local,
                             )
                     else:
-                        qwen4_qsa_idx_compress_prefill(
+                        use_sparse_idx = (
+                            not self._disable_sparse_indexer
+                            and max_kv_pos >= self.cfg.indexer_budget
+                        )
+                        tile_q_fused = qwen4_qsa_idx_compress_prefill(
                             qkv_idx,
                             layer.idx_k_norm_w,
                             eff_cos,
@@ -2199,8 +2207,14 @@ class Qwen4ExpSailStepRunner:
                             n_q_heads=self.n_q_heads_local,
                             use_row_cos_sin=use_row_cs,
                             rope_positions=rope_positions,
+                            idx_q_norm_w=layer.idx_q_norm_w
+                            if (use_sparse_idx and max_seq_len <= 8)
+                            else None,
+                            tile_q_out=self.idx_q_buf
+                            if (use_sparse_idx and max_seq_len <= 8)
+                            else None,
                         )
-                        if not self._disable_sparse_indexer and max_kv_pos >= self.cfg.indexer_budget:
+                        if use_sparse_idx:
                             attn_out = qwen4_paged_gqa_prefill_sparse_varlen_gated(
                                 q,
                                 gate,
@@ -2231,6 +2245,7 @@ class Qwen4ExpSailStepRunner:
                                 n_q_heads=self.n_q_heads_local,
                                 use_row_cos_sin=use_row_cs,
                                 rope_positions=rope_positions,
+                                tile_q_ready=tile_q_fused,
                             )
                         else:
                             attn_out = qwen4_paged_gqa_prefill_varlen_gated(
@@ -2475,33 +2490,57 @@ class Qwen4ExpSailStepRunner:
                     if n_rows == 512:
                         # Pre-compile dynamic GDN Stage-1 BLOCK_V variants (32/64) for TP=4/8 multi-seq
                         if self.n_v_heads_local <= 8 and self.max_seqs >= 3:
+                            has_apc_s = (
+                                self._apc_conv_states is not None
+                                and self._apc_ssm_states is not None
+                                and self._apc_save_slot_ids_gpu is not None
+                            )
+                            if has_apc_s and self._apc_save_slot_ids_gpu is not None:
+                                self._apc_save_slot_ids_gpu[:n_rows].fill_(-1)
                             for w_nseq in (2, 3):
                                 if w_nseq * 128 <= n_rows:
                                     step = n_rows // w_nseq
                                     for si in range(w_nseq):
                                         self.query_start_loc_gpu[si] = si * step
                                     self.query_start_loc_gpu[w_nseq] = n_rows
-                                    qwen4_linear_attn_prefill_varlen(
-                                        qkvzba,
-                                        self.conv_states[lin_layer.state_idx],
-                                        lin_layer.conv_w,
-                                        lin_layer.a_log,
-                                        lin_layer.dt_bias,
-                                        self.ssm_states[lin_layer.state_idx],
-                                        lin_layer.gated_norm_w,
-                                        self.query_start_loc_gpu,
-                                        self.positions_gpu[:n_rows],
-                                        self.req_slots_gpu[:n_rows],
-                                        num_seqs=w_nseq,
-                                        qkv_conv_buf=self.qkv_conv_buf,
-                                        attn_raw_buf=self.lin_raw_buf,
-                                        attn_normed_buf=self.lin_normed_buf,
-                                        eps=self.cfg.rms_norm_eps,
-                                        max_seq_len=n_rows - (w_nseq - 1) * step,
-                                        gdn_wy_ws=self.gdn_wy_ws,
-                                        n_k_heads=self.n_k_heads_local,
-                                        n_v_heads=self.n_v_heads_local,
-                                    )
+                                    for with_save in ((False, True) if has_apc_s else (False,)):
+                                        qwen4_linear_attn_prefill_varlen(
+                                            qkvzba,
+                                            self.conv_states[lin_layer.state_idx],
+                                            lin_layer.conv_w,
+                                            lin_layer.a_log,
+                                            lin_layer.dt_bias,
+                                            self.ssm_states[lin_layer.state_idx],
+                                            lin_layer.gated_norm_w,
+                                            self.query_start_loc_gpu,
+                                            self.positions_gpu[:n_rows],
+                                            self.req_slots_gpu[:n_rows],
+                                            num_seqs=w_nseq,
+                                            qkv_conv_buf=self.qkv_conv_buf,
+                                            attn_raw_buf=self.lin_raw_buf,
+                                            attn_normed_buf=self.lin_normed_buf,
+                                            eps=self.cfg.rms_norm_eps,
+                                            max_seq_len=n_rows - (w_nseq - 1) * step,
+                                            gdn_wy_ws=self.gdn_wy_ws,
+                                            n_k_heads=self.n_k_heads_local,
+                                            n_v_heads=self.n_v_heads_local,
+                                            save_conv_state=(
+                                                self._apc_conv_states[lin_layer.state_idx]
+                                                if (with_save and self._apc_conv_states is not None)
+                                                else None
+                                            ),
+                                            save_ssm_state=(
+                                                self._apc_ssm_states[lin_layer.state_idx]
+                                                if (with_save and self._apc_ssm_states is not None)
+                                                else None
+                                            ),
+                                            save_slot_ids=(
+                                                self._apc_save_slot_ids_gpu[:n_rows]
+                                                if with_save
+                                                else None
+                                            ),
+                                            save_chunk_aligned=with_save,
+                                        )
                             self.query_start_loc_gpu[0] = 0
                             self.query_start_loc_gpu[1] = n_rows
                     if (
@@ -2588,7 +2627,7 @@ class Qwen4ExpSailStepRunner:
                             max_seq_len=n_rows,
                             n_q_heads=self.n_q_heads_local,
                         )
-                        # Pre-compile long-context QSA sparse prefill kernels
+                        # Pre-compile long-context QSA sparse prefill kernels (including 9..15 tail fallback)
                         if (
                             not self._disable_sparse_indexer
                             and self.max_model_len > self.cfg.indexer_budget
@@ -2630,6 +2669,40 @@ class Qwen4ExpSailStepRunner:
                                     page_size=self.page_block_tokens,
                                     n_q_heads=self.n_q_heads_local,
                                 )
+                            n_sp_tail = 10
+                            if n_sp_tail <= n_rows:
+                                self.query_start_loc_gpu[1] = n_sp_tail
+                                qwen4_paged_gqa_prefill_sparse_varlen_gated(
+                                    self.q_buf[:n_sp_tail].zero_(),
+                                    self.gate_buf[:n_sp_tail].zero_(),
+                                    qkv_idx_w[:n_sp_tail],
+                                    full_layer.idx_q_norm_w,
+                                    self.cos_gpu,
+                                    self.sin_gpu,
+                                    self.k_cache[full_layer.kv_idx],
+                                    self.v_cache[full_layer.kv_idx],
+                                    self.idx_k_comp_cache[full_layer.kv_idx],
+                                    self.block_table_gpu[:1],
+                                    self.query_start_loc_gpu,
+                                    pos_sp[:n_sp_tail],
+                                    num_seqs=1,
+                                    max_seq_len=n_sp_tail,
+                                    max_kv_pos=self.cfg.indexer_budget + n_sp_tail - 1,
+                                    tile_q_buf=self.idx_q_buf,
+                                    out_buf=self.attn_out_buf,
+                                    scores_buf=self.idx_scores_buf,
+                                    hist_buf=self.idx_hist_buf,
+                                    meta_buf=self.idx_meta_buf,
+                                    topk_buf=self.idx_topk_buf,
+                                    partial_out_buf=self.gqa_partial_out,
+                                    partial_lse_buf=self.gqa_partial_lse,
+                                    topk_blocks=self.cfg.indexer_budget
+                                    // self.cfg.indexer_compress_ratio,
+                                    budget=self.cfg.indexer_budget,
+                                    page_size=self.page_block_tokens,
+                                    n_q_heads=self.n_q_heads_local,
+                                )
+                                self.query_start_loc_gpu[1] = n_rows
                         # Also pre-compile long-context QSA sparse decode kernels
                         self.seq_lens_gpu[0] = self.cfg.indexer_budget + 8
                         self.slot_mapping_gpu[0] = 0
@@ -2792,6 +2865,36 @@ class Qwen4ExpSailStepRunner:
                         save_slot_ids=self._apc_save_slot_ids_gpu[:n_short],
                         save_chunk_aligned=False,
                     )
+                    # Mixed verify + APC save specialization (HAS_SAVE_STATES & HAS_AUX_SAVE_STATES)
+                    qwen4_linear_attn_prefill_varlen(
+                        qkvzba_w[:n_short],
+                        self.conv_states[lin_layer.state_idx],
+                        lin_layer.conv_w,
+                        lin_layer.a_log,
+                        lin_layer.dt_bias,
+                        self.ssm_states[lin_layer.state_idx],
+                        lin_layer.gated_norm_w,
+                        self.query_start_loc_gpu,
+                        self.positions_gpu[:n_short],
+                        self.req_slots_gpu[:n_short],
+                        num_seqs=1,
+                        qkv_conv_buf=self.qkv_conv_buf,
+                        attn_raw_buf=self.lin_raw_buf,
+                        attn_normed_buf=self.lin_normed_buf,
+                        eps=self.cfg.rms_norm_eps,
+                        max_seq_len=n_short,
+                        gdn_wy_ws=self.gdn_wy_ws,
+                        n_k_heads=self.n_k_heads_local,
+                        n_v_heads=self.n_v_heads_local,
+                        save_conv_state=self._apc_conv_states[lin_layer.state_idx],
+                        save_ssm_state=self._apc_ssm_states[lin_layer.state_idx],
+                        save_slot_ids=self._apc_save_slot_ids_gpu[:n_short],
+                        save_chunk_aligned=False,
+                        aux_save_conv_state=self._apc_conv_states[lin_layer.state_idx],
+                        aux_save_ssm_state=self._apc_ssm_states[lin_layer.state_idx],
+                        aux_save_slot_ids=self._apc_save_slot_ids_gpu[:n_short],
+                        aux_save_chunk_aligned=False,
+                    )
                 if self.ple is not None and self._apc_ple_conv_state is not None:
                     n_ple_w = min(16, warmup_sizes[0])
                     self.query_start_loc_gpu[0] = 0
@@ -2811,20 +2914,48 @@ class Qwen4ExpSailStepRunner:
                         save_slot_ids=self._apc_save_slot_ids_gpu[:n_ple_w],
                         save_ple_tok_hist=self._apc_ple_tok_hist,
                     )
-                    qwen4_ple_dilated_conv(
-                        self.hyper_buf[:n_ple_w].zero_(),
-                        self.hc_norm_buf[:n_ple_w].zero_(),
-                        self.ple_conv_state,
-                        self.ple.conv_w,
-                        self.positions_gpu[:n_ple_w],
-                        self.req_slots_gpu[:n_ple_w],
-                        is_decode=False,
-                        num_active_rows=n_ple_w,
-                        query_start_loc=self.query_start_loc_gpu,
-                        num_seqs=1,
-                        save_conv_state=self._apc_ple_conv_state,
-                        save_slot_ids=self._apc_save_slot_ids_gpu[:n_ple_w],
-                    )
+                    for aux_ple in (False, True):
+                        qwen4_ple_dilated_conv(
+                            self.hyper_buf[:n_ple_w].zero_(),
+                            self.hc_norm_buf[:n_ple_w].zero_(),
+                            self.ple_conv_state,
+                            self.ple.conv_w,
+                            self.positions_gpu[:n_ple_w],
+                            self.req_slots_gpu[:n_ple_w],
+                            is_decode=False,
+                            num_active_rows=n_ple_w,
+                            query_start_loc=self.query_start_loc_gpu,
+                            num_seqs=1,
+                            save_conv_state=self._apc_ple_conv_state,
+                            save_slot_ids=self._apc_save_slot_ids_gpu[:n_ple_w],
+                            aux_save_conv_state=self._apc_ple_conv_state if aux_ple else None,
+                            aux_save_slot_ids=self._apc_save_slot_ids_gpu[:n_ple_w] if aux_ple else None,
+                        )
+            # Pre-compile MoE Triton align fallback (num_pairs > 65536) for BM=64 & non-16-divisible counts
+            if lin_layer is not None:
+                min_triton_rows = (65536 // self.cfg.num_experts_per_tok) + 1
+                odd_rows = min_triton_rows | 1
+                even_rows = odd_rows + 1
+                for moe_r, z_idx in (
+                    (odd_rows, self._ar_out_zero_row),
+                    (odd_rows, -1),
+                    (even_rows, -1),
+                ):
+                    if moe_r <= self.max_step_tokens:
+                        qwen4_bf16_moe_ep8_forward(
+                            self.ar_out_buf[:moe_r],
+                            lin_layer.moe.w_router_shared_gu,
+                            lin_layer.moe.w_shared_down,
+                            lin_layer.moe.w_experts_gu,
+                            lin_layer.moe.w_experts_down,
+                            expert_to_local=lin_layer.moe.expert_to_local,
+                            num_global_experts=self.cfg.num_experts,
+                            top_k=self.cfg.num_experts_per_tok,
+                            mid_buf=self.moe_mid_buf,
+                            out_buf=self.moe_out_buf,
+                            moe_ws=self.moe_ws,
+                            x_zero_row_idx=z_idx,
+                        )
                 self._apc_restore_src_gpu[0] = 0
                 self._apc_restore_dst_gpu[0] = self.dummy_slot
                 qwen4_batch_rollback_states(
@@ -3018,6 +3149,7 @@ class Qwen4ExpSailStepRunner:
                 )
 
     def _capture_decode_graphs(self) -> None:
+        self._bt_cache_valid = False
         capture_stream = torch.cuda.Stream(device=self.device)
         graph_pool = torch.cuda.graph_pool_handle()
         capture_mtp_h = self.target_multi_hidden_buf is not None
@@ -3616,6 +3748,7 @@ class Qwen4ExpSailStepRunner:
                 sl_c[num_seqs:bucket] = 1
             self.seq_lens_gpu[:bucket].copy_(self.seq_lens_cpu[:bucket], non_blocking=True)
 
+            self._bt_cache_valid = False
             active_pages = compute_qwen4_active_pages(
                 max_decode_seq_len, self.page_block_tokens, self.max_pages_per_seq
             )
@@ -3852,18 +3985,46 @@ class Qwen4ExpSailStepRunner:
                 active_pages = compute_qwen4_active_pages(
                     int(seq_lens_np.max()), self.page_block_tokens, self.max_pages_per_seq
                 )
+                cur_slots = tuple(int(s) for s in seq_slots_np)
                 bt_c = self._block_table_np[:copy_seqs, :active_pages]
-                bt_c[:num_seqs] = pt_np[seq_slots_np, :active_pages]
-                if copy_seqs > num_seqs:
-                    bt_c[num_seqs:copy_seqs] = self.dummy_kv_page
-
-                self._vg_slab.copy_to_device()
-                self.block_table_gpu[:copy_seqs, :active_pages].copy_(
-                    self.block_table_cpu[:copy_seqs, :active_pages], non_blocking=True
+                prefix_cols = self._bt_cache_pages - 1
+                reuse_bt_prefix = (
+                    self._bt_cache_valid
+                    and copy_seqs == self._bt_cache_copy_seqs
+                    and cur_slots == self._bt_cache_slots
+                    and active_pages >= self._bt_cache_pages
+                    and prefix_cols >= 1
+                    and np.array_equal(
+                        pt_np[seq_slots_np, :prefix_cols],
+                        bt_c[:num_seqs, :prefix_cols],
+                    )
                 )
+                self._vg_slab.copy_to_device()
+                if reuse_bt_prefix:
+                    bt_c[:num_seqs, prefix_cols:active_pages] = pt_np[
+                        seq_slots_np, prefix_cols:active_pages
+                    ]
+                    if copy_seqs > num_seqs:
+                        bt_c[num_seqs:copy_seqs, prefix_cols:active_pages] = self.dummy_kv_page
+                    self.block_table_gpu[:copy_seqs, prefix_cols:active_pages].copy_(
+                        self.block_table_cpu[:copy_seqs, prefix_cols:active_pages],
+                        non_blocking=True,
+                    )
+                else:
+                    bt_c[:num_seqs] = pt_np[seq_slots_np, :active_pages]
+                    if copy_seqs > num_seqs:
+                        bt_c[num_seqs:copy_seqs] = self.dummy_kv_page
+                    self.block_table_gpu[:copy_seqs, :active_pages].copy_(
+                        self.block_table_cpu[:copy_seqs, :active_pages], non_blocking=True
+                    )
+                self._bt_cache_valid = True
+                self._bt_cache_slots = cur_slots
+                self._bt_cache_copy_seqs = copy_seqs
+                self._bt_cache_pages = active_pages
                 assert active_verify_graph is not None
                 active_verify_graph.replay()
             else:
+                self._bt_cache_valid = False
                 if use_dev_tok:
                     self.slots_cpu[:num_seqs].numpy()[:] = seq_slots_np.astype(np.int64)
                     self.slots_gpu[:num_seqs].copy_(self.slots_cpu[:num_seqs], non_blocking=True)
