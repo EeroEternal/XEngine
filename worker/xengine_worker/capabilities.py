@@ -49,6 +49,8 @@ class BackendCapability:
     supports_multimodal: tuple[str, ...] = ()
     verified_evidence: str = ""
     notes: str = ""
+    #: HBM per device in GiB, used for the coarse weight-footprint check. `None` disables it.
+    hbm_gib_per_device: int | None = None
 
 
 #: Verified Model x Backend x Precision x Feature support matrix (single source of truth).
@@ -187,6 +189,7 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         model_types=("deepseek_v41",),
         runner_class="DeepSeekV41AscendStepRunner",
         hardware_target="Huawei Ascend 910C (CANN 9.0, 64GB HBM)",
+        hbm_gib_per_device=64,
         supported_precisions=("bf16", "fp8", "mxfp4"),
         supported_world_sizes=(1, 2, 4, 8, 16),
         supported_pp_sizes=(1,),
@@ -206,6 +209,7 @@ CAPABILITY_MATRIX: tuple[BackendCapability, ...] = (
         model_types=("qwen4_moe", "qwen4_moe_text", "qwen4_exp", "qwen4_exp_text"),
         runner_class="Qwen4AscendStepRunner",
         hardware_target="Huawei Ascend 910C (CANN 9.3, 64GB HBM)",
+        hbm_gib_per_device=64,
         supported_precisions=("bf16",),
         supported_world_sizes=(1, 2, 4, 8, 16),
         supported_pp_sizes=(1,),
@@ -338,6 +342,45 @@ def lookup_capability(backend: str, model_type: str) -> BackendCapability:
         f"supported on {backend!r}: {supported_for_backend}; "
         f"all verified combinations: {', '.join(all_pairs)})"
     )
+
+
+_WEIGHT_INDEX_NAMES = (
+    "model.safetensors.index.json",
+    "quant_model_weights.safetensors.index.json",
+)
+
+#: Fraction of device HBM the weights may claim before KV cache and activations.
+_WEIGHT_BUDGET_FRACTION = 0.90
+
+#: Fraction of the weight budget above which a fitting checkpoint still warns.
+_WEIGHT_ADVISORY_FRACTION = 0.90
+
+#: Precisions whose checkpoint files are already quantized, so on-disk size is HBM size.
+_PREQUANTIZED_PRECISIONS = frozenset({"int8", "int4", "w8a8", "w4a8", "fp8", "mxfp4"})
+
+
+def estimate_weight_bytes(model_dir: Path) -> int | None:
+    """Total weight bytes declared by a HF safetensors index, or `None` when unknown.
+
+    Only the index is consulted on purpose. Files outside the weight map (extra
+    embedding tables, auxiliary tensors) must not be charged to device HBM, and summing
+    every `*.safetensors` in the directory would over-count them badly.
+    """
+    for name in _WEIGHT_INDEX_NAMES:
+        path = model_dir / name
+        if not path.is_file():
+            continue
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        metadata = raw.get("metadata")
+        if not isinstance(metadata, dict):
+            continue
+        total = metadata.get("total_size")
+        if isinstance(total, int) and total > 0:
+            return total
+    return None
 
 
 def inspect_model_config(model_dir: Path) -> dict[str, Any]:
@@ -547,6 +590,31 @@ def run_startup_diagnostics(
                 f"precision={resolved_precision!r} is outside verified set {cap.supported_precisions} "
                 f"for ({cap.backend}, {resolved_model_type})"
             )
+        if cap.hbm_gib_per_device is not None and model_dir is not None:
+            weight_bytes = estimate_weight_bytes(model_dir)
+            if weight_bytes is not None:
+                weight_gib = weight_bytes / float(1 << 30)
+                per_device_gib = weight_gib / float(max(world_size, 1))
+                budget_gib = float(cap.hbm_gib_per_device) * _WEIGHT_BUDGET_FRACTION
+                if per_device_gib > budget_gib:
+                    message = (
+                        f"weights need {per_device_gib:.1f} GiB per device "
+                        f"({weight_gib:.1f} GiB / world_size={world_size}) but only "
+                        f"{budget_gib:.1f} GiB of the {cap.hbm_gib_per_device} GiB HBM "
+                        "budget is left for them before KV cache and activations"
+                    )
+                    if resolved_precision in _PREQUANTIZED_PRECISIONS:
+                        errors.append(message)
+                    else:
+                        warnings.append(
+                            message + "; online quantization may shrink the resident footprint"
+                        )
+                elif per_device_gib > budget_gib * _WEIGHT_ADVISORY_FRACTION:
+                    warnings.append(
+                        f"weights take {per_device_gib:.1f} GiB per device, "
+                        f"{per_device_gib / budget_gib * 100:.0f}% of the "
+                        f"{budget_gib:.1f} GiB HBM budget"
+                    )
         if device_capability is not None:
             if cap.backend == "sm120" and device_capability[0] < 12:
                 warnings.append(
