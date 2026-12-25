@@ -526,6 +526,19 @@ class RuntimeLoop:
                     else torch.cuda.get_device_capability(args.rank)
                 )
                 geom = self.bridge.superblock.geometry
+                device_free_bytes: int | None = None
+                device_total_bytes: int | None = None
+                with suppress(Exception):
+                    if use_ascend and hasattr(torch, "npu"):
+                        device = torch.device("npu", args.rank)
+                        device_free_bytes, device_total_bytes = torch.npu.mem_get_info(
+                            device
+                        )
+                    else:
+                        device = torch.device("cuda", args.rank)
+                        device_free_bytes, device_total_bytes = torch.cuda.mem_get_info(
+                            device
+                        )
                 diag = run_startup_diagnostics(
                     model_dir=Path(args.model_dir),
                     model_type=self.model_type,
@@ -538,6 +551,8 @@ class RuntimeLoop:
                     num_kv_pages=args.num_kv_pages,
                     max_pages_per_seq=geom.max_pages_per_seq,
                     page_block_tokens=geom.page_block_tokens,
+                    device_total_bytes=device_total_bytes,
+                    device_free_bytes=device_free_bytes,
                 )
                 if args.rank == 0:
                     print(diag.format_report(), flush=True)
