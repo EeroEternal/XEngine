@@ -248,6 +248,7 @@ struct ActiveSequence {
     generated_tokens: Vec<i32>,
     generated_top2: Vec<StepTop2Logits>,
     pending_draft_tokens: Vec<i32>,
+    ngram_index: Option<Box<LongCtxNgramIndex>>,
     /// True while contiguous DSpark context KV has been populated for every token of this sequence.
     /// Set to `false` if any prefill/decode step runs without DSpark (`is_dspark_verify == 0`),
     /// preventing stale context-KV re-entry when concurrency later drops below `max_spec_batch_size`.
@@ -387,6 +388,9 @@ impl ActiveSequence {
 
     fn refresh_draft_tokens(&mut self, neural_drafts: &[i32], config: &SpeculativeConfig) {
         self.pending_draft_tokens.clear();
+        if self.sampling.logprobs && self.sampling.top_logprobs >= 2 {
+            return;
+        }
         if config.method == SpeculativeMethod::Dspark && !self.dspark_ctx_valid {
             return;
         }
@@ -413,8 +417,12 @@ impl ActiveSequence {
                 );
             }
             SpeculativeMethod::Ngram => {
-                self.pending_draft_tokens =
-                    ngram_draft_tokens_chained(&self.prompt_tokens, &self.generated_tokens, config);
+                self.pending_draft_tokens = ngram_draft_tokens_fast(
+                    &mut self.ngram_index,
+                    &self.prompt_tokens,
+                    &self.generated_tokens,
+                    config,
+                );
             }
         }
     }
@@ -950,8 +958,16 @@ impl ServingEngine {
                 accepted_logprobs_bits: output.accepted_logprobs_bits,
                 next_draft_tokens,
                 next_draft_len,
-                runner_up_token: output.accepted_tokens[1],
-                runner_up_logprob_bits: output.accepted_logprobs_bits[1],
+                runner_up_token: if count == 1 {
+                    output.accepted_tokens[1]
+                } else {
+                    -1
+                },
+                runner_up_logprob_bits: if count == 1 {
+                    output.accepted_logprobs_bits[1]
+                } else {
+                    0
+                },
             });
         }
         Ok(())
