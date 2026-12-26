@@ -451,6 +451,9 @@ fn retire_and_reclaim_propagate_nonzero_cached_prefix_tokens() {
         last_token_time: Some(Instant::now()),
     });
 
+    let mut metrics = metrics;
+    assert!(metrics.sample(&online.active[0], 2).is_none());
+    metrics.trace_every = 1;
     let mut page_table = ShadowPageTableHandle::new(&mut shadow_pt, &mut dirty, 16, 4, 16);
     assert!(
         retire_completed_sequences(&mut page_table, None, &mut online, &metrics).expect("retire")
@@ -460,6 +463,23 @@ fn retire_and_reclaim_propagate_nonzero_cached_prefix_tokens() {
         reclaim_stopped_and_cancelled(&mut page_table, None, &mut online, &metrics)
             .expect("reclaim")
     );
+    let shapes = metrics.recent_shapes();
+    assert_eq!(shapes.len(), 2);
+    assert_eq!(
+        (
+            shapes[0].cached_len,
+            shapes[0].uncached_len,
+            shapes[0].concurrency
+        ),
+        (128, 16, 2)
+    );
+    assert_eq!(shapes[1].cached_len, 96);
+    metrics.record_shape(Some(shapes[0]), LoopFinishReason::Cancelled);
+    assert_eq!(metrics.recent_shapes().len(), 2);
+    for _ in 0..300 {
+        metrics.record_shape(Some(shapes[0]), LoopFinishReason::Length);
+    }
+    assert_eq!(metrics.recent_shapes().len(), 256);
 
     let recorded = events.lock().expect("lock");
     assert!(matches!(

@@ -266,6 +266,7 @@ fn router_with_ops(state: Arc<AppState>, include_ops: bool) -> Router {
                 "/admin/pd-role",
                 get(admin_pd_role_get).post(admin_pd_role_set),
             )
+            .route("/admin/workload", get(admin_workload))
             .route("/admin/step-stats", get(admin_step_stats))
             .with_state(state)
     } else {
@@ -287,6 +288,7 @@ fn admin_loopback_router(state: Arc<AppState>) -> Router {
             "/admin/pd-role",
             get(admin_pd_role_get).post(admin_pd_role_set),
         )
+        .route("/admin/workload", get(admin_workload))
         .route("/admin/step-stats", get(admin_step_stats))
         .with_state(state)
 }
@@ -882,6 +884,44 @@ async fn admin_pd_role_set(State(state): State<Arc<AppState>>, req: Request<Body
     }
 
     (StatusCode::OK, Json(pd_role_json(updated))).into_response()
+}
+
+async fn admin_workload(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    if let Some(response) = authorize_ops_request(&req, &state, false) {
+        return response;
+    }
+    let Some(metrics) = state.metrics().filter(|m| m.trace_interval() > 0) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    Json(workload_snapshot(
+        &state.identity,
+        metrics.trace_interval(),
+        &metrics.recent_shapes(),
+    ))
+    .into_response()
+}
+
+fn workload_snapshot(
+    identity: &RuntimeIdentity,
+    every: u64,
+    rows: &[xe_scheduler::RequestShape],
+) -> Value {
+    let samples: Vec<_> = rows
+        .iter()
+        .map(|s| {
+            json!({
+                "sequence": s.sequence, "ts_ms": s.ts_ms,
+                "cached_len": s.cached_len, "uncached_len": s.uncached_len,
+                "output_len": s.output_len, "concurrency": s.concurrency,
+                "ttft_us": s.ttft_us, "decode_us": s.decode_us,
+            })
+        })
+        .collect();
+    json!({
+        "schema": "xengine.workload.v1", "commit": identity.commit_sha(),
+        "instance": identity.instance_id(), "every": every,
+        "samples": samples,
+    })
 }
 
 async fn admin_step_stats(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {

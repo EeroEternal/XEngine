@@ -2140,6 +2140,17 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         "remote 403 must not drain"
     );
 
+    let mut traces = Request::builder()
+        .uri("/admin/workload")
+        .body(Body::empty())
+        .expect("req");
+    traces
+        .extensions_mut()
+        .insert(ConnectInfo(SocketAddr::from(([192, 0, 2, 1], 51001))));
+    assert_eq!(
+        admin_workload(State(state.clone()), traces).await.status(),
+        StatusCode::FORBIDDEN
+    );
     let mut remote_metrics_default = Request::builder()
         .method("GET")
         .uri("/metrics")
@@ -5403,4 +5414,27 @@ async fn runtime_identity_ignores_launch_cwd_git_head_and_missing_build_info() {
         Some(runtime_digest.as_str())
     );
     assert!(fallback_runtime.is_verifiable());
+}
+
+#[test]
+fn workload_snapshot_allowlists_numeric_shapes() {
+    let id = RuntimeIdentity::default_for_test();
+    let rows = [xe_scheduler::RequestShape {
+        sequence: 1,
+        ts_ms: 59001,
+        cached_len: 10,
+        uncached_len: 32769,
+        output_len: 2,
+        concurrency: 2,
+        ttft_us: 1000,
+        decode_us: 100,
+    }];
+    assert_eq!(
+        workload_snapshot(&id, 1, &rows),
+        json!({
+            "schema": "xengine.workload.v1", "commit": id.commit_sha(), "instance": id.instance_id(), "every":1,
+            "samples":[{"sequence":1,"ts_ms":59001,"cached_len":10,"uncached_len":32769,
+                "output_len":2,"concurrency":2,"ttft_us":1000,"decode_us":100}]
+        })
+    );
 }

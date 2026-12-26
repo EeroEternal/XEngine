@@ -1832,7 +1832,7 @@ mod tests;
 pub mod serve_loop;
 pub use serve_loop::{
     EngineState, EventSink, LoopEvent, LoopFinishReason, MockScript, OnlineConfig, OnlineMetrics,
-    ServeLoopHandle, StepLogprob, StepRooflineSample, StepTopLogprob, SubmitError, SubmitRequest,
-    TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS, compute_step_logprob,
+    RequestShape, ServeLoopHandle, StepLogprob, StepRooflineSample, StepTopLogprob, SubmitError,
+    SubmitRequest, TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS, compute_step_logprob,
     spawn as spawn_serve_loop, spawn_mock, spawn_with_state as spawn_serve_loop_with_state,
 };

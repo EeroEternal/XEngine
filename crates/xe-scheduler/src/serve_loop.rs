@@ -35,8 +35,8 @@ mod mock;
 
 use self::metrics::*;
 pub use self::metrics::{
-    EngineState, LoopFinishReason, OnlineMetrics, StepLogprob, StepRooflineSample, StepTopLogprob,
-    TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS, compute_step_logprob,
+    EngineState, LoopFinishReason, OnlineMetrics, RequestShape, StepLogprob, StepRooflineSample,
+    StepTopLogprob, TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS, compute_step_logprob,
 };
 pub use self::mock::{MockScript, spawn_mock};
 
@@ -441,7 +441,7 @@ pub fn spawn_with_state(
         .saturating_sub(engine.loading_area_pages());
     let cmd_capacity = (max_seqs + max_waiting).saturating_mul(2).max(32);
     let (tx, rx) = std::sync::mpsc::sync_channel::<LoopCommand>(cmd_capacity);
-    let metrics = Arc::new(OnlineMetrics::default());
+    let metrics = Arc::new(OnlineMetrics::configured());
     let pending = Arc::new(AtomicU64::new(0));
     let handle = ServeLoopHandle {
         tx: Arc::new(Mutex::new(tx)),
@@ -1005,6 +1005,7 @@ fn reclaim_stopped_and_cancelled(
     let mut changed = false;
     let mut active_changed = false;
 
+    let concurrency = online.active.len();
     let mut index = 0;
     while index < online.waiting.len() {
         let id = online.waiting[index].request_id as u64;
@@ -1064,6 +1065,7 @@ fn reclaim_stopped_and_cancelled(
         if is_stop || is_cancel || drained.is_some() {
             let cached_tokens = online.active[index].cached_prefix_tokens;
             rewind_post_eos_pages(&mut online.active[index], ledger.as_deref_mut(), page_table)?;
+            let shape = metrics.sample(&online.active[index], concurrency);
             retire_active_at(
                 index,
                 &mut online.active,
@@ -1093,6 +1095,7 @@ fn reclaim_stopped_and_cancelled(
                     cached_tokens,
                 },
             );
+            metrics.record_shape(shape, reason);
             online.meta.remove(&id);
             changed = true;
             active_changed = true;
@@ -1140,6 +1143,7 @@ fn retire_completed_sequences(
     }
 
     let mut any_retired = false;
+    let concurrency = online.active.len();
     let mut index = 0;
     while index < online.active.len() {
         let (request_id, prefill_done, generated, target, last_token, ignore_eos, cached_tokens) = {
@@ -1161,6 +1165,7 @@ fn retire_completed_sequences(
             && online.eos_tokens.contains(&(last_token as u32));
         if drained.is_some() || generated >= target || eos {
             rewind_post_eos_pages(&mut online.active[index], ledger.as_deref_mut(), page_table)?;
+            let shape = metrics.sample(&online.active[index], concurrency);
             retire_active_at(
                 index,
                 &mut online.active,
@@ -1181,6 +1186,7 @@ fn retire_completed_sequences(
                     cached_tokens,
                 },
             );
+            metrics.record_shape(shape, reason);
             online.meta.remove(&request_id);
             if reason == LoopFinishReason::Cancelled {
                 metrics.cancelled.fetch_add(1, Ordering::Relaxed);

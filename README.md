@@ -179,3 +179,18 @@ Browse the full documentation hub at **[`docs/README.md`](docs/README.md)**:
 * **Guides**: [Support Matrix](docs/guides/support-matrix.md) · [Docker Images](deploy/docker/README.md) · [Online Serving & Nebula](docs/guides/online-serving-and-nebula.md) · [Operations & Recovery](docs/guides/operations-and-recovery.md) · [Release & Licenses](docs/guides/release-and-licenses.md)
 * **Benchmarks**: [2026-12-08 Cross-HW Summary](docs/benchmarks/summary_20261208/README.md) · [Master Overview](docs/benchmarks/overview.md) · [SM120 `DSV4.1` v1.6.0](docs/benchmarks/sm120/dsv41-v160-serving.md) · [SAIL `Qwen4` MTP-3](docs/benchmarks/sail/qwen4-mtp-highconc.md) · [Ascend 910C `DSV4.1` W7/W8](docs/benchmarks/ascend/910c-dsv41-wave7-wave8.md) · [Ascend 910C `Qwen3.8`](docs/benchmarks/ascend/910c-qwen38-flash-next.md) · [Raw Ledger](docs/benchmarks/README.md)
 * **History**: [Phase 0 Plan](docs/history/phase0-sm120-plan.md) · [Phase 1 SHM Engine](docs/history/phase1-shm-engine.md) · [Phase 3 Optimization Plan](docs/history/phase3-dsv41-optimization-plan.md)
+
+### Optional request shape telemetry
+
+Set `XENGINE_TRACE_EVERY=100` on the serving process to sample every hundredth
+eligible sequence at retirement. The default is off. Only normal completions
+and stops enter the 256-entry in-memory ring. Contention may drop samples.
+`GET /admin/workload` uses the operations listener and requires loopback or
+the configured bearer token even when remote metrics are public. Disabled
+sampling returns 404. Keep operations endpoints private.
+
+`xengine.workload.v1` returns the engine commit, opaque instance identifier,
+sampling interval and numeric shapes. Concurrency is active sequences at the
+start of a retirement pass. TTFT covers permit to first token. Decode time
+covers first to last generated token. Lengths count scheduler tokens, including
+any generated stop token. These observations cannot establish kernel timings.
