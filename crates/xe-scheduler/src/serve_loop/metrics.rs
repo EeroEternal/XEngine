@@ -133,6 +133,18 @@ pub struct StepRooflineSample {
 
 pub(super) const MAX_ROOFLINE_STEP_SAMPLES: usize = 256;
 
+#[derive(Debug, Copy, Clone)]
+pub struct RequestShape {
+    pub sequence: u64,
+    pub ts_ms: u64,
+    pub cached_len: usize,
+    pub uncached_len: usize,
+    pub output_len: usize,
+    pub concurrency: usize,
+    pub ttft_us: u64,
+    pub decode_us: u64,
+}
+
 /// Lock-free runtime metrics scraped by `GET /metrics`.
 #[derive(Debug, Default)]
 pub struct OnlineMetrics {
@@ -182,10 +194,81 @@ pub struct OnlineMetrics {
     pub step_prefill_restored_tokens: AtomicU64,
     pub step_decode_tokens: AtomicU64,
     pub step_duration_micros: AtomicU64,
+    pub(super) trace_every: u64,
+    trace_count: AtomicU64,
+    shapes: Mutex<VecDeque<RequestShape>>,
     step_samples: Mutex<VecDeque<StepRooflineSample>>,
 }
 
 impl OnlineMetrics {
+    pub(super) fn configured() -> Self {
+        Self {
+            trace_every: std::env::var("XENGINE_TRACE_EVERY")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_default(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn sample(
+        &self,
+        seq: &super::ActiveSequence,
+        concurrency: usize,
+    ) -> Option<RequestShape> {
+        if self.trace_every == 0 || seq.generated_tokens.is_empty() {
+            return None;
+        }
+        let first = seq.first_token_time?;
+        let last = seq.last_token_time?;
+        let n = self.trace_count.fetch_add(1, Ordering::Relaxed);
+        if n % self.trace_every != 0 {
+            return None;
+        }
+        Some(RequestShape {
+            sequence: n / self.trace_every,
+            ts_ms: xe_kv::now_unix_ms(),
+            cached_len: seq.cached_prefix_tokens,
+            uncached_len: seq
+                .prompt_tokens
+                .len()
+                .checked_sub(seq.cached_prefix_tokens)?,
+            output_len: seq.generated_tokens.len(),
+            concurrency,
+            ttft_us: first.duration_since(seq.permit_time).as_micros() as u64,
+            decode_us: last.duration_since(first).as_micros() as u64,
+        })
+    }
+
+    pub(super) fn record_shape(&self, sample: Option<RequestShape>, reason: LoopFinishReason) {
+        if !matches!(
+            reason,
+            LoopFinishReason::Length | LoopFinishReason::StopToken
+        ) {
+            return;
+        }
+        let Some(row) = sample else {
+            return;
+        };
+        if let Ok(mut ring) = self.shapes.try_lock() {
+            if ring.len() >= 256 {
+                ring.pop_front();
+            }
+            ring.push_back(row);
+        }
+    }
+
+    pub fn recent_shapes(&self) -> Vec<RequestShape> {
+        self.shapes
+            .lock()
+            .map(|r| r.iter().copied().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn trace_interval(&self) -> u64 {
+        self.trace_every
+    }
+
     pub fn record_step_roofline(&self, sample: StepRooflineSample) {
         let dur_us = (sample.step_ms.max(0.0) * 1_000.0) as u64;
         self.step_duration_micros
