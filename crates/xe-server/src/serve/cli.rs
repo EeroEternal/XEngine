@@ -774,6 +774,12 @@ impl ServeArgs {
                 "--max-step-tokens ({max_step_tokens}) must be >= --max-seqs ({max_seqs})"
             ));
         }
+        let minimum = prefill_chunk_alignment(is_dsv41, is_hy4).min(max_model_len);
+        if max_prefill_chunk < minimum || (max_step_tokens as usize) < minimum {
+            return Err(format!(
+                "--max-prefill-chunk ({max_prefill_chunk}) and --max-step-tokens ({max_step_tokens}) must each be >= {minimum} for this model to make progress on aligned prefill chunks"
+            ));
+        }
         let gpu_memory_utilization: f64 =
             parse_map_number(&values, "--gpu-memory-utilization", 0.95_f64)?;
         if !(0.0..=1.0).contains(&gpu_memory_utilization) || gpu_memory_utilization == 0.0 {
@@ -1714,6 +1720,10 @@ impl ServeArgs {
             heartbeat_timeout: DEFAULT_HEARTBEAT_TIMEOUT,
         }
     }
+}
+
+pub(super) fn prefill_chunk_alignment(is_dsv41: bool, is_hy4: bool) -> usize {
+    if is_dsv41 || is_hy4 { 4 } else { 1 }
 }
 
 pub(super) fn is_deepseek_v41_dir(model_dir: &Path) -> bool {

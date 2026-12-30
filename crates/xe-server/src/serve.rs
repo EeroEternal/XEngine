@@ -3408,7 +3408,7 @@ fn launch_engine(
                 idle_burst_gap_us = gap.as_micros() as u64;
             }
             engine.set_prefill_scheduling_policy(args.prefill_policy);
-            engine.set_prefill_chunk_align(if is_dsv41 || is_hy4 { 4 } else { 1 });
+            engine.set_prefill_chunk_align(cli::prefill_chunk_alignment(is_dsv41, is_hy4));
             engine.set_attention_dp_width(args.attention_dp_width);
             engine.set_device_token_overlap(
                 std::env::var("XENGINE_DECODE_DEVICE_TOKENS").map_or(true, |v| v != "0"),
