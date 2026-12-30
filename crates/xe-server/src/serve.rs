@@ -3409,6 +3409,19 @@ fn launch_engine(
             }
             engine.set_prefill_scheduling_policy(args.prefill_policy);
             engine.set_prefill_chunk_align(cli::prefill_chunk_alignment(is_dsv41, is_hy4));
+            if is_ascend
+                && is_qwen4
+                && !args.enable_prefix_caching
+                && xe_scheduler::host_has_ascend_910c_npu()
+                && std::path::Path::new("/usr/local/Ascend/cann")
+                    .canonicalize()
+                    .is_ok_and(|p| p.ends_with("cann-9.3.0.P257"))
+            {
+                // The eager Qwen4 prefill enters CANN chunk GDN at 64 rows.
+                engine
+                    .set_sampling_prefill_limit(std::num::NonZeroUsize::new(63).expect("positive"));
+                eprintln!("xengine_serve Ascend 910C CANN 9.3.0.P257 sampling prefill limit=63");
+            }
             engine.set_attention_dp_width(args.attention_dp_width);
             engine.set_device_token_overlap(
                 std::env::var("XENGINE_DECODE_DEVICE_TOKENS").map_or(true, |v| v != "0"),
