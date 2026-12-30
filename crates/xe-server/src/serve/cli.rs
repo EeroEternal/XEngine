@@ -46,6 +46,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --step-timeout-secs N          Per-step timeout (default: 300)\n\
   --max-mixed-step-tokens N      Piggyback mixed-step cap (default: 3072 on deepseek_v41, 0=off)\n\
   --spec-mixed-prefill           Allow piggybacking prefill onto speculative verify steps\n\
+  --spec-greedy-only             Skip speculative verification for batches requiring sampling\n\
   --max-prefill-coalesce-wait-ms N Max wait (ms) to coalesce prefills while decodes run (default: 25)\n\
   --allreduce-blocks N           SHM AllReduce CUDA blocks (default: 8)\n\
   --allreduce-threads N          SHM AllReduce threads/block (default: 256)\n\
@@ -247,6 +248,7 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--dynamic-prefill-budget",
         "--no-dynamic-prefill-budget",
         "--spec-mixed-prefill",
+        "--spec-greedy-only",
         "--disable-vision",
         "--no-disable-vision",
         "--enable-hot-reload",
@@ -286,8 +288,8 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
             index += 1;
             continue;
         }
-        if flag == "--spec-mixed-prefill" {
-            values.insert("--spec-mixed-prefill".to_owned(), "true".to_owned());
+        if matches!(flag, "--spec-mixed-prefill" | "--spec-greedy-only") {
+            values.insert(flag.to_owned(), "true".to_owned());
             index += 1;
             continue;
         }
@@ -1084,8 +1086,13 @@ impl ServeArgs {
             } else {
                 0usize
             };
+        let greedy_only = values.contains_key("--spec-greedy-only");
+        if greedy_only && speculative_method == SpeculativeMethod::None {
+            return Err("--spec-greedy-only requires speculative decoding".to_owned());
+        }
         let allow_stochastic_verify = ((is_qwen4 && speculative_method == SpeculativeMethod::Mtp)
             || (is_dsv41 && speculative_method == SpeculativeMethod::Dspark))
+            && !greedy_only
             && !is_ascend_backend
             && !is_dcu_backend
             && !matches!(normalized_backend.as_deref(), Some("sail" | "ppu"));
