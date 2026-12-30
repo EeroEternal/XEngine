@@ -61,6 +61,11 @@ XENGINE_API_KEY="sk-your-secret-token" ./target/release/xengine serve \
   --num-speculative-tokens 5
 ```
 
+Use `--spec-greedy-only` with speculative decoding when sampled batches run faster
+without verification. Greedy batches can still use drafts. A sampled request can
+also suppress verification for greedy requests in the same batch. The flag
+preserves the client's sampling settings. Omitting it keeps the backend default.
+
 ### 4. Send a Streaming Chat Completion Request
 
 ```bash
