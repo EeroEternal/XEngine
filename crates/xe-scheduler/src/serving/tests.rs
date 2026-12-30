@@ -1528,6 +1528,35 @@ fn provenance_collects_xengine_env_overrides_and_redacts_secrets() {
 }
 
 #[test]
+fn verify_respects_runner_up_and_sampler_requirements() {
+    for allow_stochastic_verify in [false, true] {
+        let config = SpeculativeConfig {
+            method: SpeculativeMethod::Mtp,
+            num_speculative_tokens: 3,
+            allow_stochastic_verify,
+            ..SpeculativeConfig::default()
+        };
+        for temperature in [0.0, 0.7] {
+            let eligible = temperature == 0.0 || allow_stochastic_verify;
+            let mut params = SamplingParams {
+                temperature,
+                logprobs: true,
+                top_logprobs: 1,
+                ..SamplingParams::default()
+            };
+            assert_eq!(params.permits_verify(&config, false), eligible);
+            assert!(!params.permits_verify(&config, true));
+            params.top_logprobs = 2;
+            assert!(!params.permits_verify(&config, false));
+            params.logprobs = false;
+            assert_eq!(params.permits_verify(&config, false), eligible);
+            params.frequency_penalty = 0.25;
+            assert!(!params.permits_verify(&config, false));
+        }
+    }
+}
+
+#[test]
 fn sampling_params_step_seed_is_deterministic_and_suppresses_spec_drafts() {
     let greedy = SamplingParams::default();
     assert!(!greedy.is_stochastic());
@@ -1623,6 +1652,10 @@ fn sampling_params_step_seed_is_deterministic_and_suppresses_spec_drafts() {
     // `-2` device-resident draft sentinel is preserved while `-1` padding is filtered out
     seq.refresh_draft_tokens(&[-2, -2, -1], &spec);
     assert_eq!(seq.pending_draft_tokens, vec![-2, -2]);
+    seq.sampling.logprobs = true;
+    seq.sampling.top_logprobs = 2;
+    seq.refresh_draft_tokens(&[100, 101], &spec_stochastic);
+    assert!(seq.pending_draft_tokens.is_empty());
 }
 
 #[test]

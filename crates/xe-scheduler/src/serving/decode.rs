@@ -248,15 +248,18 @@ impl ServingEngine {
         let any_penalty = active.iter().any(|seq| {
             seq.prefilled_tokens == seq.prompt_tokens.len() && seq.sampling.has_penalty()
         });
-        let allow_spec_with_sampling =
-            self.speculative.allow_stochastic_verify && !any_constraint && !any_penalty;
         let all_dspark_ctx_valid = self.speculative.method != SpeculativeMethod::Dspark
             || active
                 .iter()
                 .all(|seq| seq.prefilled_tokens != seq.prompt_tokens.len() || seq.dspark_ctx_valid);
         let has_drafts = !spec_bypassed
             && all_dspark_ctx_valid
-            && (!any_sampling || allow_spec_with_sampling)
+            && active.iter().all(|seq| {
+                seq.prefilled_tokens != seq.prompt_tokens.len()
+                    || seq
+                        .sampling
+                        .permits_verify(&self.speculative, seq.constraint.is_some())
+            })
             && active.iter().any(|seq| {
                 seq.prefilled_tokens == seq.prompt_tokens.len()
                     && !seq.pending_draft_tokens.is_empty()

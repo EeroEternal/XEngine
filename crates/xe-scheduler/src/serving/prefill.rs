@@ -471,18 +471,14 @@ impl ServingEngine {
         let spec_bypassed = self
             .speculative
             .is_batch_bypassed(active.len().saturating_add(waiting_permitted.len()));
-        let non_greedy_blocks_spec = !self.speculative.allow_stochastic_verify
-            && (any_sampling
-                || any_penalty
-                || any_logit_mask
-                || staged_active_indices.iter().any(|&idx| {
-                    let s = &active[idx];
-                    s.sampling.needs_sampler() || s.sampling.has_penalty() || s.constraint.is_some()
-                }));
         let is_dspark_verify = self.speculative.method.is_neural()
             && !any_logit_mask
-            && !non_greedy_blocks_spec
-            && !spec_bypassed;
+            && !spec_bypassed
+            && staged_active_indices.iter().all(|&idx| {
+                let seq = &active[idx];
+                seq.sampling
+                    .permits_verify(&self.speculative, seq.constraint.is_some())
+            });
         if self.speculative.method == SpeculativeMethod::Dspark && !is_dspark_verify {
             for idx in staged_active_indices {
                 active[idx].dspark_ctx_valid = false;
@@ -605,13 +601,16 @@ impl ServingEngine {
         let spec_bypassed = self
             .speculative
             .is_batch_bypassed(active.len().saturating_add(waiting_permitted.len()));
-        let any_non_greedy_mix = !self.speculative.allow_stochastic_verify
-            && (active.iter().any(|s| {
-                s.sampling.needs_sampler() || s.sampling.has_penalty() || s.constraint.is_some()
-            }) || waiting_permitted.iter().any(|r| {
-                r.sampling.needs_sampler() || r.sampling.has_penalty() || r.constraint.is_some()
-            }));
-        let spec_active = self.speculative.enabled() && !spec_bypassed && !any_non_greedy_mix;
+        let spec_active = self.speculative.enabled()
+            && !spec_bypassed
+            && active.iter().all(|seq| {
+                seq.sampling
+                    .permits_verify(&self.speculative, seq.constraint.is_some())
+            })
+            && waiting_permitted.iter().all(|req| {
+                req.sampling
+                    .permits_verify(&self.speculative, req.constraint.is_some())
+            });
         let max_ctx = self
             .coordinator
             .config()
@@ -1033,7 +1032,7 @@ impl ServingEngine {
             .is_batch_bypassed(active.len().saturating_add(waiting_permitted.len()));
         let mixed_is_dspark_verify = self.speculative.method.is_neural()
             && !any_logit_mask
-            && !any_non_greedy_mix
+            && spec_active
             && !mixed_spec_bypassed;
         if self.speculative.method == SpeculativeMethod::Dspark && !mixed_is_dspark_verify {
             for seq in active.iter_mut() {

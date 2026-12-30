@@ -160,6 +160,14 @@ impl SamplingParams {
         self.is_stochastic() || self.has_penalty()
     }
 
+    // A verify result cannot carry a separate runner-up for every accepted token.
+    fn permits_verify(self, config: &SpeculativeConfig, constrained: bool) -> bool {
+        !constrained
+            && !self.has_penalty()
+            && (!self.logprobs || self.top_logprobs < 2)
+            && (!self.is_stochastic() || config.allow_stochastic_verify)
+    }
+
     /// Deterministic per-step 64-bit RNG seed for generation index `step_idx` (`0, 1, 2, ...`).
     #[inline]
     pub fn step_seed(self, step_idx: u64) -> u64 {
@@ -388,17 +396,13 @@ impl ActiveSequence {
 
     fn refresh_draft_tokens(&mut self, neural_drafts: &[i32], config: &SpeculativeConfig) {
         self.pending_draft_tokens.clear();
-        if self.sampling.logprobs && self.sampling.top_logprobs >= 2 {
+        if !self
+            .sampling
+            .permits_verify(config, self.constraint.is_some())
+        {
             return;
         }
         if config.method == SpeculativeMethod::Dspark && !self.dspark_ctx_valid {
-            return;
-        }
-        if self.sampling.needs_sampler()
-            && !(config.allow_stochastic_verify
-                && !self.sampling.has_penalty()
-                && self.constraint.is_none())
-        {
             return;
         }
         match config.method {
