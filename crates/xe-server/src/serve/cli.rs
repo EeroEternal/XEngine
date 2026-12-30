@@ -775,9 +775,10 @@ impl ServeArgs {
             ));
         }
         let minimum = prefill_chunk_alignment(is_dsv41, is_hy4).min(max_model_len);
-        if max_prefill_chunk < minimum || (max_step_tokens as usize) < minimum {
+        let per_dp_step_tokens = (max_step_tokens as usize).div_ceil(attention_dp_width);
+        if max_prefill_chunk < minimum || per_dp_step_tokens < minimum {
             return Err(format!(
-                "--max-prefill-chunk ({max_prefill_chunk}) and --max-step-tokens ({max_step_tokens}) must each be >= {minimum} for this model to make progress on aligned prefill chunks"
+                "aligned prefill chunks require --max-prefill-chunk ({max_prefill_chunk}) and the per-group step budget ({per_dp_step_tokens} tokens from --max-step-tokens {max_step_tokens} with --attention-dp-width {attention_dp_width}) to each be >= {minimum}"
             ));
         }
         let gpu_memory_utilization: f64 =

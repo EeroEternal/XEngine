@@ -788,6 +788,26 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
             }
         }
     }
+    for (width, below, boundary) in [("2", "6", "7"), ("4", "12", "13")] {
+        let parse_dp = |tokens: &str| {
+            parse(&[
+                "--model-dir",
+                dsv41_path,
+                "--world-size",
+                "4",
+                "--attention-dp-width",
+                width,
+                "--max-seqs",
+                width,
+                "--max-step-tokens",
+                tokens,
+            ])
+        };
+        let error = parse_dp(below).expect_err("three tokens per group cannot advance prefill");
+        assert!(error.contains("per-group step budget (3 tokens"), "{error}");
+        assert!(error.contains(">= 4"), "{error}");
+        parse_dp(boundary).expect("rounding up gives each group four tokens");
+    }
     parse(&["--model-dir", qwen4_path, "--max-prefill-chunk", "1"])
         .expect("Qwen4 can prefill a single token");
     let hy4_default = parse(&["--model-dir", hy4_path]).expect("hy4 default ok");
