@@ -102,6 +102,14 @@ pub fn host_has_ascend_npu() -> bool {
 }
 
 pub fn host_has_ascend_950_npu() -> bool {
+    host_has_ascend_device("0xd806")
+}
+
+pub fn host_has_ascend_910c_npu() -> bool {
+    host_has_ascend_device("0xd803")
+}
+
+fn host_has_ascend_device(device: &str) -> bool {
     let Ok(entries) = std::fs::read_dir("/sys/bus/pci/devices") else {
         return false;
     };
@@ -113,7 +121,7 @@ pub fn host_has_ascend_950_npu() -> bool {
             continue;
         }
         let device_ok = std::fs::read_to_string(dir.join("device"))
-            .is_ok_and(|d| d.trim().eq_ignore_ascii_case("0xd806"));
+            .is_ok_and(|d| d.trim().eq_ignore_ascii_case(device));
         if device_ok {
             return true;
         }

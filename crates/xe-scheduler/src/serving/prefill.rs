@@ -24,6 +24,28 @@ use super::{
 use crate::coordinator::{EngineError, Result, SpeculativeMethod};
 use crate::select_graph_bucket;
 
+pub(super) fn sampling_prefill_budget(
+    budget: usize,
+    limit: Option<std::num::NonZeroUsize>,
+    active: &[ActiveSequence],
+    waiting: &VecDeque<PendingRequest>,
+    mixed: bool,
+) -> usize {
+    let Some(limit) = limit else {
+        return budget;
+    };
+    if budget <= limit.get() {
+        return budget;
+    }
+    let eager = active.iter().any(|s| {
+        (mixed || s.prefilled_tokens < s.prompt_tokens.len())
+            && (s.sampling.needs_sampler() || s.constraint.is_some())
+    }) || waiting
+        .iter()
+        .any(|r| r.sampling.needs_sampler() || r.constraint.is_some());
+    if eager { limit.get() } else { budget }
+}
+
 impl ServingEngine {
     /// Publish and await one [`StepOpcode::EncodeMultimodal`] micro-step across all workers
     /// so every rank runs the Vision Tower (or records the mRoPE delta on APC hit) for `req_slot`
@@ -173,7 +195,13 @@ impl ServingEngine {
     ) -> Result<()> {
         let geometry = self.coordinator.config().geometry;
         let max_seqs = geometry.max_seqs as usize;
-        let raw_max_step_tokens = geometry.max_step_tokens as usize;
+        let raw_max_step_tokens = sampling_prefill_budget(
+            geometry.max_step_tokens as usize,
+            self.sampling_prefill_limit,
+            active,
+            waiting_permitted,
+            false,
+        );
         let dp_width = self.attention_dp_width.clamp(1, 4);
         let per_dp_step_tokens = if dp_width > 1 {
             raw_max_step_tokens.div_ceil(dp_width)
@@ -762,6 +790,14 @@ impl ServingEngine {
             plan.query_start_loc_mut()?[..num_seqs].copy_from_slice(&staged_qsl);
         }
 
+        // Decode rows already staged count toward the eager kernel's row limit.
+        let step_budget = sampling_prefill_budget(
+            step_budget,
+            self.sampling_prefill_limit,
+            active,
+            waiting_permitted,
+            true,
+        );
         let mut prefill_seqs_staged = 0usize;
 
         // Pass 2 (Region 2 / 0): Stage partial-prefill continuations (`first_pos > 0`).

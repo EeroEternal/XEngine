@@ -263,6 +263,38 @@ fn chunked_prefill_progresses_to_exact_prompt_end_and_samples_only_final_chunk()
 }
 
 #[test]
+fn sampling_prefill_limit_preserves_greedy_and_smaller_budgets() {
+    let now = Instant::now();
+    let mut waiting: VecDeque<_> = (0..4)
+        .map(|request_id| PendingRequest {
+            request_id,
+            prompt_tokens: vec![1; 50],
+            cache_key_tokens: None,
+            multimodal: None,
+            target_output_len: 128,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            permit_time: now,
+            submit_time: now,
+        })
+        .collect();
+    let limit = std::num::NonZeroUsize::new(63);
+    for mixed in [false, true] {
+        let budget = |rows, cap, queue: &VecDeque<_>| {
+            prefill::sampling_prefill_budget(rows, cap, &[], queue, mixed)
+        };
+        assert_eq!(budget(4096, limit, &waiting), 4096);
+        waiting[3].sampling.temperature = 0.7;
+        assert_eq!(budget(4096, None, &waiting), 4096);
+        assert_eq!(budget(4096, limit, &waiting), 63);
+        assert_eq!(budget(64, limit, &waiting), 63);
+        assert_eq!(budget(63, limit, &waiting), 63);
+        assert_eq!(budget(32, limit, &waiting), 32);
+        waiting[3].sampling.temperature = 0.0;
+    }
+}
+
+#[test]
 fn decode_sequences_force_single_prefill_interleaving() {
     let now = Instant::now();
     let waiting: VecDeque<PendingRequest> = (0..4)

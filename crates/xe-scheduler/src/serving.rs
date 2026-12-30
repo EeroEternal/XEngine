@@ -487,6 +487,7 @@ pub struct ServingEngine {
     pub(crate) idle_first_gap: Duration,
     adaptive_idle_bursts: bool,
     prefill_chunk_align: usize,
+    sampling_prefill_limit: Option<std::num::NonZeroUsize>,
     attention_dp_width: usize,
     prefill_policy: PrefillSchedulingPolicy,
     optimistic_kv_admission: bool,
@@ -634,6 +635,7 @@ impl ServingEngine {
             idle_first_gap: Duration::ZERO,
             adaptive_idle_bursts: false,
             prefill_chunk_align: 4,
+            sampling_prefill_limit: None,
             attention_dp_width,
             prefill_policy: PrefillSchedulingPolicy::default(),
             optimistic_kv_admission,
@@ -714,6 +716,7 @@ impl ServingEngine {
             idle_first_gap: Duration::ZERO,
             adaptive_idle_bursts: false,
             prefill_chunk_align: 4,
+            sampling_prefill_limit: None,
             attention_dp_width,
             prefill_policy: PrefillSchedulingPolicy::default(),
             optimistic_kv_admission: true,
@@ -933,6 +936,11 @@ impl ServingEngine {
     /// DeepSeek-V4.1 `kpool` `compress_ratio == 4`).
     pub fn set_prefill_chunk_align(&mut self, align: usize) {
         self.prefill_chunk_align = align.max(1);
+    }
+
+    /// Bound total rows of prefill steps that may need the eager sampler.
+    pub fn set_sampling_prefill_limit(&mut self, limit: std::num::NonZeroUsize) {
+        self.sampling_prefill_limit = Some(limit);
     }
 
     /// Configure Attention Data-Parallel group count (`1`, `2`, or `4`) so prefill/mixed
