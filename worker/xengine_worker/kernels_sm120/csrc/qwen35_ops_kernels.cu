@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 
 namespace cg = cooperative_groups;
 
@@ -1737,7 +1738,7 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
     __shared__ float s_k[kMaxGdnMtpTokens][128];
     __shared__ __nv_bfloat16 s_v[kMaxGdnMtpTokens][32];
     __shared__ __nv_bfloat16 s_out[kMaxGdnMtpTokens][32];
-    __shared__ float s_partial_sq[kMaxGdnMtpTokens][8];
+    __shared__ float s_partial_sq[kMaxGdnMtpTokens];
     __shared__ float s_decay[kMaxGdnMtpTokens];
     __shared__ float s_beta[kMaxGdnMtpTokens];
     __shared__ int32_t s_save[kMaxGdnMtpTokens];
@@ -1747,10 +1748,10 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
         const __nv_bfloat16* row_ptr = qkvzba + row * stride_qkvzba_row;
         const float b_val = __bfloat162float(row_ptr[1536 + v_head]);
         const float a_val = __bfloat162float(row_ptr[1540 + v_head]);
-        const float neg_a = -expf(a_log[v_head]);
+        const float neg_a = -__expf(a_log[v_head]);
         const float db = __bfloat162float(dt_bias[v_head]);
-        s_beta[tid] = 1.0f / (1.0f + expf(-b_val));
-        s_decay[tid] = expf(neg_a * softplus_f32(a_val + db));
+        s_beta[tid] = gdn_sigmoid(b_val);
+        s_decay[tid] = __expf(neg_a * gdn_softplus(a_val + db));
         s_save[tid] = (save_slot_ids != nullptr) ? save_slot_ids[row] : -1;
     }
     __syncthreads();
@@ -1780,7 +1781,7 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
     for (int t = 0; t < w_len; ++t) {
         const int64_t row = q_start + t;
         const float x_qk = __bfloat162float(qkvzba[row * stride_qkvzba_row + c_qk]);
-        const float y_qk = silu_f32(wqk0 * qk_s0 + wqk1 * qk_s1 + wqk2 * qk_s2 + wqk3 * x_qk);
+        const float y_qk = gdn_gate(wqk0 * qk_s0 + wqk1 * qk_s1 + wqk2 * qk_s2 + wqk3 * x_qk, 0);
         qk_s0 = qk_s1;
         qk_s1 = qk_s2;
         qk_s2 = x_qk;
@@ -1834,7 +1835,7 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
         for (int t = 0; t < w_len; ++t) {
             const int64_t row = q_start + t;
             const float x_v = __bfloat162float(qkvzba[row * stride_qkvzba_row + c_v]);
-            const float y_v = silu_f32(wv0 * v_s0 + wv1 * v_s1 + wv2 * v_s2 + wv3 * x_v);
+            const float y_v = gdn_gate(wv0 * v_s0 + wv1 * v_s1 + wv2 * v_s2 + wv3 * x_v, 0);
             v_s0 = v_s1;
             v_s1 = v_s2;
             v_s2 = x_v;
@@ -1872,11 +1873,11 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
             values[part] = v;
             partial[part] = warp_reduce_sum(v * v);
         }
-        const float sq = partial[0] + partial[1] + partial[2] + partial[3];
-        const float sc = rsqrtf(sq + 1.0e-6f) * (is_q_warp ? 0.08838834764831845f : 1.0f);
+        const float sq = gdn_sum4(partial);
+        const float sc = rsqrtf(sq + 1.0e-6f);
         #pragma unroll
         for (int part = 0; part < 4; ++part) {
-            vec[part * 32 + lane] = values[part] * sc;
+            vec[part * 32 + lane] = values[part] * sc * (is_q_warp ? 0.08838834764831845f : 1.0f);
         }
     }
     __syncthreads();
@@ -1921,7 +1922,7 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
             st[r].y *= decay;
             st[r].z *= decay;
             st[r].w *= decay;
-            const float kv_p = st[r].x * k4.x + st[r].y * k4.y + st[r].z * k4.z + st[r].w * k4.w;
+            const float kv_p = gdn_dot4(st[r], k4);
             const float kv_mem = warp_reduce_sum(kv_p);
             const float v_val = __bfloat162float(s_v[t][v_local_base + r]);
             const float delta = (v_val - kv_mem) * beta;
@@ -1929,10 +1930,17 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
             st[r].y += k4.y * delta;
             st[r].z += k4.z * delta;
             st[r].w += k4.w * delta;
-            const float out_p = st[r].x * q4.x + st[r].y * q4.y + st[r].z * q4.z + st[r].w * q4.w;
+            const float out_p = gdn_dot4(st[r], q4);
             const float out_v = warp_reduce_sum(out_p);
             if (lane == 0) {
                 s_out[t][v_local_base + r] = __float2bfloat16_rn(out_v);
+            }
+            // A separate decode step reloads the state at its storage precision.
+            if constexpr (std::is_same_v<StateT, __nv_bfloat16>) {
+                st[r].x = __bfloat162float(__float2bfloat16_rn(st[r].x));
+                st[r].y = __bfloat162float(__float2bfloat16_rn(st[r].y));
+                st[r].z = __bfloat162float(__float2bfloat16_rn(st[r].z));
+                st[r].w = __bfloat162float(__float2bfloat16_rn(st[r].w));
             }
         }
 
@@ -1957,15 +1965,10 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
 
     // Stage 3: Cluster-4 DSMEM partial sum-of-squares + fused Gated RMSNorm epilogue.
     for (int t = warp_id; t < w_len; t += 8) {
-        // Match prefill's four consecutive channels per lane before the warp reduction.
-        if (lane < 8) {
-            const auto* v = &s_out[t][lane * 4];
-            const float x0 = __bfloat162float(v[0]);
-            const float x1 = __bfloat162float(v[1]);
-            const float x2 = __bfloat162float(v[2]);
-            const float x3 = __bfloat162float(v[3]);
-            s_partial_sq[t][lane] = x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3;
-        }
+        // Reproduce the four warp reductions of the single-token decode head.
+        const float x = __bfloat162float(s_out[t][lane]);
+        const float sum = warp_reduce_sum(x * x);
+        if (lane == 0) s_partial_sq[t] = sum;
     }
     cluster.sync();
 
@@ -1973,14 +1976,18 @@ __global__ __cluster_dims__(1, 8, 1) __launch_bounds__(256, 2) void gdn_verify_m
     const int base_rank = (v_head & 1) * 4;
     const float w_val = norm_w[v_chunk * 32 + lane];
     for (int t = warp_id; t < w_len; t += 8) {
-        const float sq = *cluster.map_shared_rank(&s_partial_sq[t][lane % 8], base_rank + lane / 8);
-        const float inv_rms = rsqrtf(warp_reduce_sum(sq) * (1.0f / 128.0f) + eps);
+        float partial[4];
+        #pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            partial[i] = *cluster.map_shared_rank(&s_partial_sq[t], base_rank + i);
+        }
+        const float inv_rms = rsqrtf(gdn_sum4(partial) * (1.0f / 128.0f) + eps);
         const int64_t row = q_start + t;
         const float xf = __bfloat162float(s_out[t][lane]);
         const float nf = __bfloat162float(__float2bfloat16_rn(xf * inv_rms));
         const float zf = __bfloat162float(
             qkvzba[row * stride_qkvzba_row + 1024 + head_col_base + lane]);
-        const float out_f = (nf * w_val) * gate_act_f32(zf, gate_mode);
+        const float out_f = (nf * w_val) * gdn_gate(zf, gate_mode);
         gated_out[row * stride_out_row + head_col_base + lane] = __float2bfloat16_rn(out_f);
     }
     // Keep all peer CTAs alive until every CTA in the cluster finishes reading DSMEM.

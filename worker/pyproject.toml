@@ -24,7 +24,7 @@ test = [
 # (`worker/third_party/flashinfer_sm120_overlay_d0cbb476.tar.xz`).
 gpu = [
     "cuda-core>=1.0",
-    "evokernels==0.2.10",
+    "evokernels==0.2.11+gdn.4802f67d",
     "torch>=2.13.0",
     "triton>=3.6.0",
     "safetensors>=0.4.5",
