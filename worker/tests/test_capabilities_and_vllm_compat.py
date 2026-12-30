@@ -769,6 +769,12 @@ def test_inspect_model_config_detects_prequantized_formats(tmp_path: Path) -> No
         files={"quantize_config.json": json.dumps({"model_quant_type": "W4A8"})},
     )
     check(
+        "modelslim-ascend-marker",
+        {"quantization_config": {"quant_method": "ascend"}},
+        "w4a8",
+        files={"quant_model_description.json": json.dumps({"a": "W4A8_DYNAMIC"})},
+    )
+    check(
         "modelslim-index",
         {},
         "modelslim",

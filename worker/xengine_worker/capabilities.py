@@ -1224,9 +1224,11 @@ def inspect_model_config(model_dir: Path) -> dict[str, Any]:
             or quant_cfg.get("quant_algo")
             or ""
         )
-    if declared_precision and declared_precision != "quantized":
+    if declared_precision in _PREQUANTIZED_PRECISIONS or declared_precision in ("bf16", "fp16"):
         precision = declared_precision
     else:
+        # Generic framework markers such as `quant_method="ascend"` do not describe
+        # the stored scheme; ModelSlim metadata (when present) is authoritative.
         modelslim_precision = _detect_modelslim_precision(model_dir)
         if modelslim_precision is not None:
             precision = modelslim_precision
