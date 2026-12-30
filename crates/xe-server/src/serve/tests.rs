@@ -775,6 +775,41 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     )
     .expect("write hy4 config");
     let hy4_path = hy4_dir.0.to_str().expect("utf8 path");
+    for path in [dsv41_path, hy4_path] {
+        for flag in ["--max-prefill-chunk", "--max-step-tokens"] {
+            for limit in ["1", "2", "3"] {
+                let error = parse(&["--model-dir", path, "--max-seqs", "1", flag, limit])
+                    .expect_err("a non-final prefill must fit one compression group");
+                assert!(error.contains("aligned prefill chunks"), "{error}");
+            }
+            for limit in ["4", "5"] {
+                parse(&["--model-dir", path, "--max-seqs", "1", flag, limit])
+                    .expect("chunk caps may exceed alignment without being multiples of it");
+            }
+        }
+    }
+    for (width, below, boundary) in [("2", "6", "7"), ("4", "12", "13")] {
+        let parse_dp = |tokens: &str| {
+            parse(&[
+                "--model-dir",
+                dsv41_path,
+                "--world-size",
+                "4",
+                "--attention-dp-width",
+                width,
+                "--max-seqs",
+                width,
+                "--max-step-tokens",
+                tokens,
+            ])
+        };
+        let error = parse_dp(below).expect_err("three tokens per group cannot advance prefill");
+        assert!(error.contains("per-group step budget (3 tokens"), "{error}");
+        assert!(error.contains(">= 4"), "{error}");
+        parse_dp(boundary).expect("rounding up gives each group four tokens");
+    }
+    parse(&["--model-dir", qwen4_path, "--max-prefill-chunk", "1"])
+        .expect("Qwen4 can prefill a single token");
     let hy4_default = parse(&["--model-dir", hy4_path]).expect("hy4 default ok");
     assert!(!hy4_default.enable_prefix_caching);
     assert_eq!(
