@@ -105,7 +105,7 @@ impl RestoreSlot {
 /// ASCII `"XENGINE1"` in little-endian (`0x5845_4E47_494E_4531`).
 pub const XENGINE_SHM_MAGIC: u64 = 0x5845_4E47_494E_4531;
 /// Wire ABI version. Must match exactly between master and GPU workers.
-pub const XENGINE_PROTOCOL_VERSION: u32 = 8;
+pub const XENGINE_PROTOCOL_VERSION: u32 = 9;
 /// Maximum GPU workers supported per single-node shared-memory segment.
 pub const MAX_WORKERS: usize = 16;
 /// Token ID sentinel indicating the GPU worker should self-bootstrap the token
@@ -296,6 +296,7 @@ pub struct StepPlanLayout {
     pub logit_mask_row_flags_offset: usize,
     pub logit_mask_bits_offset: usize,
     pub mm_manifest_path_offset: usize,
+    pub admission_ids_offset: usize,
 }
 
 /// Geometry parameters that size the shared-memory segment.
@@ -443,7 +444,8 @@ impl StepPlanLayout {
         cursor = align_up(cursor + max_b * LOGIT_MASK_WORDS * 4, VEC_ALIGN);
 
         let mm_manifest_path_offset = cursor;
-        cursor = align_up(cursor + MM_MANIFEST_PATH_BYTES, 4096);
+        let admission_ids_offset = align_up(cursor + MM_MANIFEST_PATH_BYTES, VEC_ALIGN);
+        cursor = align_up(admission_ids_offset + max_b * 8, 4096);
 
         Self {
             total_slot_bytes: cursor,
@@ -470,6 +472,7 @@ impl StepPlanLayout {
             logit_mask_row_flags_offset,
             logit_mask_bits_offset,
             mm_manifest_path_offset,
+            admission_ids_offset,
         }
     }
 
@@ -556,6 +559,7 @@ impl StepPlanLayout {
             self.logit_mask_row_flags_offset as u64,
             self.logit_mask_bits_offset as u64,
             self.mm_manifest_path_offset as u64,
+            self.admission_ids_offset as u64,
             result_slot_stride as u64,
         ];
 
@@ -949,6 +953,7 @@ mod tests {
                     geom.max_seqs as usize * LOGIT_MASK_WORDS * 4,
                 ),
                 (layout.mm_manifest_path_offset, MM_MANIFEST_PATH_BYTES),
+                (layout.admission_ids_offset, geom.max_seqs as usize * 8),
             ];
             for window in regions.windows(2) {
                 let (prev_off, prev_len) = window[0];
@@ -992,7 +997,7 @@ mod tests {
             page_block_tokens: 128,
             spec_verify_width: 1,
         });
-        assert_eq!(dsv.layout_hash(16384), 0xd908_348f_d655_b57e);
+        assert_eq!(dsv.layout_hash(16384), 0x1dd9_a486_e5f4_d08d);
 
         let qwen_geom = ShmGeometry::from_vram_budget(VramGeometrySpec {
             world_size: 8,
@@ -1007,7 +1012,7 @@ mod tests {
         })
         .expect("qwen35 32g vram geometry");
         let qwen = StepPlanLayout::compute(qwen_geom);
-        assert_eq!(qwen.layout_hash(16384), 0xa02d_939f_d91a_b909);
+        assert_eq!(qwen.layout_hash(16384), 0xb268_0ea9_f92b_0f8e);
 
         let odd = StepPlanLayout::compute(ShmGeometry {
             world_size: 1,
@@ -1018,7 +1023,7 @@ mod tests {
             page_block_tokens: 64,
             spec_verify_width: 1,
         });
-        assert_eq!(odd.layout_hash(4096), 0xccd5_ab23_b608_2216);
+        assert_eq!(odd.layout_hash(4096), 0xfb6c_57e5_3edc_1bb7);
     }
 
     #[test]

@@ -1700,6 +1700,10 @@ class Qwen35MoeStepRunner:
             penalty_state=penalty_state,
             slots=slots_gpu,
             reset_mask=reset_gpu,
+            admission_ids=(
+                penalty_state.stage_admissions(plan, sample_slots_np)
+                if penalty_state is not None else None
+            ),
             presence_penalties=pres_gpu,
             frequency_penalties=freq_gpu,
             logit_mask_row_flags=mask_flags_gpu,

@@ -33,7 +33,7 @@ from typing import Any
 import numpy as np
 
 XENGINE_SHM_MAGIC: int = 0x5845_4E47_494E_4531
-XENGINE_PROTOCOL_VERSION: int = 8
+XENGINE_PROTOCOL_VERSION: int = 9
 SHM_SUPERBLOCK_STRUCT_BYTES: int = 128
 SHM_SUPERBLOCK_REGION_BYTES: int = 4096
 SUPERBLOCK_TOTAL_BYTES_OFFSET: int = 48
@@ -219,6 +219,7 @@ class StepPlanLayout:
     logit_mask_row_flags_offset: int
     logit_mask_bits_offset: int
     mm_manifest_path_offset: int
+    admission_ids_offset: int
 
     @classmethod
     def compute(cls, g: ShmGeometry) -> StepPlanLayout:
@@ -294,7 +295,8 @@ class StepPlanLayout:
         cursor = _align_up(cursor + max_b * LOGIT_MASK_WORDS * 4, VEC_ALIGN)
 
         mm_manifest_path_offset = cursor
-        cursor = _align_up(cursor + MM_MANIFEST_PATH_BYTES, 4096)
+        admission_ids_offset = _align_up(cursor + MM_MANIFEST_PATH_BYTES, VEC_ALIGN)
+        cursor = _align_up(admission_ids_offset + max_b * 8, 4096)
 
         return cls(
             total_slot_bytes=cursor,
@@ -321,6 +323,7 @@ class StepPlanLayout:
             logit_mask_row_flags_offset=logit_mask_row_flags_offset,
             logit_mask_bits_offset=logit_mask_bits_offset,
             mm_manifest_path_offset=mm_manifest_path_offset,
+            admission_ids_offset=admission_ids_offset,
         )
 
 
@@ -403,6 +406,7 @@ def compute_layout_hash(layout: StepPlanLayout, result_slot_stride: int) -> int:
         layout.logit_mask_row_flags_offset,
         layout.logit_mask_bits_offset,
         layout.mm_manifest_path_offset,
+        layout.admission_ids_offset,
         result_slot_stride,
     )
     for word in words:
@@ -705,6 +709,7 @@ class StepPlanView:
     def __init__(self, *, bridge: ShmBridge, base: int, layout: StepPlanLayout) -> None:
         self.bridge = bridge
         self.base = base
+        self.parity = bridge.superblock.plan_slot_offsets.index(base)
         self.layout = layout
         geom = bridge.superblock.geometry
         max_t = geom.max_step_tokens
@@ -770,6 +775,9 @@ class StepPlanView:
         self._frequency_penalties: np.ndarray | None = bridge.array(
             offset=base + layout.frequency_penalties_offset, count=max_b, dtype=f32
         )
+        self._admission_ids: np.ndarray | None = bridge.array(
+            offset=base + layout.admission_ids_offset, count=max_b, dtype=np.dtype(np.int64)
+        )
         self._penalty_reset_mask: np.ndarray | None = bridge.array(
             offset=base + layout.penalty_reset_mask_offset, count=max_b, dtype=u8
         )
@@ -802,6 +810,7 @@ class StepPlanView:
         self._rng_seeds = None
         self._presence_penalties = None
         self._frequency_penalties = None
+        self._admission_ids = None
         self._penalty_reset_mask = None
         self._logit_mask_row_flags = None
         self._logit_mask_bits = None
@@ -896,6 +905,11 @@ class StepPlanView:
     def frequency_penalties(self, num_seqs: int) -> np.ndarray:
         assert self._frequency_penalties is not None
         return self._frequency_penalties[:num_seqs]
+
+    def admission_ids(self) -> np.ndarray:
+        """Positive admission generations keyed by physical slot, zero when unstaged."""
+        assert self._admission_ids is not None
+        return self._admission_ids
 
     def penalty_reset_mask(self, num_seqs: int) -> np.ndarray:
         assert self._penalty_reset_mask is not None

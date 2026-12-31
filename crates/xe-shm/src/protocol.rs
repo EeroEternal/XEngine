@@ -458,6 +458,13 @@ impl StepPlanSlotMut<'_> {
         |g: ShmGeometry| g.max_seqs as usize * LOGIT_MASK_WORDS
     );
     plan_accessors!(
+        admission_ids,
+        admission_ids_mut,
+        admission_ids_offset,
+        i64,
+        |g: ShmGeometry| g.max_seqs as usize
+    );
+    plan_accessors!(
         mm_manifest_path,
         mm_manifest_path_mut,
         mm_manifest_path_offset,

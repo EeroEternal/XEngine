@@ -273,6 +273,13 @@ struct ActiveSequence {
     last_token_time: Option<Instant>,
 }
 
+fn stage_slot_admissions(ids: &mut [i64], active: &[ActiveSequence]) {
+    ids.fill(0);
+    for seq in active {
+        ids[seq.slot_lease.id() as usize] = seq.slot_lease.admission_id();
+    }
+}
+
 impl ActiveSequence {
     #[inline]
     fn apc_key_tokens(&self) -> &[i32] {
@@ -743,6 +750,11 @@ impl ServingEngine {
     /// Acquire a double-buffer `(slot, generation)` fence in [`XeLedger`], bind all active
     /// sequences' private/shared KV pages to it, and publish `step_id` to workers.
     fn publish_step_fenced(&mut self, step_id: u64, active: &[ActiveSequence]) -> Result<()> {
+        {
+            // Mixed steps can reorder sample rows independently of physical request slots.
+            let mut plan = self.coordinator.plan_slot_mut(step_id)?;
+            stage_slot_admissions(plan.admission_ids_mut()?, active);
+        }
         let token = self.ledger.acquire_slot().map_err(ledger_err)?;
         let slot_idx = (step_id & 1) as usize;
         bind_step_pages_fenced(

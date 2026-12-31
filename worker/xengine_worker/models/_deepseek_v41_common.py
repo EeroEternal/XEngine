@@ -441,6 +441,10 @@ def stage_and_sample_stochastic_logits(
         penalty_state=active_penalty_state,
         slots=slots_t,
         reset_mask=reset_t,
+        admission_ids=(
+            active_penalty_state.stage_admissions(plan, sample_slots_np)
+            if active_penalty_state is not None else None
+        ),
         presence_penalties=pres_t,
         frequency_penalties=freq_t,
         logit_mask_row_flags=mask_flags_t,

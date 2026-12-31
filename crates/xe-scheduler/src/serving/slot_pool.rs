@@ -15,6 +15,7 @@ pub(super) struct SlotPoolInner {
     free_by_mod4: [Vec<u32>; 4],
     active_by_mod4: [usize; 4],
     available: usize,
+    last_admission: i64,
     capacity: usize,
 }
 
@@ -35,6 +36,7 @@ impl SlotPool {
                 free_by_mod4,
                 active_by_mod4: [0; 4],
                 available: max_seqs as usize,
+                last_admission: 0,
                 capacity: max_seqs as usize,
             })),
         }
@@ -96,12 +98,15 @@ impl SlotPool {
             }
         }
         let (_, _, _, best_r) = best?;
+        let admission_id = guard.last_admission.checked_add(1)?;
         let slot = guard.free_by_mod4[best_r].pop()?;
+        guard.last_admission = admission_id;
         guard.active_by_mod4[best_r] += 1;
         guard.available = guard.available.saturating_sub(1);
         Some(SlotLease {
             pool: Arc::clone(&self.inner),
             slot: Some(slot),
+            admission_id,
         })
     }
 }
@@ -110,9 +115,14 @@ impl SlotPool {
 pub struct SlotLease {
     pool: Arc<Mutex<SlotPoolInner>>,
     slot: Option<u32>,
+    admission_id: i64,
 }
 
 impl SlotLease {
+    pub fn admission_id(&self) -> i64 {
+        self.admission_id
+    }
+
     pub fn id(&self) -> u32 {
         self.slot.unwrap_or(0)
     }
@@ -308,4 +318,19 @@ pub(super) fn sync_dirty_page_table_rows(
         dirty_pt_slots,
     );
     Ok(())
+}
+
+#[test]
+fn admission_generations_survive_slot_reuse_and_fail_closed_at_exhaustion() {
+    let pool = SlotPool::new(1);
+    let first = pool.allocate().expect("first");
+    assert_eq!(first.admission_id(), 1);
+    drop(first);
+    let next = pool.clone().allocate().expect("reuse");
+    assert_eq!(next.id(), 0);
+    assert_eq!(next.admission_id(), 2);
+    drop(next);
+    pool.inner.lock().expect("lock").last_admission = i64::MAX;
+    assert!(pool.allocate().is_none());
+    assert_eq!(pool.available(), 1);
 }
