@@ -1296,6 +1296,8 @@ pub struct SpeculativeConfig {
     /// Allow exact lossless stochastic speculative verification (`temperature > 0`) when no
     /// presence/frequency penalties or grammar constraints are active.
     pub allow_stochastic_verify: bool,
+    /// Keep greedy MTP on its verification path for a final single target row.
+    pub verify_greedy_tail: bool,
     /// Opt-in graph-bucket step-function adaptive draft width policy.
     pub adaptive: AdaptiveDraftPolicy,
 }
@@ -1311,6 +1313,7 @@ impl Default for SpeculativeConfig {
             high_batch_threshold: 0,
             high_batch_num_tokens: 0,
             allow_stochastic_verify: false,
+            verify_greedy_tail: false,
             adaptive: AdaptiveDraftPolicy::default(),
         }
     }
