@@ -1545,7 +1545,7 @@ def _all_causal_slots_kernel(
     width: tl.constexpr, stride: tl.constexpr, ratio: tl.constexpr,
     per_page: tl.constexpr, base: tl.constexpr, count: tl.constexpr, BLOCK: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     seq = tl.load(row_seq + row).to(tl.int64)
     end = (tl.load(positions + row) + 1) // ratio
     c = tl.arange(0, BLOCK)

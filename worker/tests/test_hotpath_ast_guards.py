@@ -1574,3 +1574,61 @@ def test_tree_gdn_state_indices_widen_before_stride_arithmetic() -> None:
     ):
         altered = source.replace(f"{expr}.to(tl.int64)", expr)
         assert len(_narrow_tree_state_indices(altered)) == expected
+
+
+def _offset_origin(expr: ast.AST, narrow: set[str]) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id in narrow
+    if isinstance(expr, ast.Call):
+        if _attr_chain(expr.func) == "tl.program_id":
+            return True
+        if _attr_chain(expr.func) == "tl.load":
+            return bool(expr.args and re.search("page|slot|block", ast.unparse(expr.args[0]), re.I))
+        if isinstance(expr.func, ast.Attribute) and expr.func.attr == "to":
+            return not (expr.args and _attr_chain(expr.args[0]) == "tl.int64") and _offset_origin(expr.func.value, narrow)
+    if isinstance(expr, ast.BinOp):
+        return _offset_origin(expr.left, narrow) or _offset_origin(expr.right, narrow)
+    return False
+
+def _narrow_stride_products(source: str) -> list[str]:
+    violations = []
+    for fn in ast.walk(ast.parse(source)):
+        if not isinstance(fn, ast.FunctionDef) or not any(
+            _attr_chain(dec.func if isinstance(dec, ast.Call) else dec) == "triton.jit"
+            for dec in fn.decorator_list
+        ):
+            continue
+        narrow: set[str] = set()
+
+        for node in sorted(ast.walk(fn), key=lambda n: getattr(n, "lineno", 0)):
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name):
+                name = node.targets[0].id
+                if _offset_origin(node.value, narrow):
+                    narrow.add(name)
+                else:
+                    narrow.discard(name)
+            if not isinstance(node, ast.BinOp) or not isinstance(node.op, ast.Mult):
+                continue
+            for index, stride in ((node.left, node.right), (node.right, node.left)):
+                if isinstance(stride, ast.Name) and "stride" in stride.id.lower() and _offset_origin(index, narrow):
+                    violations.append(f"{fn.name}:{node.lineno}:{ast.unparse(node)}")
+    return violations
+
+
+def test_triton_backends_widen_before_stride_multiply():
+    violations = []
+    for backend in ("sm120", "sail", "dcu"):
+        paths = list((WORKER_PKG / f"kernels_{backend}").rglob("*.py"))
+        assert paths
+        for path in paths:
+            if "triton.jit" in (source := path.read_text()):
+                violations.extend(f"{path.name}:{v}" for v in _narrow_stride_products(source))
+    assert not violations, (
+        f"[XEngine-Offset-02] narrow stride products {violations} "
+        "| signed 32-bit indices wrap before pointer addition "
+        "| Fix: widen program IDs and loaded page, slot or block indices to tl.int64 before multiplying"
+    )
+    for expr in ("tl.program_id(0)", "tl.load(pages)", "tl.load(slot_ptr)", "tl.load(block_table)"):
+        code = f"@triton.jit\ndef test():\n    i = {expr}\n    off = stride_b * i"
+        assert _narrow_stride_products(code)
+        assert not _narrow_stride_products(code.replace(expr, expr + ".to(tl.int64)"))
