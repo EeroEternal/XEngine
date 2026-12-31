@@ -104,9 +104,65 @@ class PrivateCudaCaptureStream:
         self._owner = None
 
 
+@dataclass(frozen=True)
+class TensorLayoutSnapshot:
+    pointer: int
+    shape: tuple[int, ...]
+    stride: tuple[int, ...]
+    dtype: str
+    device: str
+
+    @classmethod
+    def read(cls, tensor: Any) -> TensorLayoutSnapshot:
+        return cls(
+            tensor.data_ptr(), tuple(tensor.shape), tuple(tensor.stride()),
+            str(tensor.dtype), str(tensor.device),
+        )
+
+
+class GraphPointerGuard:
+    """Retain only metadata so an old allocation cannot mask rebinding."""
+
+    def __init__(self, owner: Any) -> None:
+        self.owner = owner
+        self.snapshots: dict[str, dict[str, TensorLayoutSnapshot]] = {}
+
+    def _read(self, stage: str, name: str) -> TensorLayoutSnapshot:
+        try:
+            return TensorLayoutSnapshot.read(getattr(self.owner, name))
+        except (AttributeError, TypeError, RuntimeError) as exc:
+            raise self._error(stage, name) from exc
+
+    @staticmethod
+    def _error(stage: str, name: str) -> RuntimeError:
+        return RuntimeError(
+            f"[XEngine-Graph-01] {stage}.{name} missing or layout changed "
+            "| graph replay requires stable tensor addresses and layouts "
+            "| Fix: update the buffer in place or recapture the graph"
+        )
+
+    def snapshot(self, stage: str, names: Sequence[str]) -> None:
+        self.snapshots[stage] = {name: self._read(stage, name) for name in names}
+
+    def snapshot_runner(self) -> None:
+        names = [
+            name for name, value in vars(self.owner).items()
+            if callable(getattr(value, "data_ptr", None)) and callable(getattr(value, "stride", None))
+        ]
+        self.snapshot("runner", names)
+
+    def verify(self, stage: str | None = None) -> None:
+        for key, snapshots in self.snapshots.items():
+            if stage is None or key == stage:
+                for name, expected in snapshots.items():
+                    if self._read(key, name) != expected:
+                        raise self._error(key, name)
+
+
 @dataclass
 class _RegisteredStage:
     name: str
+    guarded_buffers: tuple[str, ...]
     caches: tuple[Any, ...]
     on_clear: Callable[[], None] | None
     is_active: Callable[[], bool] | None
@@ -130,6 +186,8 @@ class GraphLifecycleRegistry:
 
     def __init__(self, *, owner: Any | None = None) -> None:
         self._owner = owner
+        config = getattr(owner, "runtime_config", None)
+        self._guard = GraphPointerGuard(owner) if getattr(config, "graph_ptr_guard", False) else None
         self._stages: list[_RegisteredStage] = []
         self._auxiliary: list[_RegisteredAuxiliary] = []
 
@@ -151,16 +209,32 @@ class GraphLifecycleRegistry:
         *,
         on_clear: Callable[[], None] | None = None,
         is_active: Callable[[], bool] | None = None,
+        guarded_buffers: Sequence[str] = (),
     ) -> None:
         """Register a named graph stage (e.g. ``'decode'``, ``'verify'``, ``'mtp'``)."""
         self._stages.append(
             _RegisteredStage(
                 name=name,
+                guarded_buffers=tuple(guarded_buffers),
                 caches=tuple(caches),
                 on_clear=on_clear,
                 is_active=is_active,
             )
         )
+
+    def snapshot_stage_buffers(self, name: str | None = None) -> None:
+        if self._guard is None:
+            return
+        if name is None and not any(stage.guarded_buffers for stage in self._stages):
+            self._guard.snapshot_runner()
+            return
+        for stage in self._stages:
+            if name is None or name == stage.name:
+                self._guard.snapshot(stage.name, stage.guarded_buffers)
+
+    def verify_stage_buffers(self, name: str | None = None) -> None:
+        if self._guard is not None:
+            self._guard.verify(name)
 
     def register_auxiliary(
         self,
@@ -180,6 +254,8 @@ class GraphLifecycleRegistry:
         """
         cleared = 0
         errors: list[Exception] = []
+        if self._guard is not None:
+            self._guard.snapshots.clear()
 
         def _clear_entry(entry: Any) -> None:
             nonlocal cleared
@@ -277,8 +353,10 @@ class GraphLifecycleRegistry:
                 if pre_capture_fn is not None:
                     pre_capture_fn()
                 capture_fn()
+                self.snapshot_stage_buffers()
             if post_barrier_fn is not None:
                 post_barrier_fn()
+            self.verify_stage_buffers()
         except BaseException:
             self.clear_all(suppress_errors=True)
             gc.collect()

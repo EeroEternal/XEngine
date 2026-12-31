@@ -427,3 +427,83 @@ def test_sm120_private_capture_stream_wait_and_mtp_cleanup_ast_ratchet() -> None
         "why: stale batched MTP tail graphs survive clear_all/recapture failure/close | "
         "Fix: clear `self.mtp_batch_tail_graphs` inside `clear_graphs()` and `close()`."
     )
+
+
+class _Tensor:
+    shape = (2, 2)
+    dtype = "float32"
+    device = "cuda:0"
+    layout = (2, 1)
+
+    def __init__(self, ptr):
+        self.ptr = ptr
+
+    def data_ptr(self):
+        return self.ptr
+
+    def stride(self):
+        return self.layout
+
+
+def test_graph_guard_disabled_never_reads_buffers():
+    class Owner:
+        @property
+        def buf(self):
+            raise AssertionError("disabled guard touched tensor")
+
+    registry = GraphLifecycleRegistry(owner=Owner())
+    registry.register_stage("decode", guarded_buffers=("buf",))
+    registry.snapshot_stage_buffers()
+    registry.verify_stage_buffers()
+
+
+def test_graph_guard_rebind_stride_clear_and_recapture():
+    from types import SimpleNamespace
+
+    runner = SimpleNamespace(runtime_config=SimpleNamespace(graph_ptr_guard=True), buf=_Tensor(1))
+    reg = GraphLifecycleRegistry(owner=runner)
+    cache = {}
+    reg.register_stage("decode", [cache], guarded_buffers=("buf",))
+    reg.snapshot_stage_buffers("decode")
+    runner.buf = _Tensor(2)
+    with pytest.raises(RuntimeError, match="XEngine-Graph-01.*decode.buf"):
+        reg.verify_stage_buffers()
+    reg.clear_all()
+    reg.verify_stage_buffers()
+
+    def capture():
+        cache[1] = True
+        runner.buf = _Tensor(3)
+
+    reg.recapture(sync_fn=lambda: None, empty_cache_fn=lambda: None, capture_fn=capture)
+    reg.verify_stage_buffers()
+    runner.buf.layout = (1, 2)
+    with pytest.raises(RuntimeError, match="XEngine-Graph-01"):
+        reg.verify_stage_buffers("decode")
+    with pytest.raises(RuntimeError, match="XEngine-Graph-01"):
+        reg.recapture(
+            sync_fn=lambda: None,
+            empty_cache_fn=lambda: None,
+            capture_fn=capture,
+            post_barrier_fn=lambda: setattr(runner, "buf", _Tensor(4)),
+        )
+    assert not cache
+    reg.verify_stage_buffers()
+
+
+def test_graph_guard_hot_reload_blocks_replaced_runner_tensor(monkeypatch):
+    from types import SimpleNamespace
+
+    from xengine_worker.hot_reload import HotReloadManager
+
+    runner = SimpleNamespace(runtime_config=SimpleNamespace(graph_ptr_guard=True), buf=_Tensor(1))
+    manager = HotReloadManager()
+    monkeypatch.setattr(manager, "_rebind_module", lambda *a, **kw: setattr(runner, "buf", _Tensor(2)))
+    result = manager.handle_command(
+        {"action": "apply", "modules": [{"module_name": "xengine_worker._test_hr_guard", "new_source": ""}],
+         "recapture_graphs": False},
+        runner=runner,
+    )
+    assert not result["ok"]
+    assert result["dirty"]
+    assert "XEngine-Graph-01" in result["error"]

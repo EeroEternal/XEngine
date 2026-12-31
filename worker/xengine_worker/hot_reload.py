@@ -805,14 +805,28 @@ class HotReloadManager:
         # Phase 1: Rebind Python symbols across all ranks BEFORE touching static graphs so a
         # rebind error on one rank never deadlocks sibling ranks inside collective graph capture.
         try:
-            for entry in modules_payload:
-                self._rebind_module(
-                    entry,
-                    wrap_counters=wrap_counters,
-                    restorers=restorers,
-                    counted_bindings=counted_bindings,
-                    rebound_symbols=rebound_symbols,
-                )
+            guard = None
+            if getattr(getattr(runner, "runtime_config", None), "graph_ptr_guard", False):
+                from xengine_worker.graph_lifecycle import GraphPointerGuard
+
+                guard = GraphPointerGuard(runner)
+                guard.snapshot_runner()
+            try:
+                for entry in modules_payload:
+                    self._rebind_module(
+                        entry,
+                        wrap_counters=wrap_counters,
+                        restorers=restorers,
+                        counted_bindings=counted_bindings,
+                        rebound_symbols=rebound_symbols,
+                    )
+            finally:
+                if guard is not None:
+                    try:
+                        guard.verify()
+                    except RuntimeError:
+                        self._dirty = True
+                        raise
         except ColdReloadRequiredError as exc:
             cold_required = True
             rebind_ok = False
