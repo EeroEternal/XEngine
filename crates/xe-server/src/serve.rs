@@ -144,6 +144,7 @@ struct AppState {
     shutdown_requested: Arc<AtomicBool>,
     api_key: Option<SecretToken>,
     enable_hot_reload: bool,
+    enable_sleep_mode: bool,
     allow_remote_metrics: bool,
     tokenizer: Tokenizer,
     served_model_name: String,
@@ -231,6 +232,7 @@ fn unavailable_code(state: EngineState) -> &'static str {
         EngineState::Starting | EngineState::Ready => "engine_starting",
         EngineState::Draining => "engine_draining",
         EngineState::Faulted => "engine_faulted",
+        EngineState::Sleeping => "engine_sleeping",
     }
 }
 
@@ -268,6 +270,8 @@ fn router_with_ops(state: Arc<AppState>, include_ops: bool) -> Router {
         base.route("/metrics", get(metrics))
             .route("/admin/drain", post(admin_drain))
             .route("/admin/hot-reload", post(admin_hot_reload))
+            .route("/admin/sleep", get(admin_sleep_status).post(admin_sleep))
+            .route("/admin/wake", post(admin_wake))
             .route("/admin/kv/retention", post(admin_kv_retention))
             .route(
                 "/admin/pd-role",
@@ -291,6 +295,8 @@ fn admin_loopback_router(state: Arc<AppState>) -> Router {
         .route("/metrics", get(metrics))
         .route("/admin/drain", post(admin_drain))
         .route("/admin/hot-reload", post(admin_hot_reload))
+        .route("/admin/sleep", get(admin_sleep_status).post(admin_sleep))
+        .route("/admin/wake", post(admin_wake))
         .route("/admin/kv/retention", post(admin_kv_retention))
         .route(
             "/admin/pd-role",
@@ -353,7 +359,10 @@ async fn health(State(state): State<Arc<AppState>>) -> Response {
         EngineState::Draining if state.handle().is_some() => {
             (StatusCode::OK, Json(json!({"status": "draining"}))).into_response()
         }
-        EngineState::Starting | EngineState::Draining => (
+        EngineState::Sleeping if state.handle().is_some() => {
+            (StatusCode::OK, Json(json!({"status": "sleeping"}))).into_response()
+        }
+        EngineState::Starting | EngineState::Draining | EngineState::Sleeping => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"status": "starting"})),
         )
@@ -539,6 +548,11 @@ async fn ready(State(state): State<Arc<AppState>>) -> Response {
         EngineState::Faulted => (
             StatusCode::SERVICE_UNAVAILABLE,
             Json(json!({"status": "faulted"})),
+        )
+            .into_response(),
+        EngineState::Sleeping => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "sleeping"})),
         )
             .into_response(),
     }
@@ -774,6 +788,186 @@ async fn admin_hot_reload(State(state): State<Arc<AppState>>, req: Request<Body>
             "server_error",
             "missing_status",
             &format!("worker did not produce hot-reload status file: {err}"),
+        ),
+    }
+}
+
+async fn parse_sleep_level(req: Request<Body>) -> std::result::Result<u32, Box<Response>> {
+    let body = match axum::body::to_bytes(req.into_body(), 64 * 1024).await {
+        Ok(b) => b,
+        Err(err) => {
+            return Err(Box::new(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_body",
+                &format!("failed to read sleep/wake body: {err}"),
+            )));
+        }
+    };
+    if body.is_empty() || body.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(1);
+    }
+    let payload: Value = match serde_json::from_slice(&body) {
+        Ok(v) => v,
+        Err(err) => {
+            return Err(Box::new(error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_json",
+                &format!("invalid sleep/wake JSON: {err}"),
+            )));
+        }
+    };
+    let Some(obj) = payload.as_object() else {
+        return Err(Box::new(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_json",
+            "sleep/wake request body must be a JSON object",
+        )));
+    };
+    let Some(raw_level) = obj.get("level") else {
+        return Ok(1);
+    };
+    match raw_level.as_u64() {
+        Some(1) => Ok(1),
+        Some(2) => Ok(2),
+        _ => Err(Box::new(error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "invalid_level",
+            "sleep/wake level must be integer 1 or 2",
+        ))),
+    }
+}
+
+async fn admin_sleep_status(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    if let Some(response) = authorize_ops_request(&req, &state, true) {
+        return response;
+    }
+    let phase = state.phase();
+    let phase_str = match phase {
+        EngineState::Starting => "starting",
+        EngineState::Ready => "ready",
+        EngineState::Draining => "draining",
+        EngineState::Faulted => "faulted",
+        EngineState::Sleeping => "sleeping",
+    };
+    (
+        StatusCode::OK,
+        Json(json!({
+            "enabled": state.enable_sleep_mode,
+            "sleeping": phase == EngineState::Sleeping,
+            "phase": phase_str,
+        })),
+    )
+        .into_response()
+}
+
+async fn admin_sleep(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    if let Some(response) = authorize_ops_request(&req, &state, false) {
+        return response;
+    }
+    if !state.enable_sleep_mode {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "sleep_mode_disabled",
+            "POST /admin/sleep requires --enable-sleep-mode (or XENGINE_ENABLE_SLEEP_MODE=1)",
+        );
+    }
+    let phase = state.phase();
+    if !matches!(phase, EngineState::Ready | EngineState::Sleeping) {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            unavailable_code(phase),
+            "xengine replica is not ready to sleep",
+        );
+    }
+    let Some(handle) = state.handle() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "engine_starting",
+            "xengine replica is not ready to sleep",
+        );
+    };
+    let level = match parse_sleep_level(req).await {
+        Ok(lvl) => lvl,
+        Err(resp) => return *resp,
+    };
+    match tokio::task::spawn_blocking(move || handle.sleep(level)).await {
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            Json(json!({"status": "sleeping", "level": level})),
+        )
+            .into_response(),
+        Ok(Err(err)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "sleep_failed",
+            &err,
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "sleep_join_failed",
+            &format!("sleep task failed: {err}"),
+        ),
+    }
+}
+
+async fn admin_wake(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
+    if let Some(response) = authorize_ops_request(&req, &state, false) {
+        return response;
+    }
+    if !state.enable_sleep_mode {
+        return error_response(
+            StatusCode::FORBIDDEN,
+            "permission_error",
+            "sleep_mode_disabled",
+            "POST /admin/wake requires --enable-sleep-mode (or XENGINE_ENABLE_SLEEP_MODE=1)",
+        );
+    }
+    let phase = state.phase();
+    if !matches!(phase, EngineState::Ready | EngineState::Sleeping) {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            unavailable_code(phase),
+            "xengine replica is not ready to wake",
+        );
+    }
+    let Some(handle) = state.handle() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "engine_starting",
+            "xengine replica is not ready to wake",
+        );
+    };
+    let level = match parse_sleep_level(req).await {
+        Ok(lvl) => lvl,
+        Err(resp) => return *resp,
+    };
+    match tokio::task::spawn_blocking(move || handle.wake(level)).await {
+        Ok(Ok(())) => (
+            StatusCode::OK,
+            Json(json!({"status": "ready", "level": level})),
+        )
+            .into_response(),
+        Ok(Err(err)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "wake_failed",
+            &err,
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "wake_join_failed",
+            &format!("wake task failed: {err}"),
         ),
     }
 }
@@ -3079,6 +3273,7 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: args.api_key.clone(),
         enable_hot_reload: args.enable_hot_reload,
+        enable_sleep_mode: args.enable_sleep_mode,
         allow_remote_metrics: args.allow_remote_metrics,
         tokenizer,
         served_model_name: args.served_model_name.clone(),

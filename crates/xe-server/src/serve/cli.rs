@@ -12,6 +12,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --api-key TOKEN                Optional Bearer token for /v1/*, /admin/* & /metrics (or XENGINE_API_KEY)\n\
   --admin-port PORT              Optional loopback-only port (127.0.0.1:PORT) for /admin/* & /metrics\n\
   --enable-hot-reload            Enable POST /admin/hot-reload weight-resident worker code reload (default: disabled)\n\
+  --enable-sleep-mode            Enable POST /admin/sleep and /admin/wake VMM memory saver endpoints (default: disabled)\n\
   --allow-remote-metrics         Allow unauthenticated non-loopback GET /metrics (default: enabled)\n\
   --no-allow-remote-metrics      Restrict unauthenticated GET /metrics to loopback (or XENGINE_ALLOW_REMOTE_METRICS=0)\n\
   --world-size N                 GPU TP workers, 1..=16 (default: 8)\n\
@@ -106,6 +107,7 @@ pub struct ServeArgs {
     pub api_key: Option<SecretToken>,
     pub admin_port: Option<u16>,
     pub enable_hot_reload: bool,
+    pub enable_sleep_mode: bool,
     pub allow_remote_metrics: bool,
     pub world_size: u32,
     pub attention_dp_width: usize,
@@ -255,6 +257,8 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--no-disable-vision",
         "--enable-hot-reload",
         "--no-enable-hot-reload",
+        "--enable-sleep-mode",
+        "--no-enable-sleep-mode",
     ];
     let mut values = BTreeMap::new();
     let mut index = 0;
@@ -312,6 +316,16 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         }
         if flag == "--no-enable-hot-reload" {
             values.insert("--enable-hot-reload".to_owned(), "false".to_owned());
+            index += 1;
+            continue;
+        }
+        if flag == "--enable-sleep-mode" {
+            values.insert("--enable-sleep-mode".to_owned(), "true".to_owned());
+            index += 1;
+            continue;
+        }
+        if flag == "--no-enable-sleep-mode" {
+            values.insert("--enable-sleep-mode".to_owned(), "false".to_owned());
             index += 1;
             continue;
         }
@@ -1302,6 +1316,19 @@ impl ServeArgs {
                     )
                 }),
         };
+        let enable_sleep_mode = match values.get("--enable-sleep-mode").map(String::as_str) {
+            Some("true") => true,
+            Some("false") => false,
+            _ => std::env::var("XENGINE_ENABLE_SLEEP_MODE")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .is_some_and(|v| {
+                    !matches!(
+                        v.trim(),
+                        "0" | "false" | "FALSE" | "no" | "NO" | "off" | "OFF"
+                    )
+                }),
+        };
         let allow_remote_metrics = match values.get("--allow-remote-metrics").map(String::as_str) {
             Some("true") => true,
             Some("false") => false,
@@ -1454,6 +1481,7 @@ impl ServeArgs {
             api_key,
             admin_port,
             enable_hot_reload,
+            enable_sleep_mode,
             allow_remote_metrics,
             world_size,
             attention_dp_width,

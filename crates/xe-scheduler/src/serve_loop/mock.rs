@@ -101,6 +101,13 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
             let mut next_id = 1u64;
             let mut draining = false;
             let mut shutting_down = false;
+            let mut sleeping = false;
+            let mut pending_sleeps: VecDeque<
+                std::sync::mpsc::SyncSender<std::result::Result<(), String>>,
+            > = VecDeque::new();
+            let mut pending_wakes: VecDeque<
+                std::sync::mpsc::SyncSender<std::result::Result<(), String>>,
+            > = VecDeque::new();
 
             loop {
                 loop {
@@ -108,8 +115,15 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                         Ok(LoopCommand::Submit(request, reply)) => {
                             let cur_state =
                                 EngineState::from_u8(mock_state.load(Ordering::Acquire));
-                            if draining || shutting_down || cur_state != EngineState::Ready {
-                                let unavailable = if cur_state == EngineState::Ready {
+                            if draining
+                                || shutting_down
+                                || sleeping
+                                || !pending_sleeps.is_empty()
+                                || cur_state != EngineState::Ready
+                            {
+                                let unavailable = if sleeping || !pending_sleeps.is_empty() {
+                                    EngineState::Sleeping
+                                } else if cur_state == EngineState::Ready {
                                     EngineState::Draining
                                 } else {
                                     cur_state
@@ -179,8 +193,28 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                         }) => {
                             if draining || shutting_down {
                                 let _ = reply.send(Err("mock engine is draining".to_owned()));
+                            } else if sleeping {
+                                let _ = reply.send(Err("mock engine is sleeping".to_owned()));
                             } else {
                                 let _ = reply.send(Ok(()));
+                            }
+                        }
+                        Ok(LoopCommand::Sleep { level: _, reply }) => {
+                            if draining || shutting_down {
+                                let _ = reply.send(Err("mock engine is draining".to_owned()));
+                            } else if sleeping && pending_wakes.is_empty() {
+                                let _ = reply.send(Ok(()));
+                            } else {
+                                pending_sleeps.push_back(reply);
+                            }
+                        }
+                        Ok(LoopCommand::Wake { level: _, reply }) => {
+                            if draining || shutting_down {
+                                let _ = reply.send(Err("mock engine is draining".to_owned()));
+                            } else if !sleeping && pending_sleeps.is_empty() {
+                                let _ = reply.send(Ok(()));
+                            } else {
+                                pending_wakes.push_back(reply);
                             }
                         }
                         Ok(LoopCommand::Shutdown) => {
@@ -198,11 +232,32 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                 }
 
                 if shutting_down {
+                    while let Some(reply) = pending_sleeps.pop_front() {
+                        let _ = reply.send(Err("mock engine shutting down".to_owned()));
+                    }
+                    while let Some(reply) = pending_wakes.pop_front() {
+                        let _ = reply.send(Err("mock engine shutting down".to_owned()));
+                    }
                     for (id, ..) in &waiting {
                         cancelled.insert(*id);
                     }
                     for seq in &active {
                         cancelled.insert(seq.id);
+                    }
+                }
+
+                if !pending_sleeps.is_empty() && active.is_empty() && waiting.is_empty() {
+                    sleeping = true;
+                    mock_state.store(EngineState::Sleeping as u8, Ordering::Release);
+                    while let Some(reply) = pending_sleeps.pop_front() {
+                        let _ = reply.send(Ok(()));
+                    }
+                }
+                if !pending_wakes.is_empty() && pending_sleeps.is_empty() {
+                    sleeping = false;
+                    mock_state.store(EngineState::Ready as u8, Ordering::Release);
+                    while let Some(reply) = pending_wakes.pop_front() {
+                        let _ = reply.send(Ok(()));
                     }
                 }
 

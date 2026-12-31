@@ -72,6 +72,8 @@ OPCODE_RELOAD_FORWARD = 3
 OPCODE_KV_TRANSFER = 4
 OPCODE_ENCODE_MULTIMODAL = 5
 OPCODE_UPDATE_EP_REPLICAS = 6
+OPCODE_SLEEP = 7
+OPCODE_WAKE = 8
 OPCODE_SHUTDOWN = 99
 WORKER_STATUS_READY = 1
 WORKER_STATUS_RUNNING = 2
@@ -988,6 +990,48 @@ class RuntimeLoop:
                                 participating_nodes=max(1, int(header.encoder_graph_bucket)),
                             )
                         gpu_exec_us = max(1, (time.perf_counter_ns() - t_ep0) // 1000)
+                        self._complete_step(header.step_id, [], gpu_exec_us, watched_count)
+                        continue
+                    if header.opcode == OPCODE_SLEEP:
+                        if pending is not None:
+                            self._finish_pending(pending, watched_count)
+                            pending = None
+                        self._prefill_runahead.drain()
+                        t_sleep0 = time.perf_counter_ns()
+                        level = max(1, int(header.num_encoder_tokens))
+                        sleep_fn = getattr(self.runner, "sleep", None)
+                        if callable(sleep_fn):
+                            sleep_fn(level=level)
+                        else:
+                            saver = getattr(self.runner, "memory_saver", None)
+                            if saver is None or not callable(getattr(saver, "sleep", None)):
+                                raise RuntimeError(
+                                    f"runner {type(self.runner).__name__} does not support "
+                                    "StepOpcode::Sleep"
+                                )
+                            saver.sleep(level=level)
+                        gpu_exec_us = max(1, (time.perf_counter_ns() - t_sleep0) // 1000)
+                        self._complete_step(header.step_id, [], gpu_exec_us, watched_count)
+                        continue
+                    if header.opcode == OPCODE_WAKE:
+                        if pending is not None:
+                            self._finish_pending(pending, watched_count)
+                            pending = None
+                        self._prefill_runahead.drain()
+                        t_wake0 = time.perf_counter_ns()
+                        level = max(1, int(header.num_encoder_tokens))
+                        wake_fn = getattr(self.runner, "wake", None)
+                        if callable(wake_fn):
+                            wake_fn(level=level)
+                        else:
+                            saver = getattr(self.runner, "memory_saver", None)
+                            if saver is None or not callable(getattr(saver, "wake", None)):
+                                raise RuntimeError(
+                                    f"runner {type(self.runner).__name__} does not support "
+                                    "StepOpcode::Wake"
+                                )
+                            saver.wake(level=level)
+                        gpu_exec_us = max(1, (time.perf_counter_ns() - t_wake0) // 1000)
                         self._complete_step(header.step_id, [], gpu_exec_us, watched_count)
                         continue
                     if header.opcode != OPCODE_NORMAL_STEP:
