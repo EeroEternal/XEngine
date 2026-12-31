@@ -1465,7 +1465,10 @@ def test_penalty_slot_state_round_trip_after_wrap() -> None:
         name for name, value in vars(state).items()
         if isinstance(value, torch.Tensor) and state.max_seqs in value.shape
     }
-    assert fields == set(state.slot_state_tensors()) == {
+    staging = {"_admission_host", "_admission_device"}
+    for name in staging:
+        assert getattr(state, name).shape == (2, state.max_seqs)
+    assert fields - staging == set(state.slot_state_tensors()) == {
         "slot_tokens", "slot_counts", "slot_write_pos", "slot_admission_ids",
     }, (
         "[XEngine-SLOT-01] Unclassified penalty state "
@@ -1474,7 +1477,7 @@ def test_penalty_slot_state_round_trip_after_wrap() -> None:
     )
     for token in [3, 1, 2, 0]:
         state.record_sampled(torch.tensor([0]), torch.tensor([token]))
-    snapshot = {name: getattr(state, name)[0].clone() for name in fields}
+    snapshot = {name: tensor[0].clone() for name, tensor in state.slot_state_tensors().items()}
     for name, row in snapshot.items():
         tensor = getattr(state, name)
         tensor[0].zero_()
@@ -1486,3 +1489,21 @@ def test_penalty_slot_state_round_trip_after_wrap() -> None:
         presence_penalties=torch.ones(2), frequency_penalties=torch.ones(2),
     )
     assert actual.tolist() == [[0, 0, 0, 0], [-2, 0, -2, -2]]
+
+
+def test_admission_staging_reorders_slots_and_retains_both_parities():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    state = SlotPenaltyState(4, device=torch.device("cpu"))
+    ids = np.array([51, 0, 2**40, 18], dtype=np.int64)
+    plan = SimpleNamespace(parity=0, admission_ids=lambda: ids)
+    old = state.stage_admissions(plan, np.array([2, 0]))
+    plan.parity = 1
+    ids[2] += 1
+    assert state.stage_admissions(plan, np.array([3, 2])).tolist() == [18, 2**40 + 1]
+    assert old.tolist() == [2**40, 51]
+    for bad in [1, -1, 4]:
+        with pytest.raises(ValueError, match="penalty sample slot"):
+            state.stage_admissions(plan, np.array([bad]))

@@ -29,6 +29,7 @@ from __future__ import annotations
 
 from typing import Any
 
+import numpy as np
 import torch
 import torch.distributed as dist
 
@@ -144,6 +145,25 @@ class SlotPenaltyState:
         ).unsqueeze(0)
 
         self.slot_admission_ids = torch.zeros(max_seqs, dtype=torch.int64, device=device)
+
+        self._admission_host = torch.empty(
+            (2, max_seqs), device="cpu", dtype=torch.int64,
+            pin_memory=self.slot_tokens.device.type != "cpu",
+        )
+        self._admission_device = torch.empty(
+            (2, max_seqs), device=device, dtype=torch.int64,
+        )
+
+    def stage_admissions(self, plan: Any, slots: np.ndarray) -> torch.Tensor:
+        # Each SHM parity retains its own H2D source until the corresponding step retires.
+        host = self._admission_host[plan.parity, :len(slots)]
+        ids = plan.admission_ids()
+        if np.any(slots < 0) or np.any(slots >= len(ids)):
+            raise ValueError("penalty sample slot outside admission table")
+        np.take(ids, slots, out=host.numpy())
+        if np.any(host.numpy() <= 0):
+            raise ValueError("penalty sample slot has no active admission")
+        return self._admission_device[plan.parity, :len(slots)].copy_(host, non_blocking=True)
 
     def slot_state_tensors(self) -> dict[str, torch.Tensor]:
         return {
@@ -394,6 +414,7 @@ def sample_tp8_logits(
     penalty_state: SlotPenaltyState | None = None,
     slots: torch.Tensor | None = None,
     reset_mask: torch.Tensor | None = None,
+    admission_ids: torch.Tensor | None = None,
     presence_penalties: torch.Tensor | None = None,
     frequency_penalties: torch.Tensor | None = None,
     logit_mask_row_flags: torch.Tensor | None = None,
@@ -555,6 +576,7 @@ def sample_tp8_logits(
             logits_f32,
             slots=slots,
             reset_mask=reset_mask,
+            admission_ids=admission_ids,
             presence_penalties=presence_penalties,
             frequency_penalties=frequency_penalties,
         )

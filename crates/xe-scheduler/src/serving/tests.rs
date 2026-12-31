@@ -3289,6 +3289,18 @@ fn bind_step_pages_fenced_deduplicates_shared_prefix_leaves_while_keeping_pages_
         });
     }
 
+    let mut admissions = vec![-1; slot_pool.capacity() + 1];
+    active.reverse();
+    stage_slot_admissions(&mut admissions, &active);
+    for seq in &active {
+        assert_eq!(
+            admissions[seq.slot_lease.id() as usize],
+            seq.slot_lease.admission_id()
+        );
+    }
+    assert_eq!(admissions[slot_pool.capacity()], 0);
+    active.reverse();
+
     let token = ledger.acquire_slot().expect("slot fence");
     let mut shared_readers = Vec::new();
     let mut seen_leaves = Vec::new();

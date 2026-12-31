@@ -113,6 +113,7 @@ def _assert_layout_invariants(geom: ShmGeometry, layout: StepPlanLayout) -> None
         (layout.logit_mask_row_flags_offset, geom.max_seqs),
         (layout.logit_mask_bits_offset, geom.max_seqs * LOGIT_MASK_WORDS * 4),
         (layout.mm_manifest_path_offset, MM_MANIFEST_PATH_BYTES),
+        (layout.admission_ids_offset, geom.max_seqs * 8),
     ]
     for (prev_off, prev_len), (next_off, _next_len) in zip(
         regions, regions[1:], strict=False
@@ -252,6 +253,7 @@ def test_cross_language_golden_layout_and_hash_parity() -> None:
             "logit_mask_row_flags_offset",
             "logit_mask_bits_offset",
             "mm_manifest_path_offset",
+            "admission_ids_offset",
             "total_slot_bytes",
         ):
             actual = getattr(layout, field_name)
@@ -543,6 +545,13 @@ def test_runtime_loop_pipelined_prepublished_burst_and_tail_step() -> None:
         assert _read_done(done_fd, worker_exc) == 1
         assert master.load_u32(WORKER_STATES_OFFSET + WORKER_KV_PAGES_OFFSET) == 1200
         assert master.load_u32(WORKER_STATES_OFFSET + WORKER_SWA_PAGES_OFFSET) == 96
+        for parity in (0, 1):
+            plan = master.plan(parity)
+            assert plan.parity == parity
+            offset = plan.base + plan.layout.admission_ids_offset
+            struct.pack_into("<q", master._mapping, offset, 2**40 + parity)
+        assert master.plan(0).admission_ids()[0] == 2**40
+        assert master.plan(1).admission_ids()[0] == 2**40 + 1
         # Publish step 1 (seed pre-published) + step 2 (device tokens + pre-published) together.
         _publish_test_step(
             master,

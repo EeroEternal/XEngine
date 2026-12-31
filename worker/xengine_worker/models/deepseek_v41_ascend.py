@@ -6281,6 +6281,10 @@ class DeepSeekV41AscendStepRunner:
                 penalty_state=active_pen_state,
                 slots=slots_t,
                 reset_mask=reset_t,
+                admission_ids=(
+                    active_pen_state.stage_admissions(plan, self._pen_slots_np[parity][:local_num_sample])
+                    if active_pen_state is not None else None
+                ),
                 presence_penalties=pres_t,
                 frequency_penalties=freq_t,
                 logit_mask_row_flags=mask_flags_t,
