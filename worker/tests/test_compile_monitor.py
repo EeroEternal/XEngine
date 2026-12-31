@@ -94,3 +94,64 @@ def test_compile_monitor_tracks_triton_cute_compile_direct_jit_and_scalar_bloat(
     # Context exit cleanly restores all patched callables.
     assert fake_cute.compile is orig_compile
     assert owner.direct_gemm == orig_direct
+
+
+def test_compile_monitor_retains_no_arg_refs_bounds_memory_and_rolls_back_partial_enter() -> None:
+    import gc
+    import weakref
+
+    class _DummyTensor:
+        pass
+
+    triton_spy_k = _FakeTritonCompileKernel()
+    fake_cute = SimpleNamespace(compile=lambda fn, *_a, **_kw: fn)
+
+    class _Owner:
+        def direct_op(self, tensor_obj: object, m: int) -> int:
+            return m
+
+    owner = _Owner()
+    orig_compile = fake_cute.compile
+    orig_direct = owner.direct_op
+
+    # 1) Weakref test: call arguments (simulating GPU tensors) are NOT retained by monitor.
+    with CompileMonitor(
+        triton_kernels=[("t", triton_spy_k)],
+        cute_module=fake_cute,
+        cute_jit_targets=[("direct_op", owner, "direct_op")],
+        max_scalar_specializations=2,
+        max_events=5,
+    ) as mon:
+        arg_t = _DummyTensor()
+        arg_ref = weakref.ref(arg_t)
+        owner.direct_op(arg_t, 1)
+        fake_cute.compile(lambda: None, arg_t, 2)
+        del arg_t
+        gc.collect()
+        assert arg_ref() is None, "CompileMonitor must not retain references to call arguments"
+
+        # 2) Excess calls stay strictly bounded in events and scalar signature sets.
+        for i in range(50):
+            owner.direct_op(None, i + 10)
+        snap = mon.snapshot()
+        assert snap.direct_cute_jit_calls == 51
+        assert len(snap.events) == 5
+        assert snap.dropped_events > 0
+        assert len(mon._scalar_sigs_by_kernel["direct_op"]) <= 3
+        assert snap.scalar_bloat_kernels == ("direct_op",)
+
+    assert fake_cute.compile is orig_compile
+    assert owner.direct_op == orig_direct
+
+    # 3) Partial __enter__ failure (missing second target attr) restores first patched target.
+    with pytest.raises(AttributeError):
+        with CompileMonitor(
+            cute_module=fake_cute,
+            cute_jit_targets=[
+                ("direct_op", owner, "direct_op"),
+                ("missing", owner, "does_not_exist"),
+            ],
+        ):
+            pass
+    assert fake_cute.compile is orig_compile
+    assert owner.direct_op == orig_direct
