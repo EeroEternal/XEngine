@@ -267,6 +267,7 @@ impl ServingEngine {
                         seq.target_output_len
                             .saturating_sub(seq.generated_tokens.len()),
                         any_sampling,
+                        decode_count,
                     )
             });
         if self.speculative.enabled() && !spec_bypassed {

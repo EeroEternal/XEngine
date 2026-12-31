@@ -1538,16 +1538,18 @@ fn final_verify_row_requires_greedy_mtp_and_backend_support() {
             let config = SpeculativeConfig {
                 method,
                 num_speculative_tokens: 3,
-                verify_greedy_tail: supported,
+                greedy_tail_graph_capacity: if supported { 2 } else { 0 },
                 ..SpeculativeConfig::default()
             };
             for sampling in [false, true] {
-                assert!(!config.can_verify_remaining(0, sampling));
+                assert!(!config.can_verify_remaining(0, sampling, 2));
+                assert!(!config.can_verify_remaining(1, sampling, 3));
+                assert!(config.can_verify_remaining(2, sampling, 3));
                 assert_eq!(
-                    config.can_verify_remaining(1, sampling),
+                    config.can_verify_remaining(1, sampling, 2),
                     method == SpeculativeMethod::Mtp && supported && !sampling
                 );
-                assert!(config.can_verify_remaining(2, sampling));
+                assert!(config.can_verify_remaining(2, sampling, 2));
             }
         }
     }
