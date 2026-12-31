@@ -488,29 +488,42 @@ def capture_with_fallback_and_rollback(
     saved_buffers = [_snapshot_buffer(buf) for buf in snapshot_buffers]
     attempts: list[GraphCaptureAttempt] = []
     for mode in mode_list:
+        restore_errors: list[str] = []
         try:
             artifact = attempt_fn(mode)
         except Exception as exc:
             attempts.append(GraphCaptureAttempt(mode=mode, succeeded=False, error=str(exc)))
             if cleanup_fn is not None:
-                try:
-                    cleanup_fn()
-                except Exception:
-                    _LOG.warning(
-                        "capture_with_fallback_and_rollback cleanup_fn failed after mode=%s",
-                        mode,
-                        exc_info=True,
-                    )
+                cleanup_fn()
         else:
             attempts.append(GraphCaptureAttempt(mode=mode, succeeded=True))
+            for idx, (buf, saved) in enumerate(zip(snapshot_buffers, saved_buffers, strict=True)):
+                try:
+                    _restore_buffer(buf, saved)
+                except Exception as restore_exc:
+                    restore_errors.append(f"buffer[{idx}]: {restore_exc}")
+            if restore_errors:
+                raise RuntimeError(
+                    f"failed to restore snapshot buffers after mode={mode}: {'; '.join(restore_errors)}"
+                )
             return GraphCaptureFallbackResult(
                 selected_mode=mode,
                 artifact=artifact,
                 attempts=tuple(attempts),
             )
         finally:
-            for buf, saved in zip(snapshot_buffers, saved_buffers, strict=True):
-                _restore_buffer(buf, saved)
+            if not attempts or not attempts[-1].succeeded:
+                for idx, (buf, saved) in enumerate(
+                    zip(snapshot_buffers, saved_buffers, strict=True)
+                ):
+                    try:
+                        _restore_buffer(buf, saved)
+                    except Exception as restore_exc:
+                        restore_errors.append(f"buffer[{idx}]: {restore_exc}")
+                if restore_errors:
+                    raise RuntimeError(
+                        f"failed to restore snapshot buffers after mode={mode}: {'; '.join(restore_errors)}"
+                    )
 
     summary = "; ".join(f"{a.mode}: {a.error}" for a in attempts)
     raise RuntimeError(f"all graph capture fallback modes failed ({summary})")
