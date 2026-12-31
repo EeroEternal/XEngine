@@ -64,6 +64,7 @@ fn test_state(phase: EngineState, handle: Option<ServeLoopHandle>) -> Arc<AppSta
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -1175,6 +1176,7 @@ async fn startup_publication_and_drain_during_starting_plus_early_stream_fault()
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -1591,6 +1593,7 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -1938,6 +1941,7 @@ fn metrics_exposes_spec_decode_three_state_contract() {
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -2099,6 +2103,7 @@ async fn bearer_auth_protects_v1_admin_and_metrics_while_keeping_probes_open() {
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: Some(SecretToken::new("sk-top-secret".to_owned())),
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: false,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -2262,6 +2267,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: false,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -2344,6 +2350,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: Some(SecretToken::new("sk-admin-key".to_owned())),
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -2742,6 +2749,7 @@ async fn tool_calling_non_streaming_and_streaming_deepseek_dsml() {
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: true,
         tokenizer: tok,
         served_model_name: "xengine-test".to_owned(),
@@ -2903,6 +2911,7 @@ fn json_test_state(handle: ServeLoopHandle) -> Arc<AppState> {
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: true,
         tokenizer,
         served_model_name: "xengine-json-test".to_owned(),
@@ -3839,6 +3848,7 @@ fn vision_test_state(
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: true,
         tokenizer,
         served_model_name: "xengine-mm-test".to_owned(),
@@ -4291,6 +4301,7 @@ async fn admin_hot_reload_enforces_opt_in_validation_and_roundtrip() {
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
         enable_hot_reload: true,
+        enable_sleep_mode: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-hr-test".to_owned(),
@@ -4338,6 +4349,174 @@ async fn admin_hot_reload_enforces_opt_in_validation_and_roundtrip() {
     .expect("join");
     assert_eq!(st_ok, 200, "ping hot reload must succeed: {body_ok}");
     assert!(body_ok.contains("\"ok\":true"), "{body_ok}");
+
+    enabled_handle.shutdown();
+    let _ = enabled_handle.join(Duration::from_secs(2));
+}
+
+#[test]
+fn cli_parses_enable_sleep_mode_flags() {
+    let dir = std::env::temp_dir().join(format!("xengine_sleep_cli_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let base_argv: Vec<String> = vec!["--model-dir".into(), dir.to_string_lossy().into_owned()];
+    let defaults = ServeArgs::parse_with_env(&base_argv, None, None).expect("default args");
+    assert!(!defaults.enable_sleep_mode);
+
+    let enabled_argv: Vec<String> = vec![
+        "--model-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--enable-sleep-mode".into(),
+    ];
+    let enabled = ServeArgs::parse_with_env(&enabled_argv, None, None).expect("enabled args");
+    assert!(enabled.enable_sleep_mode);
+
+    let disabled_argv: Vec<String> = vec![
+        "--model-dir".into(),
+        dir.to_string_lossy().into_owned(),
+        "--enable-sleep-mode".into(),
+        "--no-enable-sleep-mode".into(),
+    ];
+    let disabled = ServeArgs::parse_with_env(&disabled_argv, None, None).expect("disabled args");
+    assert!(!disabled.enable_sleep_mode);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn admin_sleep_and_wake_enforce_opt_in_validation_and_lifecycle() {
+    // 1) Disabled by default -> POST /admin/sleep and /admin/wake return 403; GET /admin/sleep works.
+    let disabled_handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    let disabled_addr = spawn_server(test_state(
+        EngineState::Ready,
+        Some(disabled_handle.clone()),
+    ))
+    .await;
+    let (st_off, _, body_off) =
+        tokio::task::spawn_blocking(move || http(disabled_addr, "POST", "/admin/sleep", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_off, 403, "expected 403 when disabled: {body_off}");
+    assert!(body_off.contains("sleep_mode_disabled"), "{body_off}");
+
+    let (st_status, _, body_status) =
+        tokio::task::spawn_blocking(move || http(disabled_addr, "GET", "/admin/sleep", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_status, 200, "GET /admin/sleep: {body_status}");
+    assert!(body_status.contains("\"enabled\":false"), "{body_status}");
+    assert!(body_status.contains("\"sleeping\":false"), "{body_status}");
+    disabled_handle.shutdown();
+    let _ = disabled_handle.join(Duration::from_secs(2));
+
+    // 2) Enabled -> sleep/wake roundtrip updates /ready, /health, /v1/chat/completions, and /admin/sleep.
+    let enabled_handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    enabled_handle.set_state(EngineState::Ready);
+    let state = Arc::new(AppState {
+        phase: enabled_handle.state_arc(),
+        handle: Mutex::new(Some(enabled_handle.clone())),
+        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        api_key: None,
+        enable_hot_reload: false,
+        enable_sleep_mode: true,
+        allow_remote_metrics: true,
+        tokenizer: test_tokenizer(),
+        served_model_name: "xengine-sleep-test".to_owned(),
+        tokenizer_mode: "auto".to_owned(),
+        enable_prefix_caching: true,
+        speculative_enabled: false,
+        max_model_len: 4096,
+        page_block_tokens: 16,
+        max_pages_per_seq: 256,
+        num_kv_pages: AtomicUsize::new(4096),
+        created_at: 0,
+        started: Instant::now(),
+        request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
+    });
+    let addr = spawn_server(state).await;
+
+    let (st_bad, _, body_bad) = tokio::task::spawn_blocking(move || {
+        http(addr, "POST", "/admin/sleep", Some(r#"{"level":2}"#), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(st_bad, 400, "level 2 must be rejected with 400: {body_bad}");
+    assert!(body_bad.contains("invalid_level"), "{body_bad}");
+
+    let (st_sleep, _, body_sleep) = tokio::task::spawn_blocking(move || {
+        http(addr, "POST", "/admin/sleep", Some(r#"{"level":1}"#), &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(st_sleep, 200, "sleep must succeed: {body_sleep}");
+    assert!(
+        body_sleep.contains("\"status\":\"sleeping\""),
+        "{body_sleep}"
+    );
+
+    let (st_ready_s, _, body_ready_s) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/ready", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_ready_s, 503, "/ready while sleeping: {body_ready_s}");
+    assert!(body_ready_s.contains("sleeping"), "{body_ready_s}");
+
+    let (st_health_s, _, body_health_s) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/health", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_health_s, 200, "/health while sleeping: {body_health_s}");
+    assert!(body_health_s.contains("sleeping"), "{body_health_s}");
+
+    let (st_chat_s, _, body_chat_s) = tokio::task::spawn_blocking(move || {
+        http(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(r#"{"model":"xengine-sleep-test","messages":[{"role":"user","content":"hi"}]}"#),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(st_chat_s, 503, "chat while sleeping: {body_chat_s}");
+    assert!(body_chat_s.contains("engine_sleeping"), "{body_chat_s}");
+
+    // Idempotent second sleep stays 200.
+    let (st_sleep2, _, _) =
+        tokio::task::spawn_blocking(move || http(addr, "POST", "/admin/sleep", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_sleep2, 200);
+
+    // Wake restores Ready state and serving.
+    let (st_wake, _, body_wake) =
+        tokio::task::spawn_blocking(move || http(addr, "POST", "/admin/wake", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_wake, 200, "wake must succeed: {body_wake}");
+    assert!(body_wake.contains("\"status\":\"ready\""), "{body_wake}");
+
+    let (st_ready_w, _, _) =
+        tokio::task::spawn_blocking(move || http(addr, "GET", "/ready", None, &[]))
+            .await
+            .expect("join");
+    assert_eq!(st_ready_w, 200);
+
+    let (st_chat_w, _, body_chat_w) = tokio::task::spawn_blocking(move || {
+        http(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(r#"{"model":"xengine-sleep-test","messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#),
+            &[],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(st_chat_w, 200, "chat after wake: {body_chat_w}");
 
     enabled_handle.shutdown();
     let _ = enabled_handle.join(Duration::from_secs(2));
@@ -4408,6 +4587,7 @@ async fn admin_pd_role_hot_switches_node_scoped_ep_lut_via_serve_loop() {
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-ep-pd-test".to_owned(),
@@ -4861,6 +5041,7 @@ fn test_state_with_identity(
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: api_key.map(|k| SecretToken::new(k.to_owned())),
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),
@@ -5589,6 +5770,7 @@ async fn health_generate_render_fingerprint_and_vllm036_prometheus_metrics() {
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
         enable_hot_reload: false,
+        enable_sleep_mode: false,
         allow_remote_metrics: true,
         tokenizer: test_tokenizer(),
         served_model_name: "xengine-test".to_owned(),

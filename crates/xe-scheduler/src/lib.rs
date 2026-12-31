@@ -33,8 +33,9 @@ pub use coordinator::{
     ADAPTIVE_DRAFT_POLICY_SCHEMA, ASCEND_QWEN4_STOCHASTIC_VERIFY_MAX_BATCH_SIZE,
     AdaptiveDraftPolicy, AdaptiveDraftPolicyExpectations, AdaptiveDraftTableEntry,
     CoordinatorMetrics, DEFAULT_HEARTBEAT_TIMEOUT, EngineConfig, EngineError, KvBucketUnit,
-    KvCalibration, POLICY_APPROVAL_REGISTRY_SCHEMA, SpeculativeConfig, SpeculativeMethod,
-    WorkerCoordinator, WorkerLaunchConfig, compute_adaptive_draft_policy_sha256,
+    KvCalibration, OnlineAdaptiveVerifyConfig, OnlineAdaptiveVerifyController,
+    POLICY_APPROVAL_REGISTRY_SCHEMA, SpeculativeConfig, SpeculativeMethod, WorkerCoordinator,
+    WorkerLaunchConfig, compute_adaptive_draft_policy_sha256,
 };
 pub use multimodal::{
     MultimodalRequestPayload, StagedMmItemSpec, StagedMmManifestSpec, stage_multimodal_payload,

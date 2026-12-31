@@ -961,6 +961,95 @@ impl ServingEngine {
         Ok(())
     }
 
+    /// Publish and await one [`StepOpcode::Sleep`] control micro-step across all workers,
+    /// flushing APC prefix-cache entries first so no live KV pages reference suspended HBM.
+    ///
+    /// Callers must ensure all in-flight sequences have drained before invoking this method.
+    pub fn execute_sleep(&mut self, level: u32) -> Result<()> {
+        if level != 1 {
+            return Err(EngineError::Protocol(format!(
+                "unsupported sleep level {level}: only level 1 (CPU-backed suspend/resume) is supported"
+            )));
+        }
+        if let Some(tree) = self.prefix_tree.as_mut() {
+            let pages_per_node = tree.pages_per_node();
+            let victims = tree.evict_lru_victims(usize::MAX);
+            for victim in &victims {
+                for &pid in victim.lease.ids() {
+                    self.ledger.release_shared_ref(pid).map_err(ledger_err)?;
+                }
+            }
+            self.prefix_cache_evictions_pages += (victims.len() * pages_per_node) as u64;
+            drop(victims);
+        }
+        self.step_cursor += 1;
+        let sleep_sid = self.step_cursor;
+        {
+            let mut plan = self.coordinator.plan_slot_mut(sleep_sid)?;
+            *plan.header_mut()? = StepHeader {
+                step_id: AtomicU64::new(0),
+                opcode: StepOpcode::Sleep as u32,
+                num_seqs: 0,
+                num_encoder_tokens: level.max(1),
+                encoder_graph_bucket: 0,
+                num_decoder_rows: 0,
+                decoder_graph_bucket: 0,
+                num_sample_rows: 0,
+                is_dspark_verify: 0,
+                flags: 0,
+                _reserved: [0; 3],
+            };
+        }
+        let token = self.ledger.acquire_slot().map_err(ledger_err)?;
+        self.coordinator.publish_step(sleep_sid)?;
+        if let Err(err) = self.coordinator.wait_step_completed(sleep_sid) {
+            self.ledger
+                .quarantine_inflight_pages(QuarantineReason::HardwareFault);
+            return Err(err);
+        }
+        self.ledger.mark_gpu_done(token).map_err(ledger_err)?;
+        let _ = self.ledger.finish_slot(token).map_err(ledger_err)?;
+        Ok(())
+    }
+
+    /// Publish and await one [`StepOpcode::Wake`] control micro-step across all workers
+    /// to rebind physical VMM pages at their reserved VAs and restore backed-up state.
+    pub fn execute_wake(&mut self, level: u32) -> Result<()> {
+        if level != 1 {
+            return Err(EngineError::Protocol(format!(
+                "unsupported wake level {level}: only level 1 (CPU-backed suspend/resume) is supported"
+            )));
+        }
+        self.step_cursor += 1;
+        let wake_sid = self.step_cursor;
+        {
+            let mut plan = self.coordinator.plan_slot_mut(wake_sid)?;
+            *plan.header_mut()? = StepHeader {
+                step_id: AtomicU64::new(0),
+                opcode: StepOpcode::Wake as u32,
+                num_seqs: 0,
+                num_encoder_tokens: level.max(1),
+                encoder_graph_bucket: 0,
+                num_decoder_rows: 0,
+                decoder_graph_bucket: 0,
+                num_sample_rows: 0,
+                is_dspark_verify: 0,
+                flags: 0,
+                _reserved: [0; 3],
+            };
+        }
+        let token = self.ledger.acquire_slot().map_err(ledger_err)?;
+        self.coordinator.publish_step(wake_sid)?;
+        if let Err(err) = self.coordinator.wait_step_completed(wake_sid) {
+            self.ledger
+                .quarantine_inflight_pages(QuarantineReason::HardwareFault);
+            return Err(err);
+        }
+        self.ledger.mark_gpu_done(token).map_err(ledger_err)?;
+        let _ = self.ledger.finish_slot(token).map_err(ledger_err)?;
+        Ok(())
+    }
+
     pub fn worker_numa_nodes(&self) -> &[i32] {
         &self.worker_numa_nodes
     }

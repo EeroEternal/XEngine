@@ -110,6 +110,7 @@ pub enum EngineState {
     Ready = 1,
     Draining = 2,
     Faulted = 3,
+    Sleeping = 4,
 }
 
 impl EngineState {
@@ -118,6 +119,7 @@ impl EngineState {
             1 => Self::Ready,
             2 => Self::Draining,
             3 => Self::Faulted,
+            4 => Self::Sleeping,
             _ => Self::Starting,
         }
     }

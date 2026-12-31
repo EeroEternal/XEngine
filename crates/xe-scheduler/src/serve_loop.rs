@@ -175,6 +175,17 @@ struct PendingEpReplicaUpdate {
     reply: SyncSender<std::result::Result<(), String>>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PowerOpKind {
+    Sleep(u32),
+    Wake(u32),
+}
+
+struct PendingPowerOp {
+    kind: PowerOpKind,
+    reply: SyncSender<std::result::Result<(), String>>,
+}
+
 type SubmitReplyCallback = Box<dyn FnOnce(std::result::Result<u64, SubmitError>) + Send>;
 
 struct SubmitReplySlot {
@@ -225,6 +236,14 @@ enum LoopCommand {
     UpdateEpReplicas {
         active_extra_replicas: u32,
         participating_nodes: u32,
+        reply: SyncSender<std::result::Result<(), String>>,
+    },
+    Sleep {
+        level: u32,
+        reply: SyncSender<std::result::Result<(), String>>,
+    },
+    Wake {
+        level: u32,
         reply: SyncSender<std::result::Result<(), String>>,
     },
     Shutdown,
@@ -347,15 +366,84 @@ impl ServeLoopHandle {
     /// Enter `Draining`: reject new admissions while keeping workers, `/health == 200`,
     /// and `/metrics` alive until [`Self::shutdown`] is invoked on process termination.
     pub fn drain(&self) {
-        let _ = self.state.compare_exchange(
-            EngineState::Ready as u8,
-            EngineState::Draining as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        if self
+            .state
+            .compare_exchange(
+                EngineState::Ready as u8,
+                EngineState::Draining as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            let _ = self.state.compare_exchange(
+                EngineState::Sleeping as u8,
+                EngineState::Draining as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         if let Ok(guard) = self.tx.lock() {
             let _ = guard.try_send(LoopCommand::Drain);
         }
+    }
+
+    /// Suspend worker memory mappings once in-flight sequences drain, entering [`EngineState::Sleeping`].
+    pub fn sleep(&self, level: u32) -> std::result::Result<(), String> {
+        if level != 1 {
+            return Err(format!(
+                "unsupported sleep level {level}: only level 1 is supported"
+            ));
+        }
+        let cur_state = self.state();
+        if !matches!(cur_state, EngineState::Ready | EngineState::Sleeping) {
+            return Err(format!("engine is not ready for sleep ({cur_state:?})"));
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let guard = self
+                .tx
+                .lock()
+                .map_err(|_| "serve loop command channel poisoned".to_owned())?;
+            guard
+                .try_send(LoopCommand::Sleep {
+                    level,
+                    reply: reply_tx,
+                })
+                .map_err(|err| format!("failed to enqueue sleep: {err}"))?;
+        }
+        reply_rx
+            .recv()
+            .unwrap_or_else(|_| Err("serve loop exited before completing sleep".to_owned()))
+    }
+
+    /// Rebind worker memory mappings and return from [`EngineState::Sleeping`] to [`EngineState::Ready`].
+    pub fn wake(&self, level: u32) -> std::result::Result<(), String> {
+        if level != 1 {
+            return Err(format!(
+                "unsupported wake level {level}: only level 1 is supported"
+            ));
+        }
+        let cur_state = self.state();
+        if !matches!(cur_state, EngineState::Ready | EngineState::Sleeping) {
+            return Err(format!("engine is not ready for wake ({cur_state:?})"));
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let guard = self
+                .tx
+                .lock()
+                .map_err(|_| "serve loop command channel poisoned".to_owned())?;
+            guard
+                .try_send(LoopCommand::Wake {
+                    level,
+                    reply: reply_tx,
+                })
+                .map_err(|err| format!("failed to enqueue wake: {err}"))?;
+        }
+        reply_rx
+            .recv()
+            .unwrap_or_else(|_| Err("serve loop exited before completing wake".to_owned()))
     }
 
     /// Execute a weight-resident worker hot-reload manifest across all ranks once active
@@ -424,12 +512,23 @@ impl ServeLoopHandle {
 
     /// Stop the loop thread (cancelling any remaining requests) and tear down the engine.
     pub fn shutdown(&self) {
-        let _ = self.state.compare_exchange(
-            EngineState::Ready as u8,
-            EngineState::Draining as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        if self
+            .state
+            .compare_exchange(
+                EngineState::Ready as u8,
+                EngineState::Draining as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            let _ = self.state.compare_exchange(
+                EngineState::Sleeping as u8,
+                EngineState::Draining as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            );
+        }
         if let Ok(guard) = self.tx.lock() {
             let _ = guard.try_send(LoopCommand::Shutdown);
         }
@@ -571,6 +670,8 @@ fn run_loop(
     let mut fault: Option<String> = None;
     let mut pending_hot_reloads: VecDeque<PendingHotReload> = VecDeque::new();
     let mut pending_ep_updates: VecDeque<PendingEpReplicaUpdate> = VecDeque::new();
+    let mut pending_power_ops: VecDeque<PendingPowerOp> = VecDeque::new();
+    let mut sleeping = EngineState::from_u8(state.load(Ordering::Acquire)) == EngineState::Sleeping;
     let mut held_waiting: VecDeque<PendingRequest> = VecDeque::new();
     let mut prefetched_cmd: Option<LoopCommand> = None;
 
@@ -584,10 +685,12 @@ fn run_loop(
                     Err(std::sync::mpsc::TryRecvError::Empty) => {
                         let can_coalesce = !draining
                             && !shutting_down
+                            && !sleeping
                             && online.published_ahead.is_none()
                             && online.pre_staged.is_none()
                             && pending_hot_reloads.is_empty()
-                            && pending_ep_updates.is_empty();
+                            && pending_ep_updates.is_empty()
+                            && pending_power_ops.is_empty();
                         let rem = if can_coalesce {
                             let cfg = engine.coordinator.config();
                             let chunk_cap = cfg.max_prefill_chunk.max(1);
@@ -660,8 +763,18 @@ fn run_loop(
             match next_cmd {
                 Ok(LoopCommand::Submit(request, reply)) => {
                     let cur_state = EngineState::from_u8(state.load(Ordering::Acquire));
-                    let result = if draining || shutting_down || cur_state != EngineState::Ready {
-                        let unavailable = if cur_state == EngineState::Ready {
+                    let sleep_pending = pending_power_ops
+                        .iter()
+                        .any(|op| matches!(op.kind, PowerOpKind::Sleep(_)));
+                    let result = if draining
+                        || shutting_down
+                        || sleeping
+                        || sleep_pending
+                        || cur_state != EngineState::Ready
+                    {
+                        let unavailable = if sleeping || sleep_pending {
+                            EngineState::Sleeping
+                        } else if cur_state == EngineState::Ready {
                             EngineState::Draining
                         } else {
                             cur_state
@@ -729,8 +842,13 @@ fn run_loop(
                     flush_prefix_cache,
                     reply,
                 }) => {
+                    let sleep_pending = pending_power_ops
+                        .iter()
+                        .any(|op| matches!(op.kind, PowerOpKind::Sleep(_)));
                     if draining || shutting_down {
                         let _ = reply.send(Err("engine is draining or shutting down".to_owned()));
+                    } else if sleeping || sleep_pending {
+                        let _ = reply.send(Err("engine is sleeping or entering sleep".to_owned()));
                     } else {
                         pending_hot_reloads.push_back(PendingHotReload {
                             manifest_path,
@@ -747,12 +865,41 @@ fn run_loop(
                     participating_nodes,
                     reply,
                 }) => {
+                    let sleep_pending = pending_power_ops
+                        .iter()
+                        .any(|op| matches!(op.kind, PowerOpKind::Sleep(_)));
                     if draining || shutting_down {
                         let _ = reply.send(Err("engine is draining or shutting down".to_owned()));
+                    } else if sleeping || sleep_pending {
+                        let _ = reply.send(Err("engine is sleeping or entering sleep".to_owned()));
                     } else {
                         pending_ep_updates.push_back(PendingEpReplicaUpdate {
                             active_extra_replicas,
                             participating_nodes,
+                            reply,
+                        });
+                    }
+                }
+                Ok(LoopCommand::Sleep { level, reply }) => {
+                    if draining || shutting_down {
+                        let _ = reply.send(Err("engine is draining or shutting down".to_owned()));
+                    } else if sleeping && pending_power_ops.is_empty() {
+                        let _ = reply.send(Ok(()));
+                    } else {
+                        pending_power_ops.push_back(PendingPowerOp {
+                            kind: PowerOpKind::Sleep(level),
+                            reply,
+                        });
+                    }
+                }
+                Ok(LoopCommand::Wake { level, reply }) => {
+                    if draining || shutting_down {
+                        let _ = reply.send(Err("engine is draining or shutting down".to_owned()));
+                    } else if !sleeping && pending_power_ops.is_empty() {
+                        let _ = reply.send(Ok(()));
+                    } else {
+                        pending_power_ops.push_back(PendingPowerOp {
+                            kind: PowerOpKind::Wake(level),
                             reply,
                         });
                     }
@@ -776,6 +923,9 @@ fn run_loop(
                 let _ = item.reply.send(Err("engine shutting down".to_owned()));
             }
             while let Some(item) = pending_ep_updates.pop_front() {
+                let _ = item.reply.send(Err("engine shutting down".to_owned()));
+            }
+            while let Some(item) = pending_power_ops.pop_front() {
                 let _ = item.reply.send(Err("engine shutting down".to_owned()));
             }
             while let Some(req) = held_waiting.pop_front() {
@@ -864,6 +1014,10 @@ fn run_loop(
             if online.published_ahead.is_none() && online.active.is_empty() {
                 online.pre_staged = None;
                 while let Some(item) = pending_hot_reloads.pop_front() {
+                    if sleeping {
+                        let _ = item.reply.send(Err("engine is sleeping".to_owned()));
+                        continue;
+                    }
                     match engine
                         .execute_reload_forward(&item.manifest_path, item.flush_prefix_cache)
                     {
@@ -896,7 +1050,74 @@ fn run_loop(
             }
         }
 
-        if online.published_ahead.is_none() && online.active.is_empty() && online.waiting.is_empty()
+        if !pending_power_ops.is_empty()
+            && online.published_ahead.is_none()
+            && online.active.is_empty()
+            && online.waiting.is_empty()
+        {
+            online.pre_staged = None;
+            while let Some(item) = pending_power_ops.pop_front() {
+                match item.kind {
+                    PowerOpKind::Sleep(level) => {
+                        if sleeping {
+                            let _ = item.reply.send(Ok(()));
+                            continue;
+                        }
+                        match engine.execute_sleep(level) {
+                            Ok(()) => {
+                                sleeping = true;
+                                state.store(EngineState::Sleeping as u8, Ordering::Release);
+                                let _ = item.reply.send(Ok(()));
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                let _ = item.reply.send(Err(msg.clone()));
+                                if engine.coordinator.check_workers_healthy().is_err() {
+                                    fault = Some(msg);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    PowerOpKind::Wake(level) => {
+                        if !sleeping {
+                            let _ = item.reply.send(Ok(()));
+                            continue;
+                        }
+                        match engine.execute_wake(level) {
+                            Ok(()) => {
+                                sleeping = false;
+                                state.store(EngineState::Ready as u8, Ordering::Release);
+                                let _ = item.reply.send(Ok(()));
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                let _ = item.reply.send(Err(msg.clone()));
+                                if engine.coordinator.check_workers_healthy().is_err() {
+                                    fault = Some(msg);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if fault.is_some() {
+                while let Some(item) = pending_power_ops.pop_front() {
+                    let _ = item
+                        .reply
+                        .send(Err("engine faulted during sleep/wake transition".to_owned()));
+                }
+                break;
+            }
+            update_gauges(&engine, &online, &metrics);
+            continue;
+        }
+
+        if sleeping
+            || (online.published_ahead.is_none()
+                && online.active.is_empty()
+                && online.waiting.is_empty())
         {
             metrics.transition_activity(if draining {
                 EngineActivityState::Draining

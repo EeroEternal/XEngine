@@ -836,6 +836,7 @@ fn run_engine(args: Arguments) -> Result<(), Box<dyn std::error::Error>> {
             kv_calibration: None,
             max_model_len: None,
             disable_vision: false,
+            enable_sleep_mode: false,
             ep_placement_scope: "group".to_owned(),
             ep_active_extra_replicas: 0,
             shared_l2: xe_scheduler::SharedL2Config::default(),
