@@ -1656,6 +1656,22 @@ fn sampling_params_step_seed_is_deterministic_and_suppresses_spec_drafts() {
     seq.sampling.top_logprobs = 2;
     seq.refresh_draft_tokens(&[100, 101], &spec_stochastic);
     assert!(seq.pending_draft_tokens.is_empty());
+
+    // Stochastic verify batch cap: 0 = unlimited; > 0 caps only when any_sampling == true.
+    let max_b = crate::coordinator::ASCEND_QWEN4_STOCHASTIC_VERIFY_MAX_BATCH_SIZE;
+    assert!(!spec_stochastic.is_stochastic_verify_batch_bypassed(max_b + 1, true));
+    let spec_capped = SpeculativeConfig {
+        stochastic_max_spec_batch_size: max_b,
+        ..spec_stochastic.clone()
+    };
+    assert!(spec_capped.is_stochastic_verify_batch_bypassed(max_b + 1, true));
+    assert!(!spec_capped.is_stochastic_verify_batch_bypassed(max_b, true));
+    assert!(!spec_capped.is_stochastic_verify_batch_bypassed(1, true));
+    assert!(
+        !spec_capped.is_stochastic_verify_batch_bypassed(max_b + 1, false),
+        "greedy-only batches must never hit the stochastic batch bypass"
+    );
+    assert!(!spec.is_stochastic_verify_batch_bypassed(max_b + 1, true));
 }
 
 #[test]

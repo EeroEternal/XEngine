@@ -1,0 +1,240 @@
+"""Tests for Ascend Qwen4 MTP stochastic speculative verification (`T > 0`, issue #178)."""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import numpy as np
+import pytest
+
+_MODELS_DIR = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
+
+
+def test_qwen4_ascend_wires_stochastic_verify_and_guards_fused_mtp() -> None:
+    """AST/wiring guard: Ascend Qwen4 must route T>0 verify away from fused MTP and into verify sampler."""
+    src = (_MODELS_DIR / "qwen4_ascend.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+
+    imported = False
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.module == "xengine_worker.models._deepseek_v41_common"
+        ):
+            if any(a.name == "stage_and_sample_stochastic_verify_logits" for a in node.names):
+                imported = True
+    assert imported, "qwen4_ascend.py must import stage_and_sample_stochastic_verify_logits"
+
+    assert "def _apply_stochastic_verify_sampling(" in src
+    # Verify graph must allow pure stochastic verify (excluding penalty/logit_mask)
+    assert "and not (is_penalty or is_logit_mask)" in src
+    # Fused verify+rollback+MTP graph must remain greedy-only (`not need_stochastic_path`)
+    assert "use_verify_graph\n                and not use_dev_tok\n                and not need_stochastic_path" in src
+    # Both non-fused verify graph and eager verify paths must invoke _apply_stochastic_verify_sampling
+    assert src.count("self._apply_stochastic_verify_sampling(") >= 2
+
+
+def test_qwen4_ascend_apply_stochastic_verify_sampling_expands_per_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify Qwen4AscendStepRunner._apply_stochastic_verify_sampling forwards buffers and expands per row."""
+    torch = pytest.importorskip("torch")
+    import xengine_worker.sampler as sampler_mod
+    from xengine_worker.models.qwen4_ascend import Qwen4AscendStepRunner
+
+    runner = object.__new__(Qwen4AscendStepRunner)
+    sc = 32
+    runner.cfg = SimpleNamespace(vocab_size=16)
+    runner.world_size = 1
+    runner.hccl_group = None
+    runner._samp_temp_cpu = torch.zeros(sc, dtype=torch.float32)
+    runner._samp_top_p_cpu = torch.ones(sc, dtype=torch.float32)
+    runner._samp_top_k_cpu = torch.zeros(sc, dtype=torch.int32)
+    runner._samp_seed_cpu = torch.zeros(sc, dtype=torch.int64)
+    runner._samp_temp_np = runner._samp_temp_cpu.numpy()
+    runner._samp_top_p_np = runner._samp_top_p_cpu.numpy()
+    runner._samp_top_k_np = runner._samp_top_k_cpu.numpy()
+    runner._samp_seed_np = runner._samp_seed_cpu.numpy()
+    runner._samp_temp_npu = torch.zeros(sc, dtype=torch.float32)
+    runner._samp_top_p_npu = torch.ones(sc, dtype=torch.float32)
+    runner._samp_top_k_npu = torch.zeros(sc, dtype=torch.int32)
+    runner._samp_seed_npu = torch.zeros(sc, dtype=torch.int64)
+    runner.out_tokens_npu = torch.zeros((sc, 2), dtype=torch.int32)
+    runner.out_logprobs_npu = torch.zeros((sc, 2), dtype=torch.int32)
+
+    seen: dict[str, object] = {}
+
+    def _fake_sample_tp8_logits(logits, **kwargs):
+        seen["rows"] = int(logits.shape[0])
+        seen["temps"] = kwargs["temperatures"].clone()
+        seen["top_p"] = kwargs["top_p"].clone()
+        seen["top_k"] = kwargs["top_k"].clone()
+        seen["seeds"] = kwargs["rng_seeds"].clone()
+        n = int(logits.shape[0])
+        return (
+            torch.arange(100, 100 + n, dtype=torch.int32),
+            torch.full((n,), -0.2, dtype=torch.float32),
+            torch.arange(200, 200 + n, dtype=torch.int32),
+            torch.full((n,), -1.2, dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(sampler_mod, "sample_tp8_logits", _fake_sample_tp8_logits)
+
+    plan = SimpleNamespace(
+        temperatures=lambda n: np.array([0.7, 0.0], dtype=np.float32)[:n],
+        top_p=lambda n: np.array([0.95, 1.0], dtype=np.float32)[:n],
+        top_k=lambda n: np.array([20, 0], dtype=np.int32)[:n],
+        rng_seeds=lambda n: np.array([777, 888], dtype=np.int64)[:n],
+    )
+    # Ragged verify batch: seq 0 has 4 rows (T=0.7, top_k=20), seq 1 has 2 rows (greedy T=0.0)
+    q_start = np.array([0, 4, 6], dtype=np.int32)
+    logits = torch.zeros((6, 16), dtype=torch.bfloat16)
+
+    runner._apply_stochastic_verify_sampling(plan, logits, 2, q_start, 6)
+
+    assert seen["rows"] == 6
+    assert seen["temps"].tolist() == pytest.approx([0.7, 0.7, 0.7, 0.7, 0.0, 0.0])
+    assert seen["top_p"].tolist() == pytest.approx([0.95, 0.95, 0.95, 0.95, 1.0, 1.0])
+    assert seen["top_k"].tolist() == [20, 20, 20, 20, 0, 0]
+    seeds = seen["seeds"].tolist()
+    assert seeds[0] == 777 and seeds[4] == 888
+    assert len(set(seeds[:4])) == 4 and len(set(seeds[4:6])) == 2
+    assert runner.out_tokens_npu[:6, 0].tolist() == [100, 101, 102, 103, 104, 105]
+    assert runner.out_tokens_npu[:6, 1].tolist() == [200, 201, 202, 203, 204, 205]
+
+
+def test_qwen4_ascend_verify_graph_stochastic_skips_fused_mtp_and_samples_all_ranks() -> None:
+    """Verify non-fused verify graph invokes stochastic verify sampling even on non-result TP ranks."""
+    torch = pytest.importorskip("torch")
+    from xengine_worker.models.qwen4_ascend import Qwen4AscendStepRunner
+    from xengine_worker.shm_bridge import STEP_FLAG_SAMPLING
+
+    runner = object.__new__(Qwen4AscendStepRunner)
+    sc = 32
+    runner.device = torch.device("cpu")
+    runner.rank = 1
+    runner.is_result_rank = False
+    runner.world_size = 8
+    runner.max_seqs = 8
+    runner.max_pages_per_seq = 16
+    runner.page_block_tokens = 128
+    runner.max_model_len = 2048
+    runner.sample_capacity = sc
+    runner.num_spec_tokens = 3
+    runner.high_batch_spec_tokens = 0
+    runner.spec_high_batch_threshold = 0
+    runner.enable_npugraph = True
+    runner.use_fia_decode_graph = False
+    runner.use_fia_contig_kv = False
+    runner.disable_sparse_indexer = True
+    runner.longctx_tiers = ()
+    runner.num_recurrent_checkpoints = 0
+    runner.cfg = SimpleNamespace(vocab_size=16, indexer_budget=512, indexer_compress_ratio=2)
+    runner._step_parity = 0
+    runner._use_event_timing = False
+    runner._pipeline_sync = SimpleNamespace(
+        begin_launch=lambda: False,
+        complete_launch=MagicMock(),
+    )
+    runner.start_events = [SimpleNamespace(record=MagicMock()) for _ in range(2)]
+    runner.end_events = [SimpleNamespace(record=MagicMock()) for _ in range(2)]
+    runner.exec_auditor = SimpleNamespace(enabled=False)
+    runner.ops = SimpleNamespace(
+        has_packed_step_io=False,
+        has_stage_verify_rollback_mtp=True,
+        _aiv_cores=40,
+    )
+    runner._fia_decode_max_kv = 2048
+    runner._fia_contig_kv_cap = 2048
+    runner._has_mrope_deltas = set()
+    runner._slot_mrope_deltas_np = np.zeros(16, dtype=np.int32)
+    runner.prefill_graphs = {}
+    runner.longctx_prefill_graphs = {}
+    runner.longctx_verify_graphs = {}
+    runner.longctx_verify_graphs_high_batch = {}
+    runner.verify_graphs_short_kv = {}
+    runner.verify_graphs_short_kv_high_batch = {}
+    runner.verify_graphs_high_batch = {}
+    runner.verify_fia_tasks = {}
+    runner.verify_fia_tasks_high_batch = {}
+    runner.longctx_verify_fia_tasks = {}
+    runner.longctx_verify_fia_tasks_high_batch = {}
+    runner.verify_fia_ws = None
+
+    vg = MagicMock()
+    fused_g = MagicMock()
+    runner.verify_graphs = {1: vg, 2: vg}
+    runner.mtp_drafter = SimpleNamespace(
+        num_draft_tokens=3,
+        max_batch_size=8,
+        _bypassed_slots=set(),
+        _pending_chunk_tail=set(),
+        mtp_full_graphs={1: fused_g, 2: fused_g},
+        mtp_full_graphs_high_batch={},
+        longctx_mtp_full_graphs={},
+        longctx_mtp_full_graphs_high_batch={},
+    )
+
+    runner.token_ids_cpu = torch.zeros(sc, dtype=torch.int32)
+    runner.token_ids_npu = torch.zeros(sc, dtype=torch.int32)
+    runner.positions_cpu = torch.zeros(sc, dtype=torch.int32)
+    runner.positions_npu = torch.zeros(sc, dtype=torch.int32)
+    runner.req_slots_cpu = torch.zeros(sc, dtype=torch.int32)
+    runner.req_slots_npu = torch.zeros(sc, dtype=torch.int32)
+    runner.row_seq_ids_cpu = torch.zeros(sc, dtype=torch.int32)
+    runner.row_seq_ids_npu = torch.zeros(sc, dtype=torch.int32)
+    runner.tok_to_seq_cpu = torch.zeros(sc, dtype=torch.int32)
+    runner.tok_to_seq_npu = torch.zeros(sc, dtype=torch.int32)
+    runner.qsl_cpu = torch.zeros(sc, dtype=torch.int32)
+    runner.qsl_npu = torch.zeros(sc, dtype=torch.int32)
+    runner.seq_lens_cpu = torch.zeros(sc, dtype=torch.int32)
+    runner.seq_lens_npu = torch.zeros(sc, dtype=torch.int32)
+    runner.block_table_cpu = torch.zeros((16, 16), dtype=torch.int32)
+    runner.block_table_npu = torch.zeros((16, 16), dtype=torch.int32)
+    runner.slot_mapping_cpu = torch.zeros(sc, dtype=torch.int64)
+    runner.slot_mapping_npu = torch.zeros(sc, dtype=torch.int64)
+    runner.local_logits_buf = torch.zeros((sc, 16), dtype=torch.bfloat16)
+    runner.out_tokens_npu = torch.zeros((sc, 2), dtype=torch.int32)
+    runner.out_logprobs_npu = torch.zeros((sc, 2), dtype=torch.int32)
+    runner.out_tokens_cpu = torch.zeros((2, sc, 2), dtype=torch.int32)
+    runner.out_logprobs_cpu = torch.zeros((2, sc, 2), dtype=torch.int32)
+    runner.dummy_slot = 7
+    runner.dummy_kv_page = 15
+
+    verify_calls: list[tuple[int, int, tuple[int, ...]]] = []
+
+    def _fake_verify_samp(plan, logits, num_seqs, q_start_np, total_tokens):
+        verify_calls.append((num_seqs, total_tokens, tuple(logits.shape)))
+
+    runner._apply_stochastic_verify_sampling = _fake_verify_samp
+
+    q_start = np.array([0, 4], dtype=np.int32)
+    plan = SimpleNamespace(
+        token_ids=lambda n: np.arange(10, 10 + n, dtype=np.int32),
+        positions=lambda n: np.arange(5, 5 + n, dtype=np.int32),
+        req_slot_ids=lambda n: np.zeros(n, dtype=np.int32),
+        query_start_loc=lambda n: q_start[:n],
+        seq_lens=lambda n: np.array([9], dtype=np.int32)[:n],
+        sample_row_indices=lambda n: np.arange(n, dtype=np.int32),
+        global_kv_page_table=lambda n: np.zeros((n, 16), dtype=np.int32),
+        compressor_slot_ids=lambda n: np.full(n, -1, dtype=np.int32),
+        replay_mask=lambda n: np.full(n, 0xFF, dtype=np.uint8),
+    )
+    hdr = SimpleNamespace(
+        step_id=1,
+        num_seqs=1,
+        num_encoder_tokens=4,
+        num_decoder_rows=4,
+        num_sample_rows=4,
+        decoder_graph_bucket=0,
+        is_dspark_verify=1,
+        flags=STEP_FLAG_SAMPLING,
+    )
+    runner.launch(plan, hdr)
+
+    assert vg.replay.call_count == 1
+    assert fused_g.replay.call_count == 0
+    assert verify_calls == [(1, 4, (4, 16))]
