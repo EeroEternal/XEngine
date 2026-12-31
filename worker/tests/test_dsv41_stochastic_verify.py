@@ -534,11 +534,16 @@ def _build_stub_ascend_runner(torch, *, width: int = 6, max_seqs: int = 4, dp_si
     return runner, vg, dg
 
 
-def test_ascend_dp1_uniform_and_ragged_stochastic_verify_graphs() -> None:
+def test_ascend_dp1_uniform_and_ragged_stochastic_verify_graphs(
+    guard_replay_buffers,
+) -> None:
     torch = pytest.importorskip("torch")
     from xengine_worker.shm_bridge import STEP_FLAG_SAMPLING
 
     runner, vg, _ = _build_stub_ascend_runner(torch, width=6, max_seqs=4)
+    guard_replay_buffers(
+        vg, runner, "token_ids_npu", "positions_npu", "logits_buf", "out_tokens_npu"
+    )
     drain_calls = []
     runner._drain_in_flight_npugraph = lambda: drain_calls.append(True)
     verify_calls: list[dict[str, object]] = []

@@ -1531,3 +1531,46 @@ def test_qwen35_dense_graph_sampling_requires_fresh_logits() -> None:
         }
         for call in calls
     ), message
+
+
+def _narrow_tree_state_indices(source: str) -> list[str]:
+    kernels = {"_gdn_tree_wy_sm120_kernel", "_gdn_tree_lazy_commit_kernel"}
+    missing = {(kernel, name) for kernel in kernels for name in ("i_v", "i_n", "i_hv", "idx", "row")}
+    missing.add(("_gdn_tree_lazy_commit_kernel", "node"))
+    for fn in ast.walk(ast.parse(source)):
+        if not isinstance(fn, ast.FunctionDef) or fn.name not in kernels:
+            continue
+        for node in ast.walk(fn):
+            if not isinstance(node, ast.Assign) or not isinstance(node.targets[0], ast.Name):
+                continue
+            key = (fn.name, node.targets[0].id)
+            cast = node.value
+            if (
+                isinstance(cast, ast.Call)
+                and isinstance(cast.func, ast.Attribute)
+                and cast.func.attr == "to"
+                and isinstance(cast.func.value, ast.Call)
+                and _attr_chain(cast.func.value.func) in {"tl.load", "tl.program_id"}
+                and len(cast.args) == 1
+                and _attr_chain(cast.args[0]) == "tl.int64"
+            ):
+                missing.discard(key)
+    return sorted(f"{kernel}:{name}" for kernel, name in missing)
+
+
+def test_tree_gdn_state_indices_widen_before_stride_arithmetic() -> None:
+    source = (WORKER_PKG / "kernels_sm120/tree_gdn.py").read_text()
+    narrow = _narrow_tree_state_indices(source)
+    assert not narrow, (
+        f"[XEngine-Offset-01] Missing wide indices {narrow} "
+        "| state offsets can exceed signed 32-bit range before pointer addition "
+        "| Fix: cast program IDs and slot indices to tl.int64 before multiplication."
+    )
+    for expr, expected in (
+        ("tl.program_id(1)", 2),
+        ("tl.load(h0_indices + i_n)", 2),
+        ("tl.load(row_ptr + i_n)", 2),
+        ("tl.load(path_ptr + i_n * N + step)", 1),
+    ):
+        altered = source.replace(f"{expr}.to(tl.int64)", expr)
+        assert len(_narrow_tree_state_indices(altered)) == expected

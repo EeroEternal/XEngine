@@ -106,7 +106,9 @@ def test_qwen4_ascend_apply_stochastic_verify_sampling_expands_per_row(
     assert runner.out_tokens_npu[:6, 1].tolist() == [200, 201, 202, 203, 204, 205]
 
 
-def test_qwen4_ascend_verify_graph_stochastic_skips_fused_mtp_and_samples_all_ranks() -> None:
+def test_qwen4_ascend_verify_graph_stochastic_skips_fused_mtp_and_samples_all_ranks(
+    guard_replay_buffers,
+) -> None:
     """Verify non-fused verify graph invokes stochastic verify sampling even on non-result TP ranks."""
     torch = pytest.importorskip("torch")
     from xengine_worker.models.qwen4_ascend import Qwen4AscendStepRunner
@@ -233,8 +235,27 @@ def test_qwen4_ascend_verify_graph_stochastic_skips_fused_mtp_and_samples_all_ra
         is_dspark_verify=1,
         flags=STEP_FLAG_SAMPLING,
     )
+    guard_replay_buffers(
+        vg, runner, "token_ids_npu", "positions_npu", "local_logits_buf", "out_tokens_npu"
+    )
     runner.launch(plan, hdr)
 
     assert vg.replay.call_count == 1
     assert fused_g.replay.call_count == 0
     assert verify_calls == [(1, 4, (4, 16))]
+
+
+def test_graph_guard_detects_reallocation_and_layout_drift(guard_replay_buffers) -> None:
+    torch = pytest.importorskip("torch")
+    original = torch.zeros((2, 2))
+    graph = MagicMock()
+    runner = SimpleNamespace(buf=original)
+    guard_replay_buffers(graph, runner, "buf")
+    original.fill_(1)
+    graph.replay()
+    for changed in (original.clone(), original.T):
+        runner.buf = changed
+        with pytest.raises(AssertionError, match="XEngine-Graph-01.*buf"):
+            graph.replay()
+    guard_replay_buffers(graph, runner, "buf")
+    graph.replay()

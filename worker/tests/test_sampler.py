@@ -1457,3 +1457,30 @@ def test_dist_topk_cross_path_batch_invariance_128_129_0(
             )
     assert out_128[0][0].item() in (5, 17)
     assert int(out_0[0].max().item()) < pad_vocab
+
+
+def test_penalty_slot_state_round_trip_after_wrap() -> None:
+    state = SlotPenaltyState(max_seqs=5, device=torch.device("cpu"), max_history=3)
+    fields = {
+        name for name, value in vars(state).items()
+        if isinstance(value, torch.Tensor) and state.max_seqs in value.shape
+    }
+    assert fields == {"slot_tokens", "slot_counts", "slot_write_pos"}, (
+        "[XEngine-SLOT-01] Unclassified penalty state "
+        "| migrating a partial slot changes token penalties "
+        "| Fix: include every per-slot tensor in the round-trip contract."
+    )
+    for token in [3, 1, 2, 0]:
+        state.record_sampled(torch.tensor([0]), torch.tensor([token]))
+    snapshot = {name: getattr(state, name)[0].clone() for name in fields}
+    for name, row in snapshot.items():
+        tensor = getattr(state, name)
+        tensor[0].zero_()
+        tensor[2].copy_(row)
+        assert torch.equal(tensor[2], row)
+    state.record_sampled(torch.tensor([2]), torch.tensor([3]))
+    actual = state.reset_and_apply_penalties(
+        torch.zeros((2, 4)), slots=torch.tensor([0, 2]), reset_mask=torch.zeros(2),
+        presence_penalties=torch.ones(2), frequency_penalties=torch.ones(2),
+    )
+    assert actual.tolist() == [[0, 0, 0, 0], [-2, 0, -2, -2]]
