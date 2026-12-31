@@ -79,6 +79,7 @@ fn test_state(phase: EngineState, handle: Option<ServeLoopHandle>) -> Arc<AppSta
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
@@ -1191,6 +1192,7 @@ async fn startup_publication_and_drain_during_starting_plus_early_stream_fault()
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
@@ -1608,6 +1610,7 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
@@ -1956,6 +1959,7 @@ fn metrics_exposes_spec_decode_three_state_contract() {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
@@ -2118,6 +2122,7 @@ async fn bearer_auth_protects_v1_admin_and_metrics_while_keeping_probes_open() {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
@@ -2282,6 +2287,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
@@ -2365,6 +2371,7 @@ async fn separate_admin_port_and_remote_peer_guard_block_unauthenticated_lan_dra
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
@@ -2764,6 +2771,7 @@ async fn tool_calling_non_streaming_and_streaming_deepseek_dsml() {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
@@ -2926,6 +2934,7 @@ fn json_test_state(handle: ServeLoopHandle) -> Arc<AppState> {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
@@ -3863,6 +3872,7 @@ fn vision_test_state(
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
@@ -4316,6 +4326,7 @@ async fn admin_hot_reload_enforces_opt_in_validation_and_roundtrip() {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
@@ -4352,6 +4363,94 @@ async fn admin_hot_reload_enforces_opt_in_validation_and_roundtrip() {
 
     enabled_handle.shutdown();
     let _ = enabled_handle.join(Duration::from_secs(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn otlp_posthoc_tracing_exports_root_ttft_and_decode_spans_after_chat_completion() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let collector = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let collector_addr = collector.local_addr().expect("addr");
+    let received = Arc::new(tokio::sync::Mutex::new(String::new()));
+    let recv_bg = Arc::clone(&received);
+    let collector_task = tokio::spawn(async move {
+        let (mut sock, _) = collector.accept().await.expect("accept");
+        let mut buf = vec![0u8; 16_384];
+        let n = sock.read(&mut buf).await.expect("read");
+        *recv_bg.lock().await = String::from_utf8_lossy(&buf[..n]).into_owned();
+        let _ = sock
+            .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}")
+            .await;
+    });
+
+    let mut cfg = crate::otlp::OtlpTraceConfig::new(
+        format!("http://{collector_addr}/v1/traces"),
+        "1.7.10".to_owned(),
+    )
+    .expect("otlp cfg");
+    cfg.flush_interval = Duration::from_millis(20);
+    let exporter = crate::otlp::OtlpTraceExporter::spawn(cfg).expect("spawn otlp");
+
+    let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+    handle.set_state(EngineState::Ready);
+    let state = Arc::new(AppState {
+        phase: handle.state_arc(),
+        handle: Mutex::new(Some(handle.clone())),
+        shutdown_requested: Arc::new(AtomicBool::new(false)),
+        api_key: None,
+        enable_hot_reload: false,
+        enable_sleep_mode: false,
+        allow_remote_metrics: true,
+        tokenizer: test_tokenizer(),
+        served_model_name: "xengine-otlp-test".to_owned(),
+        tokenizer_mode: "auto".to_owned(),
+        enable_prefix_caching: true,
+        speculative_enabled: false,
+        max_model_len: 4096,
+        page_block_tokens: 16,
+        max_pages_per_seq: 256,
+        num_kv_pages: AtomicUsize::new(4096),
+        created_at: 0,
+        started: Instant::now(),
+        request_counter: AtomicU64::new(0),
+        kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: Some(exporter.clone()),
+        retention: KvRetentionTable::new_shared(),
+        pd_role: Mutex::new(PdRoleState::default()),
+        identity: RuntimeIdentity::default_for_test(),
+    });
+    let addr = spawn_server(state).await;
+
+    let tp = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01";
+    let (status, _, body) = tokio::task::spawn_blocking(move || {
+        http(
+            addr,
+            "POST",
+            "/v1/chat/completions",
+            Some(r#"{"model":"xengine-otlp-test","messages":[{"role":"user","content":"hi"}],"max_tokens":2}"#),
+            &[("traceparent", tp)],
+        )
+    })
+    .await
+    .expect("join");
+    assert_eq!(status, 200, "chat completion failed: {body}");
+
+    tokio::time::timeout(Duration::from_secs(3), collector_task)
+        .await
+        .expect("collector timeout")
+        .expect("collector join");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(exporter.exported_spans(), 3);
+    let raw = received.lock().await;
+    assert!(raw.contains("4bf92f3577b34da6a3ce929d0e0e4736"), "{raw}");
+    assert!(raw.contains("00f067aa0ba902b7"), "{raw}");
+    assert!(raw.contains("xengine.chat_completions"), "{raw}");
+    assert!(raw.contains("xengine.ttft"), "{raw}");
+    assert!(raw.contains("xengine.decode"), "{raw}");
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
 }
 
 #[test]
@@ -4431,6 +4530,7 @@ async fn admin_sleep_and_wake_enforce_opt_in_validation_and_lifecycle() {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
@@ -4602,6 +4702,7 @@ async fn admin_pd_role_hot_switches_node_scoped_ep_lut_via_serve_loop() {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::with_ep_config("node", 4)),
         identity: RuntimeIdentity::default_for_test(),
@@ -5056,6 +5157,7 @@ fn test_state_with_identity(
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity,
@@ -5785,6 +5887,7 @@ async fn health_generate_render_fingerprint_and_vllm036_prometheus_metrics() {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp: None,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::default()),
         identity: RuntimeIdentity::default_for_test(),
