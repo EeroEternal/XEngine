@@ -99,6 +99,7 @@ def test_qwen4_warmup_waits_for_delayed_producer_stream():
     runner._barrier = lambda: None
     runner._reset_runtime_states = lambda: None
 
+    runner.dec_mode_gpu = torch.ones(1, dtype=torch.int32, device=dev)
     runner.dec_token_ids_gpu = torch.zeros(4, dtype=torch.int32, device=dev)
     runner.dec_positions_gpu = torch.zeros(4, dtype=torch.int32, device=dev)
     runner.dec_rope_positions_gpu = torch.zeros(4, dtype=torch.int32, device=dev)
@@ -365,3 +366,88 @@ def test_qwen4_mtp_batch_tail_graphs_lifecycle_cleanup():
     assert mtp.mtp_batch_tail_graphs == {}
     assert runner.mtp_drafter is None
     assert not runner._capture_stream.is_open
+
+
+def test_refresh_decode_metadata_capture_and_ragged_replay():
+    torch = pytest.importorskip("torch")
+    import numpy as np
+
+    from xengine_worker.models.qwen4_sm120 import Qwen4StepRunner
+
+    r = Qwen4StepRunner.__new__(Qwen4StepRunner)
+    r.max_graph_bucket = 4
+    r.max_pages_per_seq = 2
+    r.dummy_slot = 8
+    r._dec_mode_offset = 16
+    r._dec_pt_offset = 17
+    r.dec_io_cpu = torch.full((2, 25), 55, dtype=torch.int32)
+    r._dec_io_np = r.dec_io_cpu.numpy()
+    r.dec_io_gpu = torch.full((25,), 33, dtype=torch.int32)
+    r.dec_token_ids_gpu, r.dec_positions_gpu, r.dec_req_slot_ids_gpu, r.dec_seq_lens_gpu = (
+        r.dec_io_gpu[:16].view(4, 4).unbind()
+    )
+    r.dec_mode_gpu = r.dec_io_gpu[16:17]
+    r.dec_rope_positions_cpu = torch.zeros((2, 4), dtype=torch.int32)
+    r._dec_rope_positions_np = r.dec_rope_positions_cpu.numpy()
+    r.dec_rope_positions_gpu = torch.ones(4, dtype=torch.int32)
+    r._slot_mrope_deltas_np = np.array([2, -8, 0, 0], dtype=np.int32)
+    pointers = r.dec_io_gpu.data_ptr(), r.dec_rope_positions_gpu.data_ptr()
+    r.refresh_decode_metadata(0, 4, for_graph_replay=True)
+    assert r.dec_io_gpu[:17].tolist() == [0] * 8 + [8] * 4 + [0] * 5
+    for replay in (True, False):
+        r.refresh_decode_metadata(
+            2, 4, for_graph_replay=replay, use_dev_tok=replay, parity=1,
+            tok_np=np.array([4, 5]), pos_np=np.array([5, 6]),
+            slot_np=np.array([1, 0]), seq_lens_np=np.array([6, 7]), max_slot_end=2,
+        )
+        assert r.dec_io_gpu[:17].tolist() == [
+            4, 5, 0, 0, 5, 6, 0, 0, 1, 0, 8, 8, 6, 7, 0, 0, int(replay),
+        ]
+        assert r.dec_rope_positions_gpu.tolist() == [0, 8, 0, 0]
+        assert pointers == (r.dec_io_gpu.data_ptr(), r.dec_rope_positions_gpu.data_ptr())
+    with pytest.raises(ValueError):
+        r.refresh_decode_metadata(5, 4, for_graph_replay=True)
+
+
+def test_dsv41_refresh_decode_metadata_replay_and_stable_buffers():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    from xengine_worker.models.deepseek_v41_sm120 import DeepSeekV41Sm120StepRunner
+
+    r = DeepSeekV41Sm120StepRunner.__new__(DeepSeekV41Sm120StepRunner)
+    r.device = torch.device("cpu")
+    r._swa_pool = None
+    r.bt_width = 2
+    r._h2d_done_event = SimpleNamespace(record=lambda: None)
+    for name in (
+        "token_ids", "positions", "row_seq_ids", "row_comp_slots", "swa_write_slots",
+        "mla_write_pages", "lookback", "mla_bt", "swa_bt", "slots",
+    ):
+        shape = (4, 3) if name == "lookback" else (4, 2) if name.endswith("_bt") else (4,)
+        for location in ("cpu", "gpu"):
+            setattr(r, f"{name}_{location}", torch.full(
+                shape, 88, dtype=torch.int64 if name == "slots" else torch.int32,
+            ))
+    r.slot_last_tok_gpu = torch.tensor([7, 9], dtype=torch.int32)
+    r.slot_lb_gpu = torch.zeros((2, 3), dtype=torch.int32)
+
+    def pointers():
+        return {k: v.data_ptr() for k, v in vars(r).items() if k.endswith("_gpu")}
+
+    initial = pointers()
+    r.refresh_decode_metadata(0, 4, for_graph_replay=True)
+    assert not r.mla_bt_gpu.any()
+    for use_dev_tok in (False, True):
+        r.refresh_decode_metadata(
+            2, 4, for_graph_replay=True, use_dev_tok=use_dev_tok, tok_np=np.array([3, 4]),
+            slot_np=np.array([1, 0]), pos_np=np.array([1, 129]), prev_win_np=np.zeros((2, 3)),
+            pt_np=np.array([[1, 2], [3, 4]]),
+        )
+        assert r.token_ids_gpu.tolist() == ([9, 7, 0, 0] if use_dev_tok else [3, 4, 0, 0])
+        assert r.mla_write_pages_gpu.tolist() == [4, 3, 0, 0]
+        assert r.row_comp_slots_gpu.tolist() == [2, 1, 0, 0]
+        assert r.lookback_gpu[2:].eq(-1).all()
+        assert initial == pointers()
