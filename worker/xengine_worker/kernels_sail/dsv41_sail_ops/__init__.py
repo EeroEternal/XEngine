@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from xengine_worker.kernels_sail.dsv41_sail_ops.triton_kernels import (
-    _HAS_FLASH_MLA,
     is_flash_mla_available,
     _decode_e2m1_ue8m0_to_bf16,
     _mxfp4_moe_grouped_gate_up_kernel,
@@ -53,7 +52,6 @@ from xengine_worker.kernels_sail.dsv41_sail_ops.ops_moe_attn import (
 )
 
 __all__ = [
-    "_HAS_FLASH_MLA",
     "is_flash_mla_available",
     "_decode_e2m1_ue8m0_to_bf16",
     "_mxfp4_moe_grouped_gate_up_kernel",

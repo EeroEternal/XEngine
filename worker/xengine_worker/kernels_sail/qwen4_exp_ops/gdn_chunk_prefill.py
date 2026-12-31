@@ -1151,4 +1151,3 @@ class Qwen4MixedSplit(NamedTuple):
     short_max_q: int
     long_max_q: int
     long_query_start_loc: torch.Tensor
-

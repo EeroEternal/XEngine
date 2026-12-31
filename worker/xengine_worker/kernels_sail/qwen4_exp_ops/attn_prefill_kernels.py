@@ -1208,4 +1208,3 @@ def _qwen4_paged_gqa_verify_reduce_gated_kernel(
 
     g = tl.load(gate_ptr + (row * N_Q_HEADS + head) * 256 + d).to(tl.float32)
     tl.store(out_base + d, (acc * tl.sigmoid(g)).to(tl.bfloat16))
-

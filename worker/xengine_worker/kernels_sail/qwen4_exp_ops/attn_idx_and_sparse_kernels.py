@@ -1102,4 +1102,3 @@ def _qwen4_paged_gqa_decode_sparse_splitk_grouped_kernel(
         tl.where(l_i > 0.0, m_i * 0.6931471805599453 + tl.log(l_i), -1.0e30),
         mask=h_valid,
     )
-

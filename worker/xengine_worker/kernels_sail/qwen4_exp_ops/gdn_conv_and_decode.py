@@ -579,5 +579,3 @@ def qwen4_linear_attn_decode(
         num_warps=2,
     )
     return attn_normed_buf[:rows]
-
-

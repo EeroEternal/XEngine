@@ -845,5 +845,3 @@ def qwen4_paged_gqa_decode_gated(
         num_warps=4,
     )
     return out_buf[:rows]
-
-
