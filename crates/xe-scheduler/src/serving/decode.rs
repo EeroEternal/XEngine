@@ -263,10 +263,11 @@ impl ServingEngine {
             && active.iter().any(|seq| {
                 seq.prefilled_tokens == seq.prompt_tokens.len()
                     && !seq.pending_draft_tokens.is_empty()
-                    && (seq.generated_tokens.len() + 1 < seq.target_output_len
-                        || (self.speculative.verify_greedy_tail
-                            && !any_sampling
-                            && seq.generated_tokens.len() + 1 == seq.target_output_len))
+                    && self.speculative.can_verify_remaining(
+                        seq.target_output_len
+                            .saturating_sub(seq.generated_tokens.len()),
+                        any_sampling,
+                    )
             });
         if self.speculative.enabled() && !spec_bypassed {
             if !commit_tokens_immediately {

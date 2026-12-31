@@ -1320,6 +1320,15 @@ impl Default for SpeculativeConfig {
 }
 
 impl SpeculativeConfig {
+    pub(crate) fn can_verify_remaining(&self, remaining: usize, any_sampling: bool) -> bool {
+        // The final greedy target uses the same graph with zero real draft rows.
+        remaining > 1
+            || (remaining == 1
+                && self.verify_greedy_tail
+                && self.method == SpeculativeMethod::Mtp
+                && !any_sampling)
+    }
+
     pub fn enabled(&self) -> bool {
         self.method != SpeculativeMethod::None
     }
