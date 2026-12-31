@@ -2427,6 +2427,382 @@ fn optimistic_admission_and_lifo_decode_preemption_preserves_tokens_constraint_a
 }
 
 #[test]
+fn admission_headroom_grows_on_preemption_and_decays_on_clean_completions() {
+    let mut headroom = admission::AdmissionHeadroom::new(1, 8, 3);
+    assert_eq!(headroom.current_pages(), 1);
+    assert_eq!(headroom.admission_demand_pages(16, 128, 16, true), 2);
+    assert_eq!(headroom.admission_demand_pages(16, 128, 16, false), 9);
+
+    headroom.record_preemption();
+    assert_eq!(headroom.current_pages(), 2);
+    assert_eq!(headroom.admission_demand_pages(16, 128, 16, true), 3);
+
+    headroom.record_preemption();
+    headroom.record_preemption();
+    headroom.record_preemption();
+    assert_eq!(headroom.current_pages(), 8);
+    assert_eq!(headroom.preemption_count(), 4);
+
+    // 2 clean completions are not enough to decay; 3rd halves 8 -> 4.
+    headroom.record_completion();
+    headroom.record_completion();
+    assert_eq!(headroom.current_pages(), 8);
+    headroom.record_completion();
+    assert_eq!(headroom.current_pages(), 4);
+}
+
+#[test]
+fn snapshot_retraction_and_restore_preserves_state_and_fails_closed_on_bad_receipt() {
+    use xe_wire::{
+        KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_H2D, KV_TRANSFER_DIR_SLOT_D2H,
+        KV_TRANSFER_DIR_SLOT_H2D, KV_TRANSFER_STATUS_CHECKSUM_MISMATCH, KV_TRANSFER_STATUS_OK,
+        SeqStepOutput,
+    };
+
+    let page_block = 16usize;
+    let max_pages_per_seq = 8usize;
+    let kv_capacity = 4usize;
+    let dummy_page = kv_capacity as i32;
+
+    let slot_pool = SlotPool::new(4);
+    let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, kv_capacity);
+    let mut ledger = xe_kv::XeLedger::new(kv_capacity, 2, true).expect("ledger");
+    let mut shadow_pt = vec![dummy_page; 4 * max_pages_per_seq];
+    let mut dirty = EMPTY_DIRTY_PT_SLOTS;
+    let mut active = Vec::new();
+    let mut slot_to_active = vec![usize::MAX; 4];
+
+    let slot_lease = slot_pool.allocate().expect("slot");
+    let orig_admission = slot_lease.admission_id();
+    let slot_idx = slot_lease.id() as usize;
+    let l0 = kv_pool.allocate(1).expect("p0");
+    let l1 = kv_pool.allocate(1).expect("p1");
+    let p0 = l0.ids()[0];
+    let p1 = l1.ids()[0];
+    ledger.allocate_private_page(p0, 501).expect("alloc p0");
+    ledger.allocate_private_page(p1, 501).expect("alloc p1");
+    let page_ids = vec![p0, p1];
+    {
+        let mut pt = ShadowPageTableHandle::new(
+            &mut shadow_pt,
+            &mut dirty,
+            page_block,
+            max_pages_per_seq,
+            dummy_page,
+        );
+        pt.write_row(slot_idx, &page_ids);
+    }
+    let now = Instant::now();
+    active.push(ActiveSequence {
+        request_id: 501,
+        slot_lease,
+        prefix_lease: None,
+        kv_leases: vec![l0, l1],
+        page_ids,
+        prompt_tokens: vec![7; 16],
+        cache_key_tokens: None,
+        multimodal: None,
+        prefilled_tokens: 16,
+        computed_prompt_tokens: 16,
+        cached_prefix_tokens: 0,
+        initial_uncached_prompt_tokens: 16,
+        chunk_share_ceded_tokens: 0,
+        restore_checkpoint_id: -1,
+        pending_checkpoints: Vec::new(),
+        checkpoint_alloc_stopped: false,
+        current_seq_len: 28,
+        last_token: 99,
+        generated_tokens: (100..112).collect(),
+        generated_top2: Vec::new(),
+        pending_draft_tokens: Vec::new(),
+        ngram_index: None,
+        dspark_ctx_valid: false,
+        staged_verify: None,
+        target_output_len: 64,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        reserved_pages: 5,
+        permit_time: now,
+        submit_time: now,
+        first_token_time: Some(now),
+        last_token_time: Some(now),
+    });
+    slot_to_active[slot_idx] = 0;
+
+    // 1) Decode receipts from SeqStepOutput wire structs (require exact num_accepted == 3)
+    //    and verify duplicate op_index, truncated receipts, wrong direction, and wrong dram_slot fail closed.
+    let truncated_wire = [SeqStepOutput {
+        req_slot: 0,
+        num_accepted: 1,
+        accepted_tokens: [
+            KV_TRANSFER_STATUS_OK,
+            KV_TRANSFER_DIR_D2H,
+            10,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        next_draft_tokens: [0; 8],
+        accepted_logprobs_bits: [0; 8],
+    }];
+    assert!(admission::decode_kv_transfer_receipts(&truncated_wire).is_empty());
+
+    let wire_outs = [SeqStepOutput {
+        req_slot: 0,
+        num_accepted: 3,
+        accepted_tokens: [
+            KV_TRANSFER_STATUS_OK,
+            KV_TRANSFER_DIR_D2H,
+            10,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        next_draft_tokens: [0; 8],
+        accepted_logprobs_bits: [0; 8],
+    }];
+    let decoded = admission::decode_kv_transfer_receipts(&wire_outs);
+    assert_eq!(decoded.len(), 1);
+    assert!(decoded[0].is_ok());
+    assert_eq!(decoded[0].dram_slot_id, 10);
+
+    let two_ops = [
+        admission::SnapshotTransferOp {
+            device_id: 0,
+            dram_slot_id: 10,
+            direction: KV_TRANSFER_DIR_D2H,
+            admission_id: 0,
+        },
+        admission::SnapshotTransferOp {
+            device_id: 1,
+            dram_slot_id: 11,
+            direction: KV_TRANSFER_DIR_D2H,
+            admission_id: 0,
+        },
+    ];
+    // Duplicate op0 OK receipt MUST NOT mask missing op1.
+    let dup_receipts = [
+        admission::KvTransferReceipt {
+            op_index: 0,
+            status: KV_TRANSFER_STATUS_OK,
+            direction: KV_TRANSFER_DIR_D2H,
+            dram_slot_id: 10,
+        },
+        admission::KvTransferReceipt {
+            op_index: 0,
+            status: KV_TRANSFER_STATUS_OK,
+            direction: KV_TRANSFER_DIR_D2H,
+            dram_slot_id: 10,
+        },
+    ];
+    assert!(!admission::all_kv_transfer_receipts_ok(
+        &two_ops,
+        &dup_receipts
+    ));
+    // Wrong direction on op1 MUST fail closed.
+    let wrong_dir = [
+        dup_receipts[0],
+        admission::KvTransferReceipt {
+            op_index: 1,
+            status: KV_TRANSFER_STATUS_OK,
+            direction: KV_TRANSFER_DIR_H2D,
+            dram_slot_id: 11,
+        },
+    ];
+    assert!(!admission::all_kv_transfer_receipts_ok(
+        &two_ops, &wrong_dir
+    ));
+    // Wrong dram_slot_id on op1 MUST fail closed.
+    let wrong_slot = [
+        dup_receipts[0],
+        admission::KvTransferReceipt {
+            op_index: 1,
+            status: KV_TRANSFER_STATUS_OK,
+            direction: KV_TRANSFER_DIR_D2H,
+            dram_slot_id: 99,
+        },
+    ];
+    assert!(!admission::all_kv_transfer_receipts_ok(
+        &two_ops,
+        &wrong_slot
+    ));
+
+    // 2) Failed D2H receipt keeps active sequence untouched.
+    let mut pt = ShadowPageTableHandle::new(
+        &mut shadow_pt,
+        &mut dirty,
+        page_block,
+        max_pages_per_seq,
+        dummy_page,
+    );
+    let mut ctx = admission::SnapshotStateContext {
+        active: &mut active,
+        slot_to_active: &mut slot_to_active,
+        page_table: &mut pt,
+        ledger: Some(&mut ledger),
+    };
+    let rejected =
+        admission::retract_active_sequence_to_snapshot(0, &mut ctx, vec![10, 11], Some(3), |ops| {
+            assert_eq!(ops.len(), 3);
+            assert_eq!(ops[2].direction, KV_TRANSFER_DIR_SLOT_D2H);
+            assert_eq!(ops[2].admission_id, orig_admission);
+            Ok(vec![
+                admission::KvTransferReceipt {
+                    op_index: 0,
+                    status: KV_TRANSFER_STATUS_OK,
+                    direction: KV_TRANSFER_DIR_D2H,
+                    dram_slot_id: 10,
+                },
+                admission::KvTransferReceipt {
+                    op_index: 1,
+                    status: KV_TRANSFER_STATUS_CHECKSUM_MISMATCH,
+                    direction: KV_TRANSFER_DIR_D2H,
+                    dram_slot_id: 11,
+                },
+                admission::KvTransferReceipt {
+                    op_index: 2,
+                    status: KV_TRANSFER_STATUS_OK,
+                    direction: KV_TRANSFER_DIR_SLOT_D2H,
+                    dram_slot_id: 3,
+                },
+            ])
+        })
+        .expect("retract call");
+    assert!(rejected.is_none());
+    assert_eq!(ctx.active.len(), 1);
+
+    // 3) All-OK D2H retracts sequence, frees HBM pages, and preserves admission_id.
+    let snapshot =
+        admission::retract_active_sequence_to_snapshot(0, &mut ctx, vec![10, 11], Some(3), |ops| {
+            Ok(ops
+                .iter()
+                .enumerate()
+                .map(|(idx, op)| admission::KvTransferReceipt {
+                    op_index: idx as u32,
+                    status: KV_TRANSFER_STATUS_OK,
+                    direction: op.direction,
+                    dram_slot_id: op.dram_slot_id,
+                })
+                .collect())
+        })
+        .expect("retract")
+        .expect("snapshot");
+    assert!(ctx.active.is_empty());
+    assert_eq!(kv_pool.available(), kv_capacity);
+    assert_eq!(snapshot.required_hbm_pages(), 2);
+    assert_eq!(snapshot.admission_id, orig_admission);
+    ctx.ledger
+        .as_ref()
+        .expect("ledger")
+        .verify_full_conservation()
+        .expect("conservation after retract");
+
+    // 4) Restore succeeds with zero recomputation and identical admission_id.
+    let restored = admission::restore_retracted_snapshot(
+        snapshot,
+        1,
+        page_block,
+        &kv_pool,
+        &slot_pool,
+        &mut ctx,
+        |ops| {
+            assert_eq!(ops.len(), 3);
+            assert_eq!(ops[0].direction, KV_TRANSFER_DIR_H2D);
+            assert_eq!(ops[2].direction, KV_TRANSFER_DIR_SLOT_H2D);
+            assert_eq!(ops[2].admission_id, orig_admission);
+            Ok(ops
+                .iter()
+                .enumerate()
+                .map(|(idx, op)| admission::KvTransferReceipt {
+                    op_index: idx as u32,
+                    status: KV_TRANSFER_STATUS_OK,
+                    direction: op.direction,
+                    dram_slot_id: op.dram_slot_id,
+                })
+                .collect())
+        },
+    )
+    .expect("restore");
+    let restored_idx = match restored {
+        Ok(idx) => idx,
+        Err(_) => panic!("expected zero-recompute restore to succeed"),
+    };
+    assert_eq!(ctx.active[restored_idx].request_id, 501);
+    assert_eq!(
+        ctx.active[restored_idx].slot_lease.admission_id(),
+        orig_admission
+    );
+    assert_eq!(ctx.active[restored_idx].current_seq_len, 28);
+    assert_eq!(ctx.active[restored_idx].generated_tokens.len(), 12);
+    assert_eq!(ctx.active[restored_idx].prefilled_tokens, 16);
+    ctx.ledger
+        .as_ref()
+        .expect("ledger")
+        .verify_full_conservation()
+        .expect("conservation after restore");
+
+    // 5) Retract again, then corrupt H2D receipt -> fails closed into recompute PendingRequest with zero leaked leases.
+    let snap2 = admission::retract_active_sequence_to_snapshot(
+        restored_idx,
+        &mut ctx,
+        vec![20, 21],
+        Some(4),
+        |ops| {
+            Ok(ops
+                .iter()
+                .enumerate()
+                .map(|(idx, op)| admission::KvTransferReceipt {
+                    op_index: idx as u32,
+                    status: KV_TRANSFER_STATUS_OK,
+                    direction: op.direction,
+                    dram_slot_id: op.dram_slot_id,
+                })
+                .collect())
+        },
+    )
+    .expect("retract2")
+    .expect("snap2");
+    let fallback = admission::restore_retracted_snapshot(
+        snap2,
+        1,
+        page_block,
+        &kv_pool,
+        &slot_pool,
+        &mut ctx,
+        |ops| {
+            Ok(ops
+                .iter()
+                .enumerate()
+                .map(|(idx, op)| admission::KvTransferReceipt {
+                    op_index: idx as u32,
+                    status: if idx == 2 {
+                        KV_TRANSFER_STATUS_CHECKSUM_MISMATCH
+                    } else {
+                        KV_TRANSFER_STATUS_OK
+                    },
+                    direction: op.direction,
+                    dram_slot_id: op.dram_slot_id,
+                })
+                .collect())
+        },
+    )
+    .expect("restore fallback");
+    let pending = match fallback {
+        Err(req) => req,
+        Ok(_) => panic!("corrupted restore must fail closed into recompute"),
+    };
+    assert_eq!(pending.request_id, 501);
+    assert_eq!(pending.prompt_tokens.len(), 28);
+    assert_eq!(pending.target_output_len, 52);
+    assert_eq!(kv_pool.available(), kv_capacity);
+    assert_eq!(slot_pool.available(), 4);
+}
+
+#[test]
 fn xe_ledger_wired_alloc_promote_dedup_evict_fence_drain_and_quarantine() {
     let page_block = 16usize;
     let max_pages_per_seq = 8usize;

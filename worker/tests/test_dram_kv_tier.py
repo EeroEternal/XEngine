@@ -453,3 +453,324 @@ def test_host_dram_kv_tier_fail_stops_on_copy_engine_error_and_opt_in_try_transf
     assert outcome.skipped is True
     assert calls == 1
     tier.close()
+
+
+def test_execute_transfers_with_receipts_page_and_slot_state() -> None:
+    from xengine_worker.kv_dram_tier import (
+        KV_TRANSFER_DIR_D2H,
+        KV_TRANSFER_DIR_H2D,
+        KV_TRANSFER_DIR_SLOT_D2H,
+        KV_TRANSFER_DIR_SLOT_H2D,
+        KV_TRANSFER_STATUS_CHECKSUM_MISMATCH,
+        KV_TRANSFER_STATUS_OK,
+    )
+    from xengine_worker.sampler import SlotPenaltyState
+    from xengine_worker.slot_state import HostSlotSnapshotPool, SlotStateLayout
+
+    layer = torch.arange(4 * 8, dtype=torch.int32).reshape(4, 8)
+    tier = HostDramKvTier(
+        [layer], total_hbm_blocks=4, num_dram_blocks=4, device=torch.device("cpu")
+    )
+    state = SlotPenaltyState(max_seqs=4, device=torch.device("cpu"), max_history=3)
+    state.reset_and_apply_penalties(
+        torch.zeros((1, 8), dtype=torch.float32),
+        slots=torch.tensor([0], dtype=torch.int64),
+        reset_mask=torch.tensor([1], dtype=torch.int64),
+        presence_penalties=torch.tensor([1], dtype=torch.int64),
+        frequency_penalties=torch.tensor([1], dtype=torch.int64),
+        admission_ids=torch.tensor([12], dtype=torch.int64),
+    )
+    state.record_sampled(
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([5], dtype=torch.int64),
+    )
+    pool = HostSlotSnapshotPool(SlotStateLayout({"penalty": state}), num_snapshot_slots=2)
+
+    # Mixed page D2H + slot-state D2H produces two OK receipts convertible to SeqResult.
+    receipts = tier.execute_transfers_with_receipts(
+        np.array([1, 0], dtype=np.int32),
+        np.array([2, 0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_SLOT_D2H], dtype=np.int32),
+        2,
+        slot_snapshot_pool=pool,
+        admission_ids=np.array([0, 12], dtype=np.int64),
+    )
+    assert [r.status for r in receipts] == [KV_TRANSFER_STATUS_OK, KV_TRANSFER_STATUS_OK]
+    seq_res = receipts[1].to_seq_result()
+    assert seq_res.req_slot == 1
+    assert seq_res.accepted_tokens == [KV_TRANSFER_STATUS_OK, KV_TRANSFER_DIR_SLOT_D2H, 0]
+
+    # Zero page 3 and slot 2, restore both, verify exact match.
+    layer[3].zero_()
+    restore_receipts = tier.execute_transfers_with_receipts(
+        np.array([3, 2], dtype=np.int32),
+        np.array([2, 0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_H2D, KV_TRANSFER_DIR_SLOT_H2D], dtype=np.int32),
+        2,
+        slot_snapshot_pool=pool,
+        admission_ids=np.array([0, 12], dtype=np.int64),
+    )
+    assert [r.status for r in restore_receipts] == [KV_TRANSFER_STATUS_OK, KV_TRANSFER_STATUS_OK]
+    assert torch.equal(layer[3], layer[1])
+    assert int(state.slot_counts[2].item()) == 1
+
+    # Checksum-corrupted slot restore returns KV_TRANSFER_STATUS_CHECKSUM_MISMATCH.
+    assert pool.snapshot_slot(2, 1, 12) == KV_TRANSFER_STATUS_OK
+    pool._arena[1, -1] ^= 0x01
+    bad = tier.execute_transfers_with_receipts(
+        np.array([3], dtype=np.int32),
+        np.array([1], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_SLOT_H2D], dtype=np.int32),
+        1,
+        slot_snapshot_pool=pool,
+        admission_ids=np.array([12], dtype=np.int64),
+    )
+    assert [r.status for r in bad] == [KV_TRANSFER_STATUS_CHECKSUM_MISMATCH]
+
+    # Without a slot_snapshot_pool, SLOT_D2H/SLOT_H2D must explicitly return NOT_SUPPORTED.
+    from xengine_worker.kv_dram_tier import KV_TRANSFER_STATUS_NOT_SUPPORTED
+
+    unsupported = tier.execute_transfers_with_receipts(
+        np.array([0], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_SLOT_D2H], dtype=np.int32),
+        1,
+        slot_snapshot_pool=None,
+        admission_ids=np.array([12], dtype=np.int64),
+    )
+    assert [r.status for r in unsupported] == [KV_TRANSFER_STATUS_NOT_SUPPORTED]
+    tier.close()
+
+
+def test_real_step_plan_view_to_runner_execute_kv_transfer_and_multirank_aggregation() -> None:
+    from types import SimpleNamespace
+
+    from xengine_worker.kv_dram_tier import (
+        KV_TRANSFER_DIR_D2H,
+        KV_TRANSFER_DIR_SLOT_D2H,
+        KV_TRANSFER_STATUS_IO_ERROR,
+        KV_TRANSFER_STATUS_OK,
+        KV_TRANSFER_STATUS_SLOT_MISMATCH,
+        KvTransferOpReceipt,
+        aggregate_kv_transfer_receipts,
+    )
+    from xengine_worker.models.deepseek_v41_ascend import DeepSeekV41AscendStepRunner
+    from xengine_worker.models.deepseek_v41_sm120 import DeepSeekV41Sm120StepRunner
+    from xengine_worker.sampler import SlotPenaltyState
+    from xengine_worker.shm_bridge import (
+        ShmGeometry,
+        StepHeader,
+        StepPlanLayout,
+        StepPlanView,
+    )
+    from xengine_worker.slot_state import HostSlotSnapshotPool, SlotStateLayout
+
+    geom = ShmGeometry(
+        world_size=2,
+        max_seqs=4,
+        max_step_tokens=8,
+        max_decoder_rows=8,
+        max_pages_per_seq=4,
+        page_block_tokens=16,
+        spec_verify_width=1,
+    )
+    layout = StepPlanLayout.compute(geom)
+    backing = bytearray(layout.total_slot_bytes)
+
+    class _MemBridge:
+        superblock = SimpleNamespace(
+            geometry=geom,
+            plan_slot_offsets=[0, layout.total_slot_bytes],
+        )
+        _mapping = backing
+
+        def array(self, *, offset: int, count: int, dtype: np.dtype) -> np.ndarray:
+            return np.frombuffer(self._mapping, dtype=dtype, count=count, offset=offset)
+
+    plan = StepPlanView(bridge=_MemBridge(), base=0, layout=layout)
+    # Populate a real StepPlanView slot: op0 = page D2H (hbm 1 -> dram 2), op1 = slot D2H (slot 0 -> dram 0, adm 17).
+    plan.token_ids(2)[:] = np.array([1, 0], dtype=np.int32)
+    plan.positions(2)[:] = np.array([2, 0], dtype=np.int32)
+    plan.req_slot_ids(2)[:] = np.array([KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_SLOT_D2H], dtype=np.int32)
+    plan.admission_ids()[:2] = np.array([0, 17], dtype=np.int64)
+    header = StepHeader(
+        step_id=1,
+        opcode=4,
+        num_seqs=2,
+        num_encoder_tokens=2,
+        encoder_graph_bucket=0,
+        num_decoder_rows=2,
+        decoder_graph_bucket=0,
+        num_sample_rows=1,
+        is_dspark_verify=0,
+        flags=0,
+    )
+
+    # Confirm real StepPlanView.admission_ids() takes no positional count argument.
+    admission_fn: object = plan.admission_ids
+    assert callable(admission_fn)
+    with pytest.raises(TypeError):
+        admission_fn(2)
+
+    class _StubEvent:
+        def record(self) -> None:
+            return None
+
+        def synchronize(self) -> None:
+            return None
+
+        def elapsed_time(self, _other: object) -> float:
+            return 0.05
+
+    layer = torch.arange(4 * 8, dtype=torch.int32).reshape(4, 8)
+    tier = HostDramKvTier(
+        [layer], total_hbm_blocks=4, num_dram_blocks=4, device=torch.device("cpu")
+    )
+    state = SlotPenaltyState(max_seqs=4, device=torch.device("cpu"), max_history=3)
+    state.reset_and_apply_penalties(
+        torch.zeros((1, 8), dtype=torch.float32),
+        slots=torch.tensor([0], dtype=torch.int64),
+        reset_mask=torch.tensor([1], dtype=torch.int64),
+        presence_penalties=torch.tensor([1], dtype=torch.int64),
+        frequency_penalties=torch.tensor([1], dtype=torch.int64),
+        admission_ids=torch.tensor([17], dtype=torch.int64),
+    )
+    pool = HostSlotSnapshotPool(SlotStateLayout({"penalty": state}), num_snapshot_slots=2)
+
+    # 1) SM120 runner with real StepPlanView -> executes cleanly and aggregates rank 1 failure.
+    sm120_runner = DeepSeekV41Sm120StepRunner.__new__(DeepSeekV41Sm120StepRunner)
+    sm120_runner.dram_kv_tier = tier
+    sm120_runner.slot_snapshot_pool = pool
+    sm120_runner.shared_l2_client = None
+    sm120_runner.runtime_config = SimpleNamespace(dram_skip_swa=False)
+    sm120_runner.start_events = [_StubEvent()]
+    sm120_runner.end_events = [_StubEvent()]
+    sm120_runner.is_result_rank = True
+    sm120_runner.world_size = 1
+    exec_us, ok_out = sm120_runner.execute_kv_transfer(plan, header)
+    assert exec_us >= 1
+    assert [r.accepted_tokens for r in ok_out] == [
+        [KV_TRANSFER_STATUS_OK, KV_TRANSFER_DIR_D2H, 2],
+        [KV_TRANSFER_STATUS_OK, KV_TRANSFER_DIR_SLOT_D2H, 0],
+    ]
+
+    # Multi-rank negative test: rank 0 OK, rank 1 fails op 1 with SLOT_MISMATCH -> rank 0 MUST report failure.
+    sm120_runner.world_size = 2
+    sm120_runner._kv_transfer_receipt_reducer = lambda rank0_statuses: [
+        max(rank0_statuses[0], KV_TRANSFER_STATUS_OK),
+        max(rank0_statuses[1], KV_TRANSFER_STATUS_SLOT_MISMATCH),
+    ]
+    _, rank1_fail_out = sm120_runner.execute_kv_transfer(plan, header)
+    assert [r.accepted_tokens for r in rank1_fail_out] == [
+        [KV_TRANSFER_STATUS_OK, KV_TRANSFER_DIR_D2H, 2],
+        [KV_TRANSFER_STATUS_SLOT_MISMATCH, KV_TRANSFER_DIR_SLOT_D2H, 0],
+    ]
+
+    # 2) Ascend runner with real StepPlanView -> executes cleanly and aggregates rank 1 failure.
+    ascend_runner = DeepSeekV41AscendStepRunner.__new__(DeepSeekV41AscendStepRunner)
+    ascend_runner.dram_kv_tier = tier
+    ascend_runner.slot_snapshot_pool = pool
+    ascend_runner.num_kv_pages = 3
+    ascend_runner.dp_size = 1
+    ascend_runner._dp_page_valid_mask = None
+    ascend_runner.start_events = [_StubEvent()]
+    ascend_runner.end_events = [_StubEvent()]
+    ascend_runner._record_obs = lambda _name, _us: None
+    ascend_runner.is_result_rank = True
+    ascend_runner.world_size = 2
+    ascend_runner._kv_transfer_receipt_reducer = lambda rank0_statuses: [
+        max(rank0_statuses[0], KV_TRANSFER_STATUS_IO_ERROR),
+        max(rank0_statuses[1], KV_TRANSFER_STATUS_OK),
+    ]
+    _, asc_fail_out = ascend_runner.execute_kv_transfer(plan, header)
+    assert [r.accepted_tokens for r in asc_fail_out] == [
+        [KV_TRANSFER_STATUS_IO_ERROR, KV_TRANSFER_DIR_D2H, 2],
+        [KV_TRANSFER_STATUS_OK, KV_TRANSFER_DIR_SLOT_D2H, 0],
+    ]
+
+    # 3) Multi-rank fail-closed when world_size > 1 without initialized distributed backend.
+    unreduced = [
+        KvTransferOpReceipt(0, KV_TRANSFER_STATUS_OK, KV_TRANSFER_DIR_D2H, 2),
+    ]
+    fail_closed = aggregate_kv_transfer_receipts(unreduced, world_size=2)
+    assert fail_closed[0].status == KV_TRANSFER_STATUS_IO_ERROR
+
+    # 4) Exact snapshot path MUST return NOT_SUPPORTED under incomplete SWA or lossy int8,
+    #    while ordinary APC (`num_sample_rows=0`, page-only) remains unaffected.
+    from xengine_worker.kv_dram_tier import KV_TRANSFER_STATUS_NOT_SUPPORTED
+
+    sm120_runner.world_size = 1
+    sm120_runner._kv_transfer_receipt_reducer = None
+
+    # 4a) SM120 dram_skip_swa=True -> exact snapshot rejected with NOT_SUPPORTED.
+    sm120_runner.runtime_config = SimpleNamespace(dram_skip_swa=True)
+    sm120_runner._swa_pool = None
+    _, skip_swa_out = sm120_runner.execute_kv_transfer(plan, header)
+    assert [r.accepted_tokens for r in skip_swa_out] == [
+        [KV_TRANSFER_STATUS_NOT_SUPPORTED, KV_TRANSFER_DIR_D2H, 2],
+        [KV_TRANSFER_STATUS_NOT_SUPPORTED, KV_TRANSFER_DIR_SLOT_D2H, 0],
+    ]
+
+    # Ordinary APC path (`num_sample_rows=0`, D2H-only) still succeeds under dram_skip_swa=True.
+    apc_header = StepHeader(
+        step_id=2,
+        opcode=4,
+        num_seqs=1,
+        num_encoder_tokens=1,
+        encoder_graph_bucket=0,
+        num_decoder_rows=1,
+        decoder_graph_bucket=0,
+        num_sample_rows=0,
+        is_dspark_verify=0,
+        flags=0,
+    )
+    apc_us = sm120_runner.execute_kv_transfer(plan, apc_header)
+    assert isinstance(apc_us, int) and apc_us >= 1
+
+    # 4b) SM120 decoupled _swa_pool -> exact snapshot rejected with NOT_SUPPORTED.
+    sm120_runner.runtime_config = SimpleNamespace(dram_skip_swa=False)
+    sm120_runner._swa_pool = object()
+    _, swa_pool_out = sm120_runner.execute_kv_transfer(plan, header)
+    assert [r.accepted_tokens[0] for r in swa_pool_out] == [
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+    ]
+    sm120_runner._swa_pool = None
+
+    # 4c) Lossy int8 codec -> exact snapshot rejected on both SM120 and Ascend.
+    int8_layer = torch.zeros((4, 64), dtype=torch.bfloat16)
+    int8_tier = HostDramKvTier(
+        [int8_layer],
+        total_hbm_blocks=4,
+        num_dram_blocks=4,
+        device=torch.device("cpu"),
+        codec="int8",
+    )
+    sm120_runner.dram_kv_tier = int8_tier
+    _, int8_sm120_out = sm120_runner.execute_kv_transfer(plan, header)
+    assert [r.accepted_tokens[0] for r in int8_sm120_out] == [
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+    ]
+
+    ascend_runner.world_size = 1
+    ascend_runner._kv_transfer_receipt_reducer = None
+    ascend_runner.dram_kv_tier = int8_tier
+    ascend_runner.swa_pool = None
+    _, int8_asc_out = ascend_runner.execute_kv_transfer(plan, header)
+    assert [r.accepted_tokens[0] for r in int8_asc_out] == [
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+    ]
+
+    # 4d) Ascend decoupled swa_pool -> exact snapshot rejected with NOT_SUPPORTED.
+    ascend_runner.dram_kv_tier = tier
+    ascend_runner.swa_pool = object()
+    _, swa_asc_out = ascend_runner.execute_kv_transfer(plan, header)
+    assert [r.accepted_tokens[0] for r in swa_asc_out] == [
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+    ]
+
+    int8_tier.close()
+    tier.close()

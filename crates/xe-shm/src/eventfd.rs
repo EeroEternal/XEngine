@@ -47,6 +47,15 @@ impl EventFd {
         self.fd.as_raw_fd()
     }
 
+    /// Duplicate the underlying `eventfd` descriptor for cross-thread test workers.
+    pub fn try_clone(&self) -> Result<Self> {
+        let fd = self
+            .fd
+            .try_clone()
+            .map_err(|err| ShmError::new("eventfd try_clone", err))?;
+        Ok(Self { fd })
+    }
+
     /// Add `value` to the kernel counter.
     pub fn write(&self, value: u64) -> Result<()> {
         loop {

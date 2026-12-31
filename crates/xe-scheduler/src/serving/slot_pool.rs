@@ -109,6 +109,43 @@ impl SlotPool {
             admission_id,
         })
     }
+
+    /// Allocate a free physical slot bound to an existing `admission_id` (used when restoring a
+    /// retracted snapshot so `SlotStateLayout` verifies original sequence identity).
+    pub fn allocate_for_restore(&self, dp_width: usize, admission_id: i64) -> Option<SlotLease> {
+        if admission_id <= 0 {
+            return None;
+        }
+        let dp_w = dp_width.clamp(1, 4);
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut best: Option<(usize, usize, u32, usize)> = None;
+        for r in 0..4 {
+            if let Some(&cand_slot) = guard.free_by_mod4[r].last() {
+                let _ = r % dp_w;
+                let mod2_cnt = guard.active_by_mod4[r & 1] + guard.active_by_mod4[(r & 1) + 2];
+                let mod4_cnt = guard.active_by_mod4[r];
+                let key = (mod2_cnt, mod4_cnt, cand_slot, r);
+                if best.is_none_or(|cur| key < cur) {
+                    best = Some(key);
+                }
+            }
+        }
+        let (_, _, _, best_r) = best?;
+        let slot = guard.free_by_mod4[best_r].pop()?;
+        if admission_id > guard.last_admission {
+            guard.last_admission = admission_id;
+        }
+        guard.active_by_mod4[best_r] += 1;
+        guard.available = guard.available.saturating_sub(1);
+        Some(SlotLease {
+            pool: Arc::clone(&self.inner),
+            slot: Some(slot),
+            admission_id,
+        })
+    }
 }
 
 /// RAII handle returning a request slot ID to [`SlotPool`] on `Drop` without panicking.
@@ -264,6 +301,18 @@ impl<'a> ShadowPageTableHandle<'a> {
     #[inline]
     pub(crate) fn clear_row(&mut self, slot_id: usize) {
         self.clear_suffix(slot_id, 0, self.max_pages_per_seq);
+    }
+
+    #[inline]
+    pub(crate) fn write_row(&mut self, slot_id: usize, page_ids: &[i32]) {
+        let len = page_ids.len().min(self.max_pages_per_seq);
+        let row_base = slot_id * self.max_pages_per_seq;
+        self.shadow_page_table[row_base..row_base + len].copy_from_slice(&page_ids[..len]);
+        if len < self.max_pages_per_seq {
+            self.shadow_page_table[row_base + len..row_base + self.max_pages_per_seq]
+                .fill(self.dummy_page);
+        }
+        mark_dirty_pt_range(self.dirty_pt_slots, slot_id, 0, self.max_pages_per_seq);
     }
 }
 

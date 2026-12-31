@@ -688,6 +688,7 @@ fn run_loop(
                             && !sleeping
                             && online.published_ahead.is_none()
                             && online.pre_staged.is_none()
+                            && engine.retracted_snapshot_count() == 0
                             && pending_hot_reloads.is_empty()
                             && pending_ep_updates.is_empty()
                             && pending_power_ops.is_empty();
@@ -784,7 +785,9 @@ fn run_loop(
                         metrics.rejected_overloaded.fetch_add(1, Ordering::Relaxed);
                         Err(SubmitError::Overloaded)
                     } else {
-                        let was_idle = online.active.is_empty() && online.waiting.is_empty();
+                        let was_idle = online.active.is_empty()
+                            && online.waiting.is_empty()
+                            && engine.retracted_snapshot_count() == 0;
                         let request_id = online.next_request_id;
                         online.next_request_id += 1;
                         let now = Instant::now();
@@ -931,15 +934,20 @@ fn run_loop(
             while let Some(req) = held_waiting.pop_front() {
                 online.waiting.push_back(req);
             }
-            // Drain deadline reached or process exiting: cancel all remaining queued/active work.
+            // Drain deadline reached or process exiting: cancel all remaining queued/active/retracted work.
             for req in &online.waiting {
                 online.cancelled.insert(req.request_id as u64);
             }
             for seq in &online.active {
                 online.cancelled.insert(seq.request_id as u64);
             }
+            for req_id in engine.retracted_snapshot_request_ids() {
+                online.cancelled.insert(req_id);
+            }
         }
 
+        let retracted_changed =
+            reclaim_cancelled_retracted_snapshots(&mut engine, &mut online, &metrics);
         let geometry = engine.coordinator.config().geometry;
         let page_block_tokens = geometry.page_block_tokens as usize;
         let max_pages_per_seq = geometry.max_pages_per_seq as usize;
@@ -957,8 +965,10 @@ fn run_loop(
             &mut online,
             &metrics,
         ) {
-            Ok(true) => update_gauges(&engine, &online, &metrics),
-            Ok(false) => {}
+            Ok(changed) if changed || retracted_changed => {
+                update_gauges(&engine, &online, &metrics)
+            }
+            Ok(_) => {}
             Err(err) => {
                 fault = Some(err.to_string());
                 break;
@@ -969,6 +979,7 @@ fn run_loop(
             && online.published_ahead.is_none()
             && online.active.is_empty()
             && online.waiting.is_empty()
+            && engine.retracted_snapshot_count() == 0
         {
             break;
         }
@@ -1011,7 +1022,10 @@ fn run_loop(
             while let Some(req) = online.waiting.pop_front() {
                 held_waiting.push_back(req);
             }
-            if online.published_ahead.is_none() && online.active.is_empty() {
+            if online.published_ahead.is_none()
+                && online.active.is_empty()
+                && engine.retracted_snapshot_count() == 0
+            {
                 online.pre_staged = None;
                 while let Some(item) = pending_hot_reloads.pop_front() {
                     if sleeping {
@@ -1054,6 +1068,7 @@ fn run_loop(
             && online.published_ahead.is_none()
             && online.active.is_empty()
             && online.waiting.is_empty()
+            && engine.retracted_snapshot_count() == 0
         {
             online.pre_staged = None;
             while let Some(item) = pending_power_ops.pop_front() {
@@ -1117,7 +1132,8 @@ fn run_loop(
         if sleeping
             || (online.published_ahead.is_none()
                 && online.active.is_empty()
-                && online.waiting.is_empty())
+                && online.waiting.is_empty()
+                && engine.retracted_snapshot_count() == 0)
         {
             metrics.transition_activity(if draining {
                 EngineActivityState::Draining
@@ -1175,6 +1191,7 @@ fn run_loop(
         eprintln!("xengine_serve engine faulted: {message}");
         engine.poisoned = true;
         state.store(EngineState::Faulted as u8, Ordering::Release);
+        engine.clear_retracted_snapshots();
         let geom = engine.coordinator.config().geometry;
         let dummy_page = dummy_page_value(&engine);
         let mut page_table = ShadowPageTableHandle::new(
@@ -1327,6 +1344,42 @@ fn retire_active_at(
     }
     drop(finished);
     Ok(())
+}
+
+/// Reclaim cancelled or stop-string-completed sequences parked in host-DRAM snapshots.
+/// Retracted snapshots are not in-flight on GPU, so releasing them and returning their
+/// DRAM/slot-state slots is always safe immediately.
+fn reclaim_cancelled_retracted_snapshots(
+    engine: &mut ServingEngine,
+    online: &mut OnlineState,
+    metrics: &OnlineMetrics,
+) -> bool {
+    let removed = engine.cancel_retracted_snapshots(&online.cancelled, &online.completed_stops);
+    if removed.is_empty() {
+        return false;
+    }
+    for (id, is_stop, cached_tokens) in removed {
+        online.cancelled.remove(&id);
+        online.completed_stops.remove(&id);
+        online.queued_tally.discard(id);
+        let reason = if is_stop {
+            metrics.finished.fetch_add(1, Ordering::Relaxed);
+            LoopFinishReason::StopToken
+        } else {
+            metrics.cancelled.fetch_add(1, Ordering::Relaxed);
+            LoopFinishReason::Cancelled
+        };
+        emit(
+            online,
+            LoopEvent::Finished {
+                request_id: id,
+                reason,
+                cached_tokens,
+            },
+        );
+        online.meta.remove(&id);
+    }
+    true
 }
 
 /// Reclaim cancelled or stop-string-completed sequences at a step boundary.
@@ -1569,13 +1622,18 @@ fn online_step(
         step_now,
     );
 
-    if online.published_ahead.is_none() && online.active.is_empty() && !waiting_admissible {
+    let has_retracted_snapshots = engine.retracted_snapshot_count() > 0;
+    if online.published_ahead.is_none()
+        && online.active.is_empty()
+        && !waiting_admissible
+        && !has_retracted_snapshots
+    {
         online.pre_staged = None;
         return Ok(false);
     }
 
-    // Discard pre-staged pure-decode plan if a newly arrived request is now admissible.
-    if waiting_admissible {
+    // Discard pre-staged pure-decode plan if a newly arrived request or retracted snapshot is ready.
+    if waiting_admissible || has_retracted_snapshots {
         online.pre_staged = None;
     }
 
@@ -1619,6 +1677,21 @@ fn online_step(
                 (kv, mixed)
             });
         let step_tokens_per_seq = 1 + 2 * eff_spec_k;
+        if engine.retracted_snapshot_count() > 0 {
+            let waiting_before_restore = online.waiting.len();
+            let _ = engine.restore_ready_retracted_snapshots(
+                &mut online.active,
+                &mut online.slot_to_active,
+                &mut online.waiting,
+            )?;
+            let fallback_requeued = online.waiting.len().saturating_sub(waiting_before_restore);
+            for req in online.waiting.iter().take(fallback_requeued) {
+                online
+                    .queued_tally
+                    .add(req.request_id as u64, true, req.prompt_tokens.len());
+            }
+        }
+        let waiting_before_preempt = online.waiting.len();
         let preempted = engine.reclaim_kv_for_decode_step(
             &mut online.active,
             &mut online.slot_to_active,
@@ -1627,8 +1700,9 @@ fn online_step(
             max_step_tokens,
         )?;
         if preempted > 0 {
+            let requeued = online.waiting.len().saturating_sub(waiting_before_preempt);
             metrics.preemptions.fetch_add(preempted, Ordering::Relaxed);
-            for req in online.waiting.iter().take(preempted as usize) {
+            for req in online.waiting.iter().take(requeued) {
                 online
                     .queued_tally
                     .add(req.request_id as u64, true, req.prompt_tokens.len());
@@ -1652,6 +1726,9 @@ fn online_step(
             page_block_tokens,
             step_now,
         );
+        if online.active.is_empty() && !waiting_admissible {
+            return Ok(false);
+        }
         engine.step_cursor += 1;
         let sid = engine.step_cursor;
         let mut decode_active_count = 0usize;

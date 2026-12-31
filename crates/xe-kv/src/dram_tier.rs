@@ -5,7 +5,7 @@
 //! chained `sha256_cbor` prefix hashing, `O(log N)` two-tier Soft-Pin Shared Root
 //! eviction (`EvolvingInfra` mem-v2.6), and L2 KV event emission.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::retention::{SharedKvRetentionTable, hash_key_u64, now_unix_ms};
 use crate::{
@@ -265,6 +265,7 @@ pub struct DramPrefixCache {
     unpinned_lru: BTreeSet<(u64, [u8; 32])>,
     pinned_lru: BTreeSet<(u64, [u8; 32])>,
     free_slots: Vec<i32>,
+    reserved_external_slots: HashSet<i32>,
     access_clock: u64,
     offloads_blocks: u64,
     reloads_blocks: u64,
@@ -319,6 +320,7 @@ impl DramPrefixCache {
             unpinned_lru: BTreeSet::new(),
             pinned_lru: BTreeSet::new(),
             free_slots,
+            reserved_external_slots: HashSet::new(),
             access_clock: 0,
             offloads_blocks: 0,
             reloads_blocks: 0,
@@ -363,6 +365,73 @@ impl DramPrefixCache {
     #[inline]
     pub fn capacity_blocks(&self) -> usize {
         self.capacity_blocks
+    }
+
+    #[inline]
+    pub fn free_slot_count(&self) -> usize {
+        self.free_slots.len()
+    }
+
+    #[inline]
+    pub fn reserved_external_slot_count(&self) -> usize {
+        self.reserved_external_slots.len()
+    }
+
+    /// Atomically replace an external caller's exclusively reserved DRAM slot set
+    /// (e.g. snapshot preemption slots) from the same `free_slots` allocator.
+    ///
+    /// Guarantees:
+    /// - every requested slot satisfies `0 <= slot < capacity_blocks`;
+    /// - requested slots are unique and disjoint from all APC-occupied `entries`;
+    /// - reserved slots are removed from `free_slots` so `admit_victim_meta` can never
+    ///   allocate or overwrite them;
+    /// - any validation failure leaves existing reservations and `free_slots` untouched.
+    pub fn replace_exclusive_slots(
+        &mut self,
+        previous: &[i32],
+        next: &[i32],
+    ) -> Result<(), KvError> {
+        let mut prev_set = HashSet::with_capacity(previous.len());
+        for &slot in previous {
+            if !self.reserved_external_slots.contains(&slot) || !prev_set.insert(slot) {
+                return Err(KvError::InvalidGeometry(format!(
+                    "previous reserved DRAM slot {slot} is not exclusively held"
+                )));
+            }
+        }
+        let free_set: HashSet<i32> = self.free_slots.iter().copied().collect();
+        let mut next_set = HashSet::with_capacity(next.len());
+        for &slot in next {
+            if slot < 0 || (slot as usize) >= self.capacity_blocks {
+                return Err(KvError::InvalidGeometry(format!(
+                    "DRAM slot {slot} out of bounds [0, {})",
+                    self.capacity_blocks
+                )));
+            }
+            if !next_set.insert(slot) {
+                return Err(KvError::InvalidGeometry(format!(
+                    "duplicate reserved DRAM slot {slot}"
+                )));
+            }
+            if !free_set.contains(&slot) && !prev_set.contains(&slot) {
+                return Err(KvError::InvalidGeometry(format!(
+                    "DRAM slot {slot} is already occupied by APC or another reservation"
+                )));
+            }
+        }
+
+        // All checks passed: commit the atomic swap.
+        for &slot in previous {
+            self.reserved_external_slots.remove(&slot);
+            if !next_set.contains(&slot) {
+                self.free_slots.push(slot);
+            }
+        }
+        self.free_slots.retain(|slot| !next_set.contains(slot));
+        for &slot in next {
+            self.reserved_external_slots.insert(slot);
+        }
+        Ok(())
     }
 
     pub fn stats(&self) -> DramTierStats {
@@ -871,5 +940,68 @@ mod tests {
         let k1 = shared_l2_key_hex(&h1[1]);
         assert_eq!(k0.len(), 32);
         assert_ne!(k0, k1);
+    }
+
+    #[test]
+    fn replace_exclusive_slots_enforces_bounds_uniqueness_and_apc_disjointness() {
+        let cfg = DramTierConfig::enabled(4, 0.25).expect("cfg");
+        let mut cache = DramPrefixCache::with_seed(16, 16, cfg, "seed").expect("cache");
+        assert_eq!(cache.free_slot_count(), 4);
+        assert_eq!(cache.reserved_external_slot_count(), 0);
+
+        // Out-of-bounds, negative, and duplicate reservations fail atomically.
+        assert!(cache.replace_exclusive_slots(&[], &[0, 4]).is_err());
+        assert!(cache.replace_exclusive_slots(&[], &[-1]).is_err());
+        assert!(cache.replace_exclusive_slots(&[], &[1, 1]).is_err());
+        assert_eq!(cache.free_slot_count(), 4);
+
+        // Exclusively reserve [0, 1, 2] for snapshots, leaving only slot 3 for APC.
+        cache
+            .replace_exclusive_slots(&[], &[0, 1, 2])
+            .expect("reserve 0..3");
+        assert_eq!(cache.free_slot_count(), 1);
+        assert_eq!(cache.reserved_external_slot_count(), 3);
+
+        // Interleaved APC demotions MUST only use slot 3 (and evict/reuse slot 3),
+        // never aliasing reserved snapshot slots 0, 1, or 2.
+        for i in 0..4u8 {
+            let mut h = [0u8; 32];
+            h[0] = i + 1;
+            let op = cache
+                .admit_victim_meta(h, 16, false, i as i32)
+                .expect("apc demotion uses non-reserved slot 3");
+            assert_eq!(
+                op.dram_slot_id, 3,
+                "APC must never touch reserved slots 0..3"
+            );
+        }
+        assert_eq!(cache.occupied_blocks(), 1);
+
+        // Attempting to reserve APC-occupied slot 3 must fail without mutating [0, 1, 2].
+        assert!(
+            cache
+                .replace_exclusive_slots(&[0, 1, 2], &[0, 1, 3])
+                .is_err()
+        );
+        assert_eq!(cache.reserved_external_slot_count(), 3);
+        assert_eq!(cache.free_slot_count(), 0);
+
+        // Releasing all reservations returns [0, 1, 2] back to free_slots cleanly.
+        cache
+            .replace_exclusive_slots(&[0, 1, 2], &[])
+            .expect("release");
+        assert_eq!(cache.reserved_external_slot_count(), 0);
+        assert_eq!(cache.free_slot_count(), 3);
+
+        // Reserving all 4 slots on a fresh cache prevents APC from allocating any slot.
+        let mut full_res = DramPrefixCache::with_seed(16, 16, cfg, "seed").expect("cache2");
+        full_res
+            .replace_exclusive_slots(&[], &[0, 1, 2, 3])
+            .expect("reserve all");
+        assert!(
+            full_res
+                .admit_victim_meta([9u8; 32], 16, false, 0)
+                .is_none()
+        );
     }
 }

@@ -7,6 +7,10 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use xe_kv::{BlockPool, PrefixTree, XeLedger};
+use xe_wire::{
+    KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_H2D, KV_TRANSFER_DIR_SLOT_D2H, KV_TRANSFER_DIR_SLOT_H2D,
+    KV_TRANSFER_STATUS_OK, SeqStepOutput,
+};
 
 use super::{
     ActiveSequence, DirtyPtSlots, PendingRequest, ShadowPageTableHandle, SlotLease, SlotPool,
@@ -479,6 +483,434 @@ pub(super) fn preempt_active_sequence_for_recompute(
     drop(victim);
     waiting.push_front(pending);
     Ok(req_id_u64)
+}
+
+/// Adaptive optimistic-admission decode headroom that grows progressively after
+/// preemptions to damp thrashing and decays back toward `base_pages` after sustained
+/// preemption-free completions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AdmissionHeadroom {
+    base_pages: usize,
+    max_pages: usize,
+    current_pages: usize,
+    clean_completions: u32,
+    decay_threshold: u32,
+    preemption_count: u64,
+}
+
+impl AdmissionHeadroom {
+    pub fn new(base_pages: usize, max_pages: usize, decay_threshold: u32) -> Self {
+        let base = base_pages.max(1);
+        let max = max_pages.max(base);
+        Self {
+            base_pages: base,
+            max_pages: max,
+            current_pages: base,
+            clean_completions: 0,
+            decay_threshold: decay_threshold.max(1),
+            preemption_count: 0,
+        }
+    }
+
+    pub fn current_pages(&self) -> usize {
+        self.current_pages
+    }
+
+    pub fn preemption_count(&self) -> u64 {
+        self.preemption_count
+    }
+
+    pub fn record_preemption(&mut self) {
+        self.preemption_count = self.preemption_count.saturating_add(1);
+        self.clean_completions = 0;
+        self.current_pages = self
+            .current_pages
+            .saturating_mul(2)
+            .min(self.max_pages)
+            .max(self.base_pages);
+    }
+
+    pub fn record_completion(&mut self) {
+        if self.current_pages <= self.base_pages {
+            self.clean_completions = 0;
+            return;
+        }
+        self.clean_completions = self.clean_completions.saturating_add(1);
+        if self.clean_completions >= self.decay_threshold {
+            self.current_pages = (self.current_pages / 2).max(self.base_pages);
+            self.clean_completions = 0;
+        }
+    }
+
+    /// Compute admission KV page demand using current progressive headroom when optimistic.
+    pub fn admission_demand_pages(
+        &self,
+        prompt_len: usize,
+        target_output_len: usize,
+        page_block_tokens: usize,
+        optimistic: bool,
+    ) -> usize {
+        let full = request_kv_page_demand(prompt_len, target_output_len, page_block_tokens);
+        if !optimistic {
+            return full;
+        }
+        let block = page_block_tokens.max(1);
+        let headroom_tokens = self
+            .current_pages
+            .saturating_mul(block)
+            .min(target_output_len.saturating_sub(1));
+        prompt_len
+            .saturating_add(headroom_tokens)
+            .max(1)
+            .div_ceil(block)
+            .min(full)
+    }
+}
+
+/// Per-operation receipt decoded from `StepResultSlot::outputs()` after [`xe_wire::StepOpcode::KvTransfer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KvTransferReceipt {
+    pub op_index: u32,
+    pub status: i32,
+    pub direction: i32,
+    pub dram_slot_id: i32,
+}
+
+impl KvTransferReceipt {
+    pub fn is_ok(&self) -> bool {
+        self.status == KV_TRANSFER_STATUS_OK
+    }
+}
+
+/// Decode per-op transfer receipts packed into `StepResultSlot::outputs()`.
+///
+/// Requires `num_accepted == 3` (`[status, direction, dram_slot_id]`) so truncated
+/// entries are never silently accepted as valid receipts.
+pub fn decode_kv_transfer_receipts(outputs: &[SeqStepOutput]) -> Vec<KvTransferReceipt> {
+    outputs
+        .iter()
+        .filter(|out| out.num_accepted == 3)
+        .map(|out| KvTransferReceipt {
+            op_index: out.req_slot,
+            status: out.accepted_tokens[0],
+            direction: out.accepted_tokens[1],
+            dram_slot_id: out.accepted_tokens[2],
+        })
+        .collect()
+}
+
+/// Fail-closed check: requires exact 1-to-1 unique matching between every requested
+/// [`SnapshotTransferOp`] and its `KV_TRANSFER_STATUS_OK` receipt (`op_index`, `direction`,
+/// and `dram_slot_id`). Rejects duplicate `op_index`, truncated/missing ops, and mismatched
+/// directions or DRAM slots.
+pub fn all_kv_transfer_receipts_ok(
+    expected_ops: &[SnapshotTransferOp],
+    receipts: &[KvTransferReceipt],
+) -> bool {
+    if receipts.len() != expected_ops.len() {
+        return false;
+    }
+    let mut seen = vec![false; expected_ops.len()];
+    for receipt in receipts {
+        let idx = receipt.op_index as usize;
+        if idx >= expected_ops.len() || seen[idx] {
+            return false;
+        }
+        let op = &expected_ops[idx];
+        if !receipt.is_ok()
+            || receipt.direction != op.direction
+            || receipt.dram_slot_id != op.dram_slot_id
+        {
+            return false;
+        }
+        seen[idx] = true;
+    }
+    true
+}
+
+/// One typed page or slot-state transfer operation for snapshot retraction or restore.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotTransferOp {
+    /// Physical HBM page ID (for KV page D2H/H2D) or physical request slot ID (for slot state).
+    pub device_id: i32,
+    /// Host DRAM page slot ID or Host slot-state snapshot slot ID.
+    pub dram_slot_id: i32,
+    /// One of `KV_TRANSFER_DIR_D2H`, `KV_TRANSFER_DIR_H2D`, `KV_TRANSFER_DIR_SLOT_D2H`, `KV_TRANSFER_DIR_SLOT_H2D`.
+    pub direction: i32,
+    /// Bound `admission_id` (required for `SLOT_D2H` / `SLOT_H2D`; `0` for raw KV page ops).
+    pub admission_id: i64,
+}
+
+/// Retracted active sequence whose private KV pages and optional slot state live in Host DRAM
+/// so resumption can restore HBM state directly without recomputing prompt or generated tokens.
+pub(super) struct RetractedSequenceSnapshot {
+    pub(super) request_id: usize,
+    pub(super) admission_id: i64,
+    pub(super) prompt_tokens: Vec<i32>,
+    pub(super) cache_key_tokens: Option<Vec<i32>>,
+    pub(super) multimodal: Option<crate::multimodal::MultimodalRequestPayload>,
+    pub(super) generated_tokens: Vec<i32>,
+    pub(super) generated_top2: Vec<super::StepTop2Logits>,
+    pub(super) current_seq_len: usize,
+    pub(super) last_token: i32,
+    pub(super) cached_prefix_tokens: usize,
+    pub(super) initial_uncached_prompt_tokens: usize,
+    pub(super) target_output_len: usize,
+    pub(super) sampling: super::SamplingParams,
+    pub(super) constraint: Option<Box<dyn super::TokenConstraint>>,
+    pub(super) permit_time: Instant,
+    pub(super) submit_time: Instant,
+    pub(super) first_token_time: Option<Instant>,
+    pub(super) last_token_time: Option<Instant>,
+    pub(super) dram_kv_slots: Vec<i32>,
+    pub(super) slot_state_dram_slot: Option<i32>,
+}
+
+impl RetractedSequenceSnapshot {
+    pub(super) fn required_hbm_pages(&self) -> usize {
+        self.dram_kv_slots.len()
+    }
+}
+
+/// Mutable scheduler state bundle passed into snapshot retraction/restore helpers.
+pub(super) struct SnapshotStateContext<'a, 'b> {
+    pub(super) active: &'a mut Vec<ActiveSequence>,
+    pub(super) slot_to_active: &'a mut [usize],
+    pub(super) page_table: &'a mut ShadowPageTableHandle<'b>,
+    pub(super) ledger: Option<&'a mut XeLedger>,
+}
+
+/// Retract `ctx.active[victim_idx]` into a zero-recompute [`RetractedSequenceSnapshot`] using
+/// `dram_kv_slots` (one per active page) and optional `slot_state_dram_slot`.
+///
+/// Fails closed: if `execute_transfers` returns an error or any receipt is non-OK, the
+/// active sequence remains intact (callers may then fall back to recompute preemption).
+pub(super) fn retract_active_sequence_to_snapshot<F>(
+    victim_idx: usize,
+    ctx: &mut SnapshotStateContext<'_, '_>,
+    dram_kv_slots: Vec<i32>,
+    slot_state_dram_slot: Option<i32>,
+    mut execute_transfers: F,
+) -> Result<Option<RetractedSequenceSnapshot>>
+where
+    F: FnMut(&[SnapshotTransferOp]) -> Result<Vec<KvTransferReceipt>>,
+{
+    let victim = &ctx.active[victim_idx];
+    if victim.prefilled_tokens < victim.prompt_tokens.len()
+        || victim.computed_prompt_tokens < victim.prompt_tokens.len()
+        || dram_kv_slots.len() != victim.page_ids.len()
+    {
+        return Ok(None);
+    }
+    let phys_slot = victim.slot_lease.id() as i32;
+    let admission_id = victim.slot_lease.admission_id();
+    let mut ops =
+        Vec::with_capacity(victim.page_ids.len() + usize::from(slot_state_dram_slot.is_some()));
+    for (&hbm_page, &dram_slot) in victim.page_ids.iter().zip(dram_kv_slots.iter()) {
+        ops.push(SnapshotTransferOp {
+            device_id: hbm_page,
+            dram_slot_id: dram_slot,
+            direction: KV_TRANSFER_DIR_D2H,
+            admission_id: 0,
+        });
+    }
+    if let Some(state_dram_slot) = slot_state_dram_slot {
+        ops.push(SnapshotTransferOp {
+            device_id: phys_slot,
+            dram_slot_id: state_dram_slot,
+            direction: KV_TRANSFER_DIR_SLOT_D2H,
+            admission_id,
+        });
+    }
+    let receipts = execute_transfers(&ops)?;
+    if !all_kv_transfer_receipts_ok(&ops, &receipts) {
+        return Ok(None);
+    }
+
+    let mut victim = ctx.active.swap_remove(victim_idx);
+    let slot_id = victim.slot_lease.id() as usize;
+    ctx.slot_to_active[slot_id] = usize::MAX;
+    ctx.page_table.clear_row(slot_id);
+    if victim_idx < ctx.active.len() {
+        let moved_slot = ctx.active[victim_idx].slot_lease.id() as usize;
+        ctx.slot_to_active[moved_slot] = victim_idx;
+    }
+    let req_id_u64 = victim.request_id as u64;
+    if let Some(l) = ctx.ledger.as_deref_mut() {
+        for lease in &victim.kv_leases {
+            for &pid in lease.ids() {
+                l.cancel_private_page(pid, req_id_u64).map_err(ledger_err)?;
+            }
+        }
+        if let Some(pl) = victim.prefix_lease.as_ref() {
+            for pid in pl.retained_block_ids() {
+                l.cancel_private_page(pid, req_id_u64).map_err(ledger_err)?;
+            }
+        }
+    }
+    let snapshot = RetractedSequenceSnapshot {
+        request_id: victim.request_id,
+        admission_id,
+        prompt_tokens: std::mem::take(&mut victim.prompt_tokens),
+        cache_key_tokens: victim.cache_key_tokens.take(),
+        multimodal: victim.multimodal.take(),
+        generated_tokens: std::mem::take(&mut victim.generated_tokens),
+        generated_top2: std::mem::take(&mut victim.generated_top2),
+        current_seq_len: victim.current_seq_len,
+        last_token: victim.last_token,
+        cached_prefix_tokens: victim.cached_prefix_tokens,
+        initial_uncached_prompt_tokens: victim.initial_uncached_prompt_tokens,
+        target_output_len: victim.target_output_len,
+        sampling: victim.sampling,
+        constraint: victim.constraint.take(),
+        permit_time: victim.permit_time,
+        submit_time: victim.submit_time,
+        first_token_time: victim.first_token_time,
+        last_token_time: victim.last_token_time,
+        dram_kv_slots,
+        slot_state_dram_slot,
+    };
+    drop(victim);
+    Ok(Some(snapshot))
+}
+
+/// Convert a [`RetractedSequenceSnapshot`] into a recompute [`PendingRequest`] when
+/// snapshot restore fails checksum or admission verification.
+pub(super) fn fallback_retracted_snapshot_to_recompute(
+    mut snapshot: RetractedSequenceSnapshot,
+) -> PendingRequest {
+    let emitted = snapshot.generated_tokens.len();
+    let mut resumed_prompt = std::mem::take(&mut snapshot.prompt_tokens);
+    resumed_prompt.extend_from_slice(&snapshot.generated_tokens);
+    let resumed_cache_keys = snapshot.cache_key_tokens.take().map(|mut keys| {
+        keys.extend_from_slice(&snapshot.generated_tokens);
+        keys
+    });
+    let remaining_target = snapshot.target_output_len.saturating_sub(emitted).max(1);
+    PendingRequest {
+        request_id: snapshot.request_id,
+        prompt_tokens: resumed_prompt,
+        cache_key_tokens: resumed_cache_keys,
+        multimodal: snapshot.multimodal.take(),
+        target_output_len: remaining_target,
+        sampling: snapshot.sampling,
+        constraint: snapshot.constraint.take(),
+        permit_time: snapshot.permit_time,
+        submit_time: snapshot.submit_time,
+    }
+}
+
+/// Restore a [`RetractedSequenceSnapshot`] back into `ctx.active` with zero recomputation.
+///
+/// Fails closed: if H2D transfer or slot-state checksum/admission verification returns any
+/// non-OK receipt, newly allocated HBM pages and `SlotLease` are cleanly released and the
+/// caller receives `Ok(Err(pending_recompute))` to re-enqueue safely.
+pub(super) fn restore_retracted_snapshot<F>(
+    snapshot: RetractedSequenceSnapshot,
+    dp_width: usize,
+    page_block_tokens: usize,
+    kv_pool: &BlockPool,
+    slot_pool: &SlotPool,
+    ctx: &mut SnapshotStateContext<'_, '_>,
+    mut execute_transfers: F,
+) -> Result<std::result::Result<usize, PendingRequest>>
+where
+    F: FnMut(&[SnapshotTransferOp]) -> Result<Vec<KvTransferReceipt>>,
+{
+    let num_pages = snapshot.dram_kv_slots.len();
+    let Some(slot_lease) = slot_pool.allocate_for_restore(dp_width, snapshot.admission_id) else {
+        return Ok(Err(fallback_retracted_snapshot_to_recompute(snapshot)));
+    };
+    let mut kv_leases = Vec::with_capacity(num_pages);
+    let mut page_ids = Vec::with_capacity(num_pages);
+    for _ in 0..num_pages {
+        let Some(lease) = kv_pool.allocate(1) else {
+            return Ok(Err(fallback_retracted_snapshot_to_recompute(snapshot)));
+        };
+        page_ids.push(lease.ids()[0]);
+        kv_leases.push(lease);
+    }
+
+    let phys_slot = slot_lease.id() as i32;
+    let mut ops =
+        Vec::with_capacity(num_pages + usize::from(snapshot.slot_state_dram_slot.is_some()));
+    for (&hbm_page, &dram_slot) in page_ids.iter().zip(snapshot.dram_kv_slots.iter()) {
+        ops.push(SnapshotTransferOp {
+            device_id: hbm_page,
+            dram_slot_id: dram_slot,
+            direction: KV_TRANSFER_DIR_H2D,
+            admission_id: 0,
+        });
+    }
+    if let Some(state_dram_slot) = snapshot.slot_state_dram_slot {
+        ops.push(SnapshotTransferOp {
+            device_id: phys_slot,
+            dram_slot_id: state_dram_slot,
+            direction: KV_TRANSFER_DIR_SLOT_H2D,
+            admission_id: snapshot.admission_id,
+        });
+    }
+
+    let receipts = execute_transfers(&ops)?;
+    if !all_kv_transfer_receipts_ok(&ops, &receipts) {
+        drop(kv_leases);
+        drop(slot_lease);
+        return Ok(Err(fallback_retracted_snapshot_to_recompute(snapshot)));
+    }
+
+    let req_id_u64 = snapshot.request_id as u64;
+    if let Some(l) = ctx.ledger.as_deref_mut() {
+        for lease in &kv_leases {
+            for &pid in lease.ids() {
+                l.allocate_private_page(pid, req_id_u64)
+                    .map_err(ledger_err)?;
+            }
+        }
+    }
+    let slot_idx = slot_lease.id() as usize;
+    ctx.page_table.write_row(slot_idx, &page_ids);
+    let prompt_len = snapshot.prompt_tokens.len();
+    let reserved_pages =
+        request_kv_page_demand(prompt_len, snapshot.target_output_len, page_block_tokens)
+            .max(page_ids.len());
+    let seq = ActiveSequence {
+        request_id: snapshot.request_id,
+        slot_lease,
+        prefix_lease: None,
+        kv_leases,
+        page_ids,
+        prompt_tokens: snapshot.prompt_tokens,
+        cache_key_tokens: snapshot.cache_key_tokens,
+        multimodal: snapshot.multimodal,
+        prefilled_tokens: prompt_len,
+        computed_prompt_tokens: prompt_len,
+        cached_prefix_tokens: snapshot.cached_prefix_tokens,
+        initial_uncached_prompt_tokens: snapshot.initial_uncached_prompt_tokens,
+        chunk_share_ceded_tokens: 0,
+        restore_checkpoint_id: -1,
+        pending_checkpoints: Vec::new(),
+        checkpoint_alloc_stopped: false,
+        current_seq_len: snapshot.current_seq_len,
+        last_token: snapshot.last_token,
+        generated_tokens: snapshot.generated_tokens,
+        generated_top2: snapshot.generated_top2,
+        pending_draft_tokens: Vec::new(),
+        ngram_index: None,
+        dspark_ctx_valid: false,
+        staged_verify: None,
+        target_output_len: snapshot.target_output_len,
+        sampling: snapshot.sampling,
+        constraint: snapshot.constraint,
+        reserved_pages,
+        permit_time: snapshot.permit_time,
+        submit_time: snapshot.submit_time,
+        first_token_time: snapshot.first_token_time,
+        last_token_time: snapshot.last_token_time,
+    };
+    let active_idx = ctx.active.len();
+    ctx.slot_to_active[slot_idx] = active_idx;
+    ctx.active.push(seq);
+    Ok(Ok(active_idx))
 }
 
 /// Pages promised to active sequences but not allocated yet.

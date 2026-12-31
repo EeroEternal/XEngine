@@ -841,9 +841,10 @@ impl OnlineMetrics {
 }
 
 pub(super) fn update_gauges(engine: &ServingEngine, online: &OnlineState, metrics: &OnlineMetrics) {
-    metrics
-        .waiting
-        .store(online.waiting.len() as u64, Ordering::Relaxed);
+    metrics.waiting.store(
+        (online.waiting.len() + engine.retracted_snapshot_count()) as u64,
+        Ordering::Relaxed,
+    );
     metrics
         .running
         .store(online.active.len() as u64, Ordering::Relaxed);
