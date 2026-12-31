@@ -3663,3 +3663,200 @@ fn first_token_split_preserves_initial_admission_and_excludes_unmeasured_waits()
         4
     );
 }
+
+#[test]
+fn mixed_step_with_stochastic_seq_suppresses_multi_row_drafts_and_aligns_sampling_params() {
+    let make_decode_seq = |engine: &mut ServingEngine,
+                           request_id: usize,
+                           sampling: SamplingParams,
+                           drafts: Vec<i32>|
+     -> ActiveSequence {
+        let now = Instant::now();
+        let slot_lease = engine.slot_pool.allocate().expect("slot");
+        let kv_lease = engine.kv_pool.allocate(2).expect("kv pages");
+        let page_ids = kv_lease.ids().to_vec();
+        engine
+            .ledger
+            .sync_allocate_private(request_id as u64, &page_ids)
+            .expect("ledger private");
+        ActiveSequence {
+            request_id,
+            slot_lease,
+            prefix_lease: None,
+            kv_leases: vec![kv_lease],
+            page_ids,
+            prompt_tokens: vec![7; 8],
+            cache_key_tokens: None,
+            multimodal: None,
+            prefilled_tokens: 8,
+            computed_prompt_tokens: 8,
+            cached_prefix_tokens: 0,
+            initial_uncached_prompt_tokens: 8,
+            chunk_share_ceded_tokens: 0,
+            restore_checkpoint_id: -1,
+            pending_checkpoints: Vec::new(),
+            checkpoint_alloc_stopped: false,
+            current_seq_len: 8,
+            last_token: 42,
+            generated_tokens: Vec::new(),
+            generated_top2: Vec::new(),
+            ngram_index: None,
+            pending_draft_tokens: drafts,
+            dspark_ctx_valid: true,
+            staged_verify: None,
+            sampling,
+            constraint: None,
+            target_output_len: 16,
+            reserved_pages: 2,
+            permit_time: now,
+            submit_time: now,
+            first_token_time: None,
+            last_token_time: None,
+        }
+    };
+
+    for prefill_len in [4usize, 1usize] {
+        let spec = SpeculativeConfig {
+            method: SpeculativeMethod::Dspark,
+            num_speculative_tokens: 5,
+            allow_stochastic_verify: true,
+            ..SpeculativeConfig::default()
+        };
+        let mut engine = ServingEngine::new_for_in_memory_test(make_in_memory_engine_config(
+            &format!("mixed_stoch_{prefill_len}"),
+            spec,
+            32,
+            0,
+        ))
+        .expect("engine");
+        let greedy_a = make_decode_seq(
+            &mut engine,
+            1,
+            SamplingParams {
+                temperature: 0.0,
+                seed: 11,
+                ..SamplingParams::default()
+            },
+            vec![101, 102],
+        );
+        let stoch_b = make_decode_seq(
+            &mut engine,
+            2,
+            SamplingParams {
+                temperature: 0.7,
+                top_p: 0.95,
+                top_k: 40,
+                seed: 22,
+                ..SamplingParams::default()
+            },
+            Vec::new(),
+        );
+        let mut active = vec![greedy_a, stoch_b];
+        let mut slot_to_active = vec![usize::MAX; 32];
+        for (idx, seq) in active.iter().enumerate() {
+            slot_to_active[seq.slot_lease.id() as usize] = idx;
+        }
+        let now = Instant::now();
+        let mut waiting = VecDeque::from([PendingRequest {
+            request_id: 3,
+            prompt_tokens: vec![9; prefill_len],
+            cache_key_tokens: None,
+            multimodal: None,
+            target_output_len: 8,
+            sampling: SamplingParams {
+                temperature: 0.4,
+                top_p: 0.85,
+                top_k: 10,
+                seed: 33,
+                ..SamplingParams::default()
+            },
+            constraint: None,
+            permit_time: now,
+            submit_time: now,
+        }]);
+        engine
+            .stage_mixed_step(1, 64, &mut active, &mut slot_to_active, &mut waiting, now)
+            .expect("stage mixed step");
+        let mut plan = engine.coordinator.plan_slot_mut(1).expect("slot 1");
+        let (num_seqs, num_sample_rows, num_decoder_rows, flags, is_dspark_verify) = {
+            let hdr = plan.header_mut().expect("hdr");
+            (
+                hdr.num_seqs,
+                hdr.num_sample_rows,
+                hdr.num_decoder_rows,
+                hdr.flags,
+                hdr.is_dspark_verify,
+            )
+        };
+        assert_eq!(num_seqs, 3);
+        assert_eq!(num_sample_rows, 3);
+        assert_eq!(num_decoder_rows, (2 + prefill_len) as u32);
+        assert_ne!(flags & xe_wire::STEP_FLAG_SAMPLING, 0);
+        assert_eq!(is_dspark_verify, 1);
+        assert_eq!(
+            &plan.query_start_loc_mut().expect("qsl")[..4],
+            &[0, 1, 2, (2 + prefill_len) as i32]
+        );
+        assert_eq!(
+            &plan.sample_row_indices_mut().expect("srows")[..3],
+            &[0, 1, (1 + prefill_len) as i32]
+        );
+        assert_eq!(
+            &plan.temperatures_mut().expect("temps")[..3],
+            &[0.0f32, 0.7f32, 0.4f32]
+        );
+        assert_eq!(
+            &plan.top_p_mut().expect("top_p")[..3],
+            &[1.0f32, 0.95f32, 0.85f32]
+        );
+        assert_eq!(&plan.top_k_mut().expect("top_k")[..3], &[0, 40, 10]);
+        assert_eq!(active[0].staged_verify, Some((8, 0)));
+        assert_eq!(active[1].staged_verify, Some((8, 0)));
+    }
+
+    // Pure-greedy mixed batches must still preserve greedy multi-row drafts.
+    let spec_greedy = SpeculativeConfig {
+        method: SpeculativeMethod::Dspark,
+        num_speculative_tokens: 5,
+        allow_stochastic_verify: true,
+        ..SpeculativeConfig::default()
+    };
+    let mut engine_g = ServingEngine::new_for_in_memory_test(make_in_memory_engine_config(
+        "mixed_pure_greedy",
+        spec_greedy,
+        32,
+        0,
+    ))
+    .expect("engine");
+    let greedy_a = make_decode_seq(&mut engine_g, 1, SamplingParams::default(), vec![101, 102]);
+    let mut active_g = vec![greedy_a];
+    let mut slot_to_active_g = vec![usize::MAX; 32];
+    slot_to_active_g[active_g[0].slot_lease.id() as usize] = 0;
+    let now = Instant::now();
+    let mut waiting_g = VecDeque::from([PendingRequest {
+        request_id: 2,
+        prompt_tokens: vec![9; 4],
+        cache_key_tokens: None,
+        multimodal: None,
+        target_output_len: 8,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        permit_time: now,
+        submit_time: now,
+    }]);
+    engine_g
+        .stage_mixed_step(
+            1,
+            64,
+            &mut active_g,
+            &mut slot_to_active_g,
+            &mut waiting_g,
+            now,
+        )
+        .expect("stage pure greedy mixed step");
+    let mut plan_g = engine_g.coordinator.plan_slot_mut(1).expect("slot 1");
+    let flags_g = plan_g.header_mut().expect("hdr").flags;
+    assert_eq!(flags_g & xe_wire::STEP_FLAG_SAMPLING, 0);
+    assert_eq!(&plan_g.query_start_loc_mut().expect("qsl")[..3], &[0, 3, 7]);
+    assert_eq!(active_g[0].staged_verify, Some((8, 2)));
+}

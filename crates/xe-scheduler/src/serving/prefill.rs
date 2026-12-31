@@ -611,6 +611,16 @@ impl ServingEngine {
                 req.sampling
                     .permits_verify(&self.speculative, req.constraint.is_some())
             });
+        // In mixed prefill+decode steps, Pass 1 writes decode sampling params by `seq_idx`
+        // while Pass 2/3 writes completing prefill params by `sample_row`. Suppress multi-row
+        // drafts whenever any batch member needs sampling so `num_sample_rows == num_seqs`
+        // after Pass 1 and every sample row maps 1-to-1 to its sampling slot (even for len-1 C).
+        let mixed_batch_has_sampler = active
+            .iter()
+            .any(|seq| seq.sampling.needs_sampler() || seq.constraint.is_some())
+            || waiting_permitted
+                .iter()
+                .any(|req| req.sampling.needs_sampler() || req.constraint.is_some());
         let max_ctx = self
             .coordinator
             .config()
@@ -633,6 +643,7 @@ impl ServingEngine {
             .filter(|seq| seq.prefilled_tokens == seq.prompt_tokens.len())
         {
             let draft_count = if spec_active
+                && !mixed_batch_has_sampler
                 && !seq.pending_draft_tokens.is_empty()
                 && !seq.sampling.needs_sampler()
                 && seq.constraint.is_none()

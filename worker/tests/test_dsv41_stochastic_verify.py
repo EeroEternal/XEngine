@@ -628,8 +628,11 @@ def test_ascend_dp2_stochastic_verify_post_logits_ragged_and_idle_dp_rank(
 
     runner, _, _ = _build_stub_ascend_runner(torch, width=6, max_seqs=4, dp_size=2)
     captured: dict[str, object] = {}
+    gather_calls: list[tuple[int, ...]] = []
+    runner._gather_tp_logits_for_sampler = lambda x: (gather_calls.append(tuple(x.shape)) or x)
 
     def _fake_sample_tp8_logits(logits, **kwargs):
+        captured["logits_row_ids"] = logits[:, 0].to(torch.int64).tolist()
         captured["temps"] = kwargs["temperatures"].clone()
         captured["seeds"] = kwargs["rng_seeds"].clone()
         n = int(logits.shape[0])
@@ -650,9 +653,18 @@ def test_ascend_dp2_stochastic_verify_post_logits_ragged_and_idle_dp_rank(
         top_k=lambda n: np.array([40, 20, 10], dtype=np.int32)[:n],
         rng_seeds=lambda n: np.array([111, 222, 333], dtype=np.int64)[:n],
     )
-    q_lens = np.array([6, 6, 3], dtype=np.int32)
-    # DP0 owns global seqs [0, 2] with lens [6, 3] scattered at padded grid [0..5, 6..8] in stride=12
-    pad_idx = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8], dtype=torch.int64)
+    # Tag each logits row with its grid index and pre-fill output buffers with sentinel -99
+    # so non-contiguous ragged holes [3, 4, 5] catch missing index_select / index_copy_.
+    runner.logits_buf[:12].copy_(
+        torch.arange(12, dtype=torch.bfloat16).unsqueeze(1).expand(12, 16)
+    )
+    runner.dp_out_tokens_local[1][:12].fill_(-99)
+    runner.dp_out_logprobs_local[1][:12].fill_(-99)
+    runner.dp_out_packed_local[1][:12].fill_(-99)
+
+    q_lens = np.array([3, 6, 6], dtype=np.int32)
+    # DP0 owns global seqs [0, 2] with lens [3, 6] scattered at padded grid [0..2, 6..11] in stride=12
+    pad_idx = torch.tensor([0, 1, 2, 6, 7, 8, 9, 10, 11], dtype=torch.int64)
     runner._sample_dp2_stochastic_verify_post_logits(
         plan=plan,
         logits=runner.logits_buf,
@@ -664,24 +676,179 @@ def test_ascend_dp2_stochastic_verify_post_logits_ragged_and_idle_dp_rank(
         local_rows=9,
         ragged_pad_idx_t=pad_idx,
     )
-    assert captured["temps"].tolist() == pytest.approx([0.6] * 6 + [0.4] * 3)
+    assert captured["logits_row_ids"] == [0, 1, 2, 6, 7, 8, 9, 10, 11]
+    assert captured["temps"].tolist() == pytest.approx([0.6] * 3 + [0.4] * 6)
     seeds = captured["seeds"].tolist()
-    assert seeds[0] == 111 and seeds[6] == 333
-    assert len(set(seeds[:6])) == 6 and len(set(seeds[6:9])) == 3
-    assert runner.dp_out_tokens_local[1][:9, 0].tolist() == list(range(300, 309))
-    assert runner.dp_out_packed_local[1][:9, 0].tolist() == list(range(300, 309))
-    assert ag_calls[-1] == (12, 1)
+    assert seeds[0] == 111 and seeds[3] == 333
+    assert len(set(seeds[:3])) == 3 and len(set(seeds[3:9])) == 6
+    assert runner.dp_out_tokens_local[1][:12, 0].tolist() == [
+        300,
+        301,
+        302,
+        -99,
+        -99,
+        -99,
+        303,
+        304,
+        305,
+        306,
+        307,
+        308,
+    ]
+    assert runner.dp_out_packed_local[1][:12, 0].tolist() == [
+        300,
+        301,
+        302,
+        -99,
+        -99,
+        -99,
+        303,
+        304,
+        305,
+        306,
+        307,
+        308,
+    ]
+    assert ag_calls == [(12, 1)]
+    assert gather_calls == [(9, 16)]
 
-    # Idle DP1 rank (local_rows=0) must still participate in _dp_allgather_top2 without error
+    # Idle DP1 rank (local_rows=0) must still participate in dummy TP gather and _dp_allgather_top2
     runner._sample_dp2_stochastic_verify_post_logits(
         plan=plan,
         logits=runner.logits_buf,
         dp_stride=12,
-        parity=1,
+        parity=0,
         num_seqs=1,
         local_seq_idxs=[],
         q_lens=np.array([6], dtype=np.int32),
         local_rows=0,
         ragged_pad_idx_t=None,
     )
-    assert ag_calls[-1] == (12, 1)
+    assert ag_calls == [(12, 1), (12, 0)]
+    assert gather_calls == [(9, 16), (1, 16)]
+
+
+@pytest.mark.parametrize("prefill_len", [4, 1])
+def test_ascend_dp1_and_dp2_mixed_step_sampling_alignment_both_prefill_lengths(
+    monkeypatch: pytest.MonkeyPatch,
+    prefill_len: int,
+) -> None:
+    """Verify DP1 and DP2 sampling alignment for mixed batches with C len=4 and C len=1."""
+    torch = pytest.importorskip("torch")
+    import xengine_worker.models.deepseek_v41_ascend as ascend_mod
+    import xengine_worker.sampler as sampler_mod
+    from xengine_worker.shm_bridge import STEP_FLAG_SAMPLING
+
+    temps = np.array([0.0, 0.7, 0.4], dtype=np.float32)
+    top_p = np.array([1.0, 0.95, 0.85], dtype=np.float32)
+    top_k = np.array([0, 40, 10], dtype=np.int32)
+    seeds = np.array([11, 22, 33], dtype=np.int64)
+
+    q_lens = [1, 1, prefill_len]
+    total_tokens = sum(q_lens)
+    sample_rows = np.array([0, 1, total_tokens - 1], dtype=np.int32)
+
+    # --- DP=1: eager mixed path (prefill_len=4) and verify path (prefill_len=1) ---
+    runner1, _, _ = _build_stub_ascend_runner(torch, width=6, max_seqs=4, dp_size=1)
+    runner1.verify_graphs_by_tier = {}
+    runner1.decode_graphs = {}
+    runner1.decode_graphs_by_tier = {}
+    runner1._forward_backbone = lambda **kw: torch.zeros((kw["rows"], 8), dtype=torch.bfloat16)
+    runner1._compute_lm_head = lambda h, out: torch.zeros(
+        (int(h.shape[0]), 16), dtype=torch.bfloat16
+    )
+    runner1._gather_tp_logits_for_sampler = lambda x: x
+
+    dp1_seen: dict[str, object] = {}
+
+    def _fake_sample_tp8_dp1(logits, **kwargs):
+        dp1_seen["temps"] = kwargs["temperatures"].clone()
+        dp1_seen["top_p"] = kwargs["top_p"].clone()
+        dp1_seen["top_k"] = kwargs["top_k"].clone()
+        dp1_seen["seeds"] = kwargs["rng_seeds"].clone()
+        n = int(logits.shape[0])
+        return (
+            torch.arange(500, 500 + n, dtype=torch.int32),
+            torch.full((n,), -0.1, dtype=torch.float32),
+            torch.arange(600, 600 + n, dtype=torch.int32),
+            torch.full((n,), -1.1, dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(sampler_mod, "sample_tp8_logits", _fake_sample_tp8_dp1)
+
+    def _fake_stage_and_sample_decode(**kwargs):
+        plan_arg = kwargs["plan"]
+        cnt = int(kwargs["count"])
+        dp1_seen["temps"] = torch.from_numpy(plan_arg.temperatures(cnt).copy())
+        dp1_seen["top_p"] = torch.from_numpy(plan_arg.top_p(cnt).copy())
+        dp1_seen["top_k"] = torch.from_numpy(plan_arg.top_k(cnt).copy())
+        dp1_seen["seeds"] = torch.from_numpy(plan_arg.rng_seeds(cnt).copy())
+
+    monkeypatch.setattr(
+        ascend_mod, "stage_and_sample_stochastic_logits", _fake_stage_and_sample_decode
+    )
+
+    plan, hdr = _make_plan_and_header(q_lens, flags=STEP_FLAG_SAMPLING)
+    plan.sample_row_indices = lambda n: sample_rows[:n]
+    plan.temperatures = lambda n: temps[:n]
+    plan.top_p = lambda n: top_p[:n]
+    plan.top_k = lambda n: top_k[:n]
+    plan.rng_seeds = lambda n: seeds[:n]
+    hdr.num_sample_rows = 3
+    runner1.launch(plan, hdr)
+    assert dp1_seen["temps"].tolist() == pytest.approx([0.0, 0.7, 0.4])
+    assert dp1_seen["top_p"].tolist() == pytest.approx([1.0, 0.95, 0.85])
+    assert dp1_seen["top_k"].tolist() == [0, 40, 10]
+    assert dp1_seen["seeds"].tolist() == [11, 22, 33]
+
+    # --- DP=2: DP0 owns seqs [0, 2] (A, C); DP1 owns seq [1] (B) ---
+    runner2, _, _ = _build_stub_ascend_runner(torch, width=6, max_seqs=4, dp_size=2)
+    runner2._gather_tp_logits_for_sampler = lambda x: x
+    runner2._dp_allgather_top2 = lambda stride, parity: None
+    dp2_seen: dict[str, object] = {}
+
+    def _fake_sample_tp8_dp2(logits, **kwargs):
+        dp2_seen["temps"] = kwargs["temperatures"].clone()
+        dp2_seen["top_p"] = kwargs["top_p"].clone()
+        dp2_seen["top_k"] = kwargs["top_k"].clone()
+        dp2_seen["seeds"] = kwargs["rng_seeds"].clone()
+        n = int(logits.shape[0])
+        return (
+            torch.arange(700, 700 + n, dtype=torch.int32),
+            torch.full((n,), -0.2, dtype=torch.float32),
+            torch.arange(800, 800 + n, dtype=torch.int32),
+            torch.full((n,), -1.2, dtype=torch.float32),
+        )
+
+    monkeypatch.setattr(sampler_mod, "sample_tp8_logits", _fake_sample_tp8_dp2)
+    if prefill_len == 4:
+        # num_sample (3) != total_tokens (6) -> _sample_dp2_stochastic_post_logits
+        runner2._sample_dp2_stochastic_post_logits(
+            plan=plan,
+            logits=runner2.logits_buf[:2],
+            num_sample=3,
+            local_num_sample=2,
+            dp_stride=2,
+            parity=0,
+            loc_sample_plan_idxs=[0, 2],
+            loc_sample_slots_list=[0, 2],
+            use_penalty=False,
+            use_logit_mask=False,
+        )
+    else:
+        # num_sample (3) == total_tokens (3) -> _sample_dp2_stochastic_verify_post_logits
+        runner2._sample_dp2_stochastic_verify_post_logits(
+            plan=plan,
+            logits=runner2.logits_buf[:2],
+            dp_stride=2,
+            parity=0,
+            num_seqs=3,
+            local_seq_idxs=[0, 2],
+            q_lens=np.array(q_lens, dtype=np.int32),
+            local_rows=2,
+            ragged_pad_idx_t=None,
+        )
+    assert dp2_seen["temps"].tolist() == pytest.approx([0.0, 0.4])
+    assert dp2_seen["top_p"].tolist() == pytest.approx([1.0, 0.85])
+    assert dp2_seen["top_k"].tolist() == [0, 10]
+    assert dp2_seen["seeds"].tolist() == [11, 33]
