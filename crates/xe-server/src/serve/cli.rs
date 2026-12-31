@@ -1094,9 +1094,13 @@ impl ServeArgs {
             && !is_dcu_backend
             && !matches!(normalized_backend.as_deref(), Some("sail" | "ppu"))
             && ((is_dsv41 && speculative_method == SpeculativeMethod::Dspark)
-                || (is_qwen4
-                    && speculative_method == SpeculativeMethod::Mtp
-                    && !is_ascend_backend));
+                || (is_qwen4 && speculative_method == SpeculativeMethod::Mtp));
+        let stochastic_max_spec_batch_size =
+            if is_ascend_backend && is_qwen4 && speculative_method == SpeculativeMethod::Mtp {
+                xe_scheduler::ASCEND_QWEN4_STOCHASTIC_VERIFY_MAX_BATCH_SIZE
+            } else {
+                0
+            };
         let effective_policy_backend = normalized_backend.as_deref().unwrap_or("sm120");
         let worker_root = values
             .get("--worker-root")
@@ -1220,6 +1224,7 @@ impl ServeArgs {
             high_batch_threshold: parse_map_number(&values, "--spec-high-batch-threshold", 0usize)?,
             high_batch_num_tokens: parse_map_number(&values, "--spec-high-batch-tokens", 0usize)?,
             allow_stochastic_verify,
+            stochastic_max_spec_batch_size,
             adaptive: adaptive_policy,
         };
         speculative.validate()?;

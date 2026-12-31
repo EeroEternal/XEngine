@@ -69,7 +69,10 @@ from xengine_worker.kernels_ascend.qwen4_ascend_ops import (
     qwen4_qsa_prefill_sparse_fia,
     qwen4_qsa_prologue_multimodal,
 )
-from xengine_worker.models._deepseek_v41_common import stage_and_sample_stochastic_logits
+from xengine_worker.models._deepseek_v41_common import (
+    stage_and_sample_stochastic_logits,
+    stage_and_sample_stochastic_verify_logits,
+)
 from xengine_worker.models._qwen4_common import (
     DEFAULT_QWEN4_MTP_MAX_BATCH_SIZE,
     QWEN4_APC_GDN_GRAPH_SEG_COUNTS,
@@ -4658,6 +4661,40 @@ class Qwen4AscendStepRunner:
             use_logit_mask=use_logit_mask,
         )
 
+    def _apply_stochastic_verify_sampling(
+        self,
+        plan: StepPlanView,
+        logits: torch.Tensor,
+        num_seqs: int,
+        q_start_np: np.ndarray,
+        total_tokens: int,
+    ) -> None:
+        """Exact lossless stochastic MTP verification (`T > 0`, no penalties/constraints)."""
+        stage_and_sample_stochastic_verify_logits(
+            plan=plan,
+            logits=logits,
+            num_seqs=num_seqs,
+            q_start_np=q_start_np,
+            total_tokens=total_tokens,
+            vocab_size=self.cfg.vocab_size,
+            world_size=self.world_size,
+            tp_group=self.hccl_group,
+            temp_np=self._samp_temp_np,
+            top_p_np=self._samp_top_p_np,
+            top_k_np=self._samp_top_k_np,
+            seed_np=self._samp_seed_np,
+            temp_cpu=self._samp_temp_cpu,
+            top_p_cpu=self._samp_top_p_cpu,
+            top_k_cpu=self._samp_top_k_cpu,
+            seed_cpu=self._samp_seed_cpu,
+            temp_gpu=self._samp_temp_npu,
+            top_p_gpu=self._samp_top_p_npu,
+            top_k_gpu=self._samp_top_k_npu,
+            seed_gpu=self._samp_seed_npu,
+            out_tokens_gpu=self.out_tokens_npu,
+            out_logprobs_gpu=self.out_logprobs_npu,
+        )
+
     @torch.inference_mode()
     def encode_multimodal(self, plan: StepPlanView, header: StepHeader) -> int:
         """Execute `StepOpcode::EncodeMultimodal`: run Qwen4 vision tower for one request slot."""
@@ -5042,7 +5079,8 @@ class Qwen4AscendStepRunner:
             if (
                 is_spec_verify
                 and not has_mrope_delta
-                and not need_stochastic_path
+                and not (is_penalty or is_logit_mask)
+                and total_tokens <= self.sample_capacity
                 and apc_save_ids_np is None
                 and is_qwen4_verify_graph_eligible(q_lens, width)
             ):
@@ -5158,6 +5196,7 @@ class Qwen4AscendStepRunner:
             if (
                 use_verify_graph
                 and not use_dev_tok
+                and not need_stochastic_path
                 and self.mtp_drafter is not None
                 and self.mtp_drafter.num_draft_tokens > 0
                 and self.ops.has_stage_verify_rollback_mtp
@@ -5755,13 +5794,22 @@ class Qwen4AscendStepRunner:
                     fused_verify_mtp_k = mtp_k
                     if self.is_result_rank:
                         fused_seq_slots_np = seq_slots_np.copy()
-                elif self.is_result_rank or is_speculative:
-                    self.out_tokens_cpu[parity, :num_out].copy_(
-                        self.out_tokens_npu[:num_out], non_blocking=True
-                    )
-                    self.out_logprobs_cpu[parity, :num_out].copy_(
-                        self.out_logprobs_npu[:num_out], non_blocking=True
-                    )
+                else:
+                    if is_spec_verify and is_sampling and not is_penalty and not is_logit_mask:
+                        self._apply_stochastic_verify_sampling(
+                            plan,
+                            self.local_logits_buf[:num_out],
+                            num_seqs,
+                            q_start_np,
+                            total_tokens,
+                        )
+                    if self.is_result_rank or is_speculative:
+                        self.out_tokens_cpu[parity, :num_out].copy_(
+                            self.out_tokens_npu[:num_out], non_blocking=True
+                        )
+                        self.out_logprobs_cpu[parity, :num_out].copy_(
+                            self.out_logprobs_npu[:num_out], non_blocking=True
+                        )
             elif use_prefill_graph:
                 assert prefill_graph is not None
                 if not use_packed_h2d:
@@ -6142,7 +6190,21 @@ class Qwen4AscendStepRunner:
                         else:
                             logits_slice = dense_bf16_gemm(sample_h, self.lm_head_w_t)
 
-                        if need_stochastic_path:
+                        if (
+                            is_spec_verify
+                            and is_sampling
+                            and not is_penalty
+                            and not is_logit_mask
+                            and num_out == total_tokens
+                        ):
+                            self._apply_stochastic_verify_sampling(
+                                plan,
+                                logits_slice,
+                                num_seqs,
+                                q_start_np,
+                                total_tokens,
+                            )
+                        elif need_stochastic_path:
                             self._apply_stochastic_sampling(
                                 plan,
                                 logits_slice,

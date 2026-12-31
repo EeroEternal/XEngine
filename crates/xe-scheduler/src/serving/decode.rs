@@ -248,11 +248,15 @@ impl ServingEngine {
         let any_penalty = active.iter().any(|seq| {
             seq.prefilled_tokens == seq.prompt_tokens.len() && seq.sampling.has_penalty()
         });
+        let stochastic_batch_bypassed = self
+            .speculative
+            .is_stochastic_verify_batch_bypassed(decode_count, any_sampling);
         let all_dspark_ctx_valid = self.speculative.method != SpeculativeMethod::Dspark
             || active
                 .iter()
                 .all(|seq| seq.prefilled_tokens != seq.prompt_tokens.len() || seq.dspark_ctx_valid);
         let has_drafts = !spec_bypassed
+            && !stochastic_batch_bypassed
             && all_dspark_ctx_valid
             && active.iter().all(|seq| {
                 seq.prefilled_tokens != seq.prompt_tokens.len()

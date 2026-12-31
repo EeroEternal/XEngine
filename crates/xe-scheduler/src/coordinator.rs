@@ -1296,9 +1296,20 @@ pub struct SpeculativeConfig {
     /// Allow exact lossless stochastic speculative verification (`temperature > 0`) when no
     /// presence/frequency penalties or grammar constraints are active.
     pub allow_stochastic_verify: bool,
+    /// Optional active decode batch-size cap (`0` = unlimited) for stochastic speculative
+    /// verification (`any_sampling == true`). Greedy-only batches are never affected.
+    pub stochastic_max_spec_batch_size: usize,
     /// Opt-in graph-bucket step-function adaptive draft width policy.
     pub adaptive: AdaptiveDraftPolicy,
 }
+
+/// Default active decode batch cap for Ascend Qwen4 MTP stochastic verification.
+///
+/// Stochastic verification cannot execute inside the greedy fused verify+rollback+MTP NPU
+/// graph, so at concurrency >= 16 the non-fused verify+draft step costs ~2.2x a pure decode
+/// step while acceptance drops at `temperature=1.0`. Capping stochastic drafts at batch <= 8
+/// keeps single-stream/low-concurrency latency gains without regressing high-concurrency TPS.
+pub const ASCEND_QWEN4_STOCHASTIC_VERIFY_MAX_BATCH_SIZE: usize = 8;
 
 impl Default for SpeculativeConfig {
     fn default() -> Self {
@@ -1311,6 +1322,7 @@ impl Default for SpeculativeConfig {
             high_batch_threshold: 0,
             high_batch_num_tokens: 0,
             allow_stochastic_verify: false,
+            stochastic_max_spec_batch_size: 0,
             adaptive: AdaptiveDraftPolicy::default(),
         }
     }
@@ -1323,6 +1335,22 @@ impl SpeculativeConfig {
 
     pub fn is_batch_bypassed(&self, batch_size: usize) -> bool {
         self.enabled() && self.max_spec_batch_size > 0 && batch_size > self.max_spec_batch_size
+    }
+
+    /// Whether a decode batch containing sampling requests (`any_sampling == true`) must
+    /// bypass speculative verification to avoid non-fused high-concurrency overhead.
+    /// Greedy-only batches (`any_sampling == false`) are never affected.
+    #[inline]
+    pub fn is_stochastic_verify_batch_bypassed(
+        &self,
+        decode_batch_size: usize,
+        any_sampling: bool,
+    ) -> bool {
+        self.enabled()
+            && self.allow_stochastic_verify
+            && any_sampling
+            && self.stochastic_max_spec_batch_size > 0
+            && decode_batch_size > self.stochastic_max_spec_batch_size
     }
 
     pub fn effective_num_tokens(&self, active_batch_size: usize) -> usize {

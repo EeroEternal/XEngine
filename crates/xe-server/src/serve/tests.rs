@@ -948,6 +948,26 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     assert_eq!(ascend_auto_mtp.speculative.method, SpeculativeMethod::Mtp);
     assert_eq!(ascend_auto_mtp.speculative.num_speculative_tokens, 3);
     assert_eq!(ascend_auto_mtp.speculative.max_spec_batch_size, 0);
+    assert!(ascend_auto_mtp.speculative.allow_stochastic_verify);
+    assert_eq!(
+        ascend_auto_mtp.speculative.stochastic_max_spec_batch_size,
+        xe_scheduler::ASCEND_QWEN4_STOCHASTIC_VERIFY_MAX_BATCH_SIZE
+    );
+
+    let ascend_auto_mtp_greedy = parse_backend(
+        &[
+            "--model-dir",
+            ascend_q4_mtp_path,
+            "--world-size",
+            "8",
+            "--max-seqs",
+            "64",
+            "--spec-greedy-only",
+        ],
+        Some("ascend"),
+    )
+    .expect("ascend qwen4 mtp greedy-only override");
+    assert!(!ascend_auto_mtp_greedy.speculative.allow_stochastic_verify);
 
     let ascend_explicit_none = parse_backend(
         &[
@@ -965,6 +985,13 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         ascend_explicit_none.speculative.method,
         SpeculativeMethod::None
     );
+    assert!(!ascend_explicit_none.speculative.allow_stochastic_verify);
+    assert_eq!(
+        ascend_explicit_none
+            .speculative
+            .stochastic_max_spec_batch_size,
+        0
+    );
 
     let cuda_no_auto_mtp = parse_backend(
         &["--model-dir", ascend_q4_mtp_path, "--world-size", "8"],
@@ -973,7 +1000,6 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     .expect("non-ascend keeps explicit opt-in default");
     assert_eq!(cuda_no_auto_mtp.speculative.method, SpeculativeMethod::None);
 
-    assert!(!ascend_auto_mtp.speculative.allow_stochastic_verify);
     assert!(
         parse_backend(
             &["--model-dir", qwen4_path, "--spec-greedy-only"],
@@ -985,6 +1011,7 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         let mut args = vec!["--model-dir", path, "--speculative-method", method];
         let default = parse_backend(&args, Some("sm120")).expect("SM120 speculation");
         assert!(default.speculative.allow_stochastic_verify);
+        assert_eq!(default.speculative.stochastic_max_spec_batch_size, 0);
         args.push("--spec-greedy-only");
         let greedy = parse_backend(&args, Some("sm120")).expect("greedy-only speculation");
         assert!(!greedy.speculative.allow_stochastic_verify);
@@ -998,6 +1025,7 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         let mut args = vec!["--model-dir", dsv41_path, "--speculative-method", "dspark"];
         let ascend_default = parse_backend(&args, Some("ascend")).expect("Ascend DSV4.1 DSpark");
         assert!(ascend_default.speculative.allow_stochastic_verify);
+        assert_eq!(ascend_default.speculative.stochastic_max_spec_batch_size, 0);
         args.push("--spec-greedy-only");
         let ascend_greedy =
             parse_backend(&args, Some("ascend")).expect("Ascend DSV4.1 greedy-only DSpark");
