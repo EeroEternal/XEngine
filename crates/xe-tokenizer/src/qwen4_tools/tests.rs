@@ -1,5 +1,6 @@
 use super::*;
 use crate::tools::FunctionDefinition;
+use serde_json::json;
 
 fn sample_tools() -> Vec<ToolDefinition> {
     vec![
