@@ -4190,7 +4190,8 @@ fn retracted_snapshot_only_resumes_cancels_drains_and_blocks_sleep_reload() {
         .enable_snapshot_preemption(vec![0, 1, 2, 3, 4, 5], vec![10, 11])
         .expect("enable snapshot preemption");
 
-    let recorded_ops: Arc<Mutex<Vec<(u32, Vec<i32>)>>> = Arc::new(Mutex::new(Vec::new()));
+    type RecordedOpLog = Arc<Mutex<Vec<(u32, Vec<i32>)>>>;
+    let recorded_ops: RecordedOpLog = Arc::new(Mutex::new(Vec::new()));
     let worker_ops = Arc::clone(&recorded_ops);
     let saw_d2h = Arc::new(AtomicBool::new(false));
     let worker_saw_d2h = Arc::clone(&saw_d2h);

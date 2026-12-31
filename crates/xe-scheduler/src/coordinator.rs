@@ -2062,7 +2062,7 @@ impl WorkerCoordinator {
         }
         let worker = InMemoryTestWorker {
             arena: worker_arena,
-            layout: layout.clone(),
+            layout,
             plan_event: plan_events[0].try_clone()?,
             done_event: done_events[0].try_clone()?,
         };
