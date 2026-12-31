@@ -972,14 +972,32 @@ fn ascend_950pr_attention_dp_width_scales_default_step_tokens() {
 
 #[test]
 fn serve_http_handlers_never_block_tokio_workers_on_sync_submit() {
-    let serve_src = include_str!("../../serve.rs");
-    assert!(
-        !serve_src.contains("handle.submit("),
-        "[Server-NoBlockingSubmit] Async HTTP handlers in serve.rs must never call blocking \
-         ServeLoopHandle::submit() | Blocking std::sync::mpsc::Receiver::recv() freezes all 8 \
-         Tokio worker threads while an engine step executes, serializing C32/C64 bursts into \
-         250ms waves | Fix: call submit_request_async(&handle, ...).await via submit_with_reply."
-    );
+    for (rel, src) in [
+        (
+            "crates/xe-server/src/serve.rs",
+            include_str!("../../serve.rs"),
+        ),
+        (
+            "crates/xe-server/src/serve/admin.rs",
+            include_str!("../admin.rs"),
+        ),
+        (
+            "crates/xe-server/src/serve/chat.rs",
+            include_str!("../chat.rs"),
+        ),
+        (
+            "crates/xe-server/src/serve/chat_handler.rs",
+            include_str!("../chat_handler.rs"),
+        ),
+    ] {
+        assert!(
+            !src.contains("handle.submit("),
+            "[Server-NoBlockingSubmit] Async HTTP handlers in {rel} must never call blocking \
+             ServeLoopHandle::submit() | Blocking std::sync::mpsc::Receiver::recv() freezes all 8 \
+             Tokio worker threads while an engine step executes, serializing C32/C64 bursts into \
+             250ms waves | Fix: call submit_request_async(&handle, ...).await via submit_with_reply."
+        );
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
