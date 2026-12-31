@@ -42,6 +42,12 @@ MODELS_DIR = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
 QWEN4_SAIL_PATH = MODELS_DIR / "qwen4_exp_sail.py"
 QWEN4_MTP_SAIL_PATH = MODELS_DIR / "qwen4_mtp_sail.py"
 
+def _read_qwen4_exp_ops_sources() -> str:
+    pkg_dir = MODELS_DIR.parent / "kernels_sail" / "qwen4_exp_ops"
+    return "\n".join(
+        p.read_text(encoding="utf-8") for p in sorted(pkg_dir.glob("*.py"))
+    )
+
 
 def test_sample_capacity_covers_high_concurrency_spec_verify() -> None:
     # c=32 with MTP-3 produces 128 verify rows; c=64 produces 256 verify rows.
@@ -418,9 +424,7 @@ def test_mtp_full_graph_bucket_selection_and_ratchet() -> None:
     assert "apc_restored_seq_indices:" in mtp_src
     # Ratchet: Nebula #136 fused MoE shared_down+combine, BN_TOK=32 exp2 sparse GQA,
     # incremental block_table H2D staging, and empty-cache prefill JIT warmups stay wired.
-    ops_src = (
-        QWEN4_SAIL_PATH.parent.parent / "kernels_sail" / "qwen4_exp_ops.py"
-    ).read_text(encoding="utf-8")
+    ops_src = _read_qwen4_exp_ops_sources()
     assert "_qwen4_moe_ep_fused_shared_down_combine_kernel" in ops_src
     assert "_qwen4_qsa_idx_compress_and_tile_q_verify_kernel" in ops_src
     assert "if n_q_heads >= 2 and page_size == 16 and rows >= 2" in ops_src
@@ -686,7 +690,7 @@ def test_sail_tp2_tp4_hbm_budget_policies_and_ratchets() -> None:
     # 7. Source ratchets for TP=2/TP=4 SAIL memory & kernel paths
     kernels_sail_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_sail"
     sail_src = QWEN4_SAIL_PATH.read_text(encoding="utf-8")
-    ops_src = (kernels_sail_dir / "qwen4_exp_ops.py").read_text(encoding="utf-8")
+    ops_src = _read_qwen4_exp_ops_sources()
     comm_src = (kernels_sail_dir / "ppu_collectives.py").read_text(encoding="utf-8")
     icn_cu = (kernels_sail_dir / "csrc" / "kernels" / "10_icn_collectives.cu").read_text(
         encoding="utf-8"
@@ -758,8 +762,7 @@ def test_longctx_tier_bucketing_and_verify_radix_gqa_ratchets() -> None:
     assert select_qwen4_longctx_graph(16, 1_048_576, graphs) is None
     assert select_qwen4_longctx_graph(0, 8_192, graphs) is None
 
-    kernels_sail_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_sail"
-    ops_src = (kernels_sail_dir / "qwen4_exp_ops.py").read_text(encoding="utf-8")
+    ops_src = _read_qwen4_exp_ops_sources()
     sail_src = QWEN4_SAIL_PATH.read_text(encoding="utf-8")
     mtp_src = QWEN4_MTP_SAIL_PATH.read_text(encoding="utf-8")
 
@@ -867,9 +870,7 @@ def test_qwen4_spec_mixed_step_verify_detection_and_dual_save_ratchet() -> None:
 
     # Ratchet: mixed-step verify detection and simultaneous verify+APC dual-target save stay wired
     sail_src = QWEN4_SAIL_PATH.read_text(encoding="utf-8")
-    ops_src = (MODELS_DIR.parent / "kernels_sail" / "qwen4_exp_ops.py").read_text(
-        encoding="utf-8"
-    )
+    ops_src = _read_qwen4_exp_ops_sources()
     assert "find_qwen4_spec_verify_seq_indices(" in sail_src
     assert "find_qwen4_mixed_short_prefix_split(" in sail_src
     assert "mixed_split=mixed_split," in sail_src
@@ -894,9 +895,7 @@ def test_qwen4_spec_mixed_step_verify_detection_and_dual_save_ratchet() -> None:
 
 def test_qwen4_sail_prefill_4stage_wy_sliding_conv_and_gqa8_ratchets() -> None:
     """Ratchet 4-stage exact-IEEE GDN WY prep, sliding-window conv1d, GQA-8 sparse/dense prefill."""
-    ops_src = (
-        MODELS_DIR.parent / "kernels_sail" / "qwen4_exp_ops.py"
-    ).read_text(encoding="utf-8")
+    ops_src = _read_qwen4_exp_ops_sources()
     sail_src = QWEN4_SAIL_PATH.read_text(encoding="utf-8")
 
     for sym in (
@@ -938,8 +937,7 @@ def test_qwen4_sail_prefill_4stage_wy_sliding_conv_and_gqa8_ratchets() -> None:
 
 def test_mixed_prefill_reuses_aligned_absolute_offsets() -> None:
     runner = ast.parse(QWEN4_SAIL_PATH.read_text(encoding="utf-8"))
-    ops_path = MODELS_DIR.parent / "kernels_sail" / "qwen4_exp_ops.py"
-    ops = ast.parse(ops_path.read_text(encoding="utf-8"))
+    ops = ast.parse(_read_qwen4_exp_ops_sources())
     copies = [
         ast.unparse(node)
         for node in ast.walk(runner)

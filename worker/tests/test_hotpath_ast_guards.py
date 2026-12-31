@@ -48,9 +48,9 @@ HOTPATH_ITEM_ALLOWED_FUNCTION_COUNTS: dict[tuple[str, str], int] = {
     # CPU/PyTorch reference fallback for prefill top-k tie canonicalization.
     ("kernels_sm120/topk_canon.py", "canonicalize_prefill_topk_torch"): 3,
     # Non-captured large-prefill (rows >= 512) exact MoE tile-count trim.
-    ("kernels_sail/dsv41_sail_ops.py", "dsv41_moe_tp8_forward"): 1,
+    ("kernels_sail/dsv41_sail_ops/ops_moe_attn.py", "dsv41_moe_tp8_forward"): 1,
     # Prefill-only candidate block union compaction count readback.
-    ("kernels_sail/dsv41_sail_ops.py", "cand_mask_tile_union_compact"): 1,
+    ("kernels_sail/dsv41_sail_ops/ops_moe_attn.py", "cand_mask_tile_union_compact"): 1,
 }
 
 # Scoped, exact-count full-stream / device `synchronize()` exemptions inside step
@@ -433,7 +433,7 @@ def test_hotpath_runner_modules_have_zero_sync_or_host_copy_hazards() -> None:
     hotpath_files = discover_hotpath_files()
     assert "models/deepseek_v41_sm120.py" in hotpath_files
     assert "models/deepseek_v41_sail.py" in hotpath_files
-    assert "kernels_sail/dsv41_sail_ops.py" in hotpath_files
+    assert "kernels_sail/dsv41_sail_ops/ops_moe_attn.py" in hotpath_files
     assert "kernels_sm120/dsv41_native_ops.py" in hotpath_files
 
     discovered_set = set(hotpath_files)
