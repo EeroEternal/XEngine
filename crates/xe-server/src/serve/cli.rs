@@ -1090,12 +1090,13 @@ impl ServeArgs {
         if greedy_only && speculative_method == SpeculativeMethod::None {
             return Err("--spec-greedy-only requires speculative decoding".to_owned());
         }
-        let allow_stochastic_verify = ((is_qwen4 && speculative_method == SpeculativeMethod::Mtp)
-            || (is_dsv41 && speculative_method == SpeculativeMethod::Dspark))
-            && !greedy_only
-            && !is_ascend_backend
+        let allow_stochastic_verify = !greedy_only
             && !is_dcu_backend
-            && !matches!(normalized_backend.as_deref(), Some("sail" | "ppu"));
+            && !matches!(normalized_backend.as_deref(), Some("sail" | "ppu"))
+            && ((is_dsv41 && speculative_method == SpeculativeMethod::Dspark)
+                || (is_qwen4
+                    && speculative_method == SpeculativeMethod::Mtp
+                    && !is_ascend_backend));
         let effective_policy_backend = normalized_backend.as_deref().unwrap_or("sm120");
         let worker_root = values
             .get("--worker-root")
