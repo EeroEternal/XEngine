@@ -402,9 +402,24 @@ async fn flush_batch(
         stream.write_all(req_bytes.as_bytes()).await?;
         stream.write_all(&body).await?;
         stream.flush().await?;
-        let mut resp = [0u8; 64];
-        let n = stream.read(&mut resp).await?;
-        let status_line = std::str::from_utf8(&resp[..n]).unwrap_or("");
+        let mut resp = Vec::with_capacity(128);
+        let mut chunk = [0u8; 64];
+        while resp.len() < 512 {
+            let n = stream.read(&mut chunk).await?;
+            if n == 0 {
+                break;
+            }
+            let take = n.min(512 - resp.len());
+            resp.extend_from_slice(&chunk[..take]);
+            if resp.contains(&b'\n') {
+                break;
+            }
+        }
+        let status_line = std::str::from_utf8(&resp)
+            .unwrap_or("")
+            .lines()
+            .next()
+            .unwrap_or("");
         let ok_2xx = status_line
             .split_whitespace()
             .nth(1)
@@ -524,5 +539,45 @@ mod tests {
         assert!(raw_http.contains("xengine.chat_completions"));
         assert!(raw_http.contains("xengine.ttft"));
         assert!(raw_http.contains("xengine.decode"));
+    }
+
+    #[tokio::test]
+    async fn otlp_exporter_handles_fragmented_http_status_line() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.expect("accept");
+            let mut buf = vec![0u8; 8192];
+            let _ = sock.read(&mut buf).await.expect("read");
+            // Fragment the HTTP status line across two TCP writes ("HTTP/1.1 " then "200 OK\r\n...").
+            sock.write_all(b"HTTP/1.1 ").await.expect("write part 1");
+            sock.flush().await.expect("flush part 1");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            sock.write_all(b"200 OK\r\nContent-Length: 2\r\n\r\n{}")
+                .await
+                .expect("write part 2");
+        });
+
+        let mut cfg = OtlpTraceConfig::new(format!("http://{addr}/v1/traces"), "1.7.10".to_owned())
+            .expect("cfg");
+        cfg.flush_interval = Duration::from_millis(20);
+        let exporter = OtlpTraceExporter::spawn(cfg).expect("spawn");
+        exporter.record(RequestTraceRecord {
+            request_id: "chatcmpl-frag".to_owned(),
+            traceparent: None,
+            model: "qwen4".to_owned(),
+            stream: false,
+            prompt_tokens: 8,
+            output_tokens: 2,
+            cached_tokens: 0,
+            finish_reason: "stop".to_owned(),
+            received_unix_ns: 100,
+            first_token_unix_ns: Some(120),
+            finished_unix_ns: 150,
+        });
+        server.await.expect("server join");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(exporter.exported_spans(), 3);
+        assert_eq!(exporter.dropped_spans(), 0);
     }
 }
