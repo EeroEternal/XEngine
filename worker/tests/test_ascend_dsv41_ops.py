@@ -3562,7 +3562,7 @@ def test_triton_attn_sink_softmax_and_inv_rope_exports() -> None:
     from pathlib import Path
 
     root = Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend"
-    triton_src = (root / "triton_mhc.py").read_text(encoding="utf-8")
+    triton_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((root / "triton_mhc").glob("*.py")))
     triton_funcs = {
         node.name for node in ast.walk(ast.parse(triton_src)) if isinstance(node, ast.FunctionDef)
     }
@@ -3758,9 +3758,7 @@ def test_ascend950_wave17_ccu_ep8_sp_moe_and_pack_alignment() -> None:
         assert np.allclose(tp4_ag_2stage, ref_per_dp[d], atol=1e-10, rtol=1e-10)
 
     models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
-    triton_src = (
-        Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend" / "triton_mhc.py"
-    ).read_text(encoding="utf-8")
+    triton_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend" / "triton_mhc").glob("*.py")))
     backbone_src = (models_dir / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
     dspark_src = (models_dir / "deepseek_v41_ascend_dspark.py").read_text(encoding="utf-8")
     assert "def _run_dp_ep_moe_block(" in backbone_src
@@ -3883,7 +3881,7 @@ def test_ascend_950pr_wave20_qkv1280_1pass_router_and_native_moe_scale_contract(
         assert kv_got.shape == (7, 512)
 
     root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    triton_src = (root / "kernels_ascend" / "triton_mhc.py").read_text(encoding="utf-8")
+    triton_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((root / "kernels_ascend" / "triton_mhc").glob("*.py")))
     ops_src = (root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
     backbone_src = (root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
     dspark_src = (root / "models" / "deepseek_v41_ascend_dspark.py").read_text(encoding="utf-8")
@@ -4813,7 +4811,7 @@ def test_ascend_950pr_wave22_hier_sys_shared_reduction_and_fallback_contracts() 
     dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
         encoding="utf-8"
     )
-    triton_src = (worker_root / "kernels_ascend" / "triton_mhc.py").read_text(encoding="utf-8")
+    triton_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "triton_mhc").glob("*.py")))
 
     assert "self.tp_comm.reduce_scatter_bf16(sh_out.view(-1), output=sh_rs_tp)" in model_src
     assert "rs_dp_out.add_(sh_out.view(-1)[t_idx * e_q" not in model_src
