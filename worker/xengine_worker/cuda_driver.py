@@ -99,6 +99,8 @@ class VmmAllocationHandle:
     exported_fd: int = -1
     peer_device_ids: tuple[int, ...] = ()
     closed: bool = False
+    mapped: bool = True
+    access_pending: bool = False
 
 
 class CudaDriverError(RuntimeError):
@@ -627,6 +629,63 @@ class CudaDriverGuard:
             peer_device_ids=tuple(int(p) for p in peer_device_ids),
         )
 
+    def vmm_suspend(self, handle: VmmAllocationHandle) -> None:
+        """Discard private HBM after the owner drains all users and saves live data."""
+        if handle.closed or handle.exported_fd >= 0 or handle.peer_device_ids:
+            raise ValueError("suspend requires an open private VMM allocation")
+        if handle.mapped:
+            _check_cu("cuMemUnmap", int(self._cu_mem_unmap(handle.va_ptr, handle.size_bytes)))
+            handle.mapped = False
+            handle.access_pending = False
+        if handle.alloc_handle:
+            _check_cu("cuMemRelease", int(self._cu_mem_release(handle.alloc_handle)))
+            handle.alloc_handle = 0
+
+    def vmm_resume(self, handle: VmmAllocationHandle) -> None:
+        """Rebind fresh private HBM at the reserved VA. Restore contents before replay."""
+        if handle.closed or handle.exported_fd >= 0 or handle.peer_device_ids:
+            raise ValueError("resume requires an open private VMM allocation")
+        if handle.access_pending:
+            raise RuntimeError("retry suspend after incomplete mapping rollback")
+        if handle.mapped:
+            return
+        if handle.alloc_handle:
+            raise RuntimeError("retry suspend to finish releasing the previous allocation")
+        prop = self._make_vmm_prop(handle.device_id, export_posix_fd=False)
+        physical = ctypes.c_uint64()
+        _check_cu(
+            "cuMemCreate",
+            int(
+                self._cu_mem_create(
+                    ctypes.byref(physical), handle.size_bytes, ctypes.byref(prop), 0
+                )
+            ),
+        )
+        handle.alloc_handle = physical.value
+        try:
+            _check_cu(
+                "cuMemMap",
+                int(self._cu_mem_map(handle.va_ptr, handle.size_bytes, 0, physical.value, 0)),
+            )
+            handle.mapped = True
+            handle.access_pending = True
+            access = CUmemAccessDesc()
+            access.location.type = CU_MEM_LOCATION_TYPE_DEVICE
+            access.location.id = handle.device_id
+            access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE
+            _check_cu(
+                "cuMemSetAccess",
+                int(
+                    self._cu_mem_set_access(
+                        handle.va_ptr, handle.size_bytes, ctypes.byref(access), 1
+                    )
+                ),
+            )
+            handle.access_pending = False
+        except BaseException:
+            self.vmm_suspend(handle)
+            raise
+
     def vmm_free(self, handle: VmmAllocationHandle) -> None:
         """Unmap, free reserved VA, close exported POSIX FD, and release physical HBM idempotently."""
         if handle.closed:
@@ -638,7 +697,7 @@ class CudaDriverGuard:
             except OSError:
                 pass
             handle.exported_fd = -1
-        if handle.va_ptr and self._cu_mem_unmap is not None:
+        if handle.mapped and handle.va_ptr and self._cu_mem_unmap is not None:
             res = int(self._cu_mem_unmap(handle.va_ptr, handle.size_bytes))
             if res != CUDA_SUCCESS:
                 _LOG.warning("cuMemUnmap(%#x) returned CUresult=%d", handle.va_ptr, res)
