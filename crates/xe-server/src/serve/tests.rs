@@ -6654,3 +6654,16 @@ fn greedy_mtp_tail_requires_a_captured_verify_bucket() {
     assert!(cli::blocks_tail_graphs(Some("1"), None));
     assert!(cli::blocks_tail_graphs(None, Some("true")));
 }
+
+#[test]
+fn greedy_tail_requires_no_possible_expert_offload() {
+    for world in [1, 2, 4, 8] {
+        for auto in [None, Some(""), Some(" Auto ")] {
+            assert_eq!(cli::may_offload_qwen4_experts(world, auto), world == 1);
+        }
+        assert!(!cli::may_offload_qwen4_experts(world, Some(" 0 ")));
+        for layers in ["1", "32", "invalid"] {
+            assert!(cli::may_offload_qwen4_experts(world, Some(layers)));
+        }
+    }
+}

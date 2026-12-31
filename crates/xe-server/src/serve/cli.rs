@@ -516,6 +516,16 @@ pub(super) fn qwen4_tail_capacity(max_seqs: u32, drafts: usize) -> usize {
         .unwrap_or_default()
 }
 
+pub(super) fn may_offload_qwen4_experts(world_size: u32, layers: Option<&str>) -> bool {
+    match layers.map(str::trim).filter(|value| !value.is_empty()) {
+        // In auto mode the worker may offload on a single GPU below 42 GiB.
+        // The scheduler does not know the worker's device memory at startup.
+        None => world_size == 1,
+        Some(value) if value.eq_ignore_ascii_case("auto") => world_size == 1,
+        Some(value) => value.parse::<usize>() != Ok(0),
+    }
+}
+
 pub(super) fn blocks_tail_graphs(disable_verify: Option<&str>, tree_wy: Option<&str>) -> bool {
     [disable_verify, tree_wy].into_iter().flatten().any(|v| {
         !matches!(
@@ -596,6 +606,11 @@ impl ServeArgs {
                 .ok()
                 .as_deref(),
             std::env::var("XENGINE_SM120_ENABLE_TREE_GDN_WY")
+                .ok()
+                .as_deref(),
+        ) || may_offload_qwen4_experts(
+            args.world_size,
+            std::env::var("XENGINE_QWEN4_EXPERT_OFFLOAD_LAYERS")
                 .ok()
                 .as_deref(),
         ) {
