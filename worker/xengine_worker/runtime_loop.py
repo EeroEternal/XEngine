@@ -23,7 +23,7 @@
 from __future__ import annotations
 
 import argparse
-from contextlib import ExitStack, suppress
+from contextlib import suppress
 import ctypes
 from datetime import timedelta
 import gc
@@ -36,12 +36,12 @@ import struct
 import threading
 import time
 import traceback
-from unittest.mock import patch
 
 os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
+from xengine_worker.compile_monitor import CompileMonitor
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.hot_reload import HotReloadManager
 from xengine_worker.numa_pin import (
@@ -821,27 +821,19 @@ class RuntimeLoop:
         was_gc_enabled = gc.isenabled()
         gc.disable()
         try:
-            with ExitStack() as stack:
-                spies: list[tuple[str, object]] = []
-                cache_baselines: list[tuple[str, object, int]] = []
-                for name, kernel in watched_kernels:
-                    if hasattr(kernel, "_do_compile"):
-                        spies.append(
-                            (
-                                name,
-                                stack.enter_context(
-                                    patch.object(
-                                        kernel, "_do_compile", wraps=kernel._do_compile
-                                    )
-                                ),
-                            )
-                        )
-                    elif hasattr(kernel, "device_caches"):
-                        init_len = sum(
-                            len(dc[0]) for dc in kernel.device_caches.values()
-                        )
-                        cache_baselines.append((name, kernel, init_len))
-                watched_count = len(spies) + len(cache_baselines)
+            extra_cute_targets = []
+            cute_hook = getattr(self.runner, "watched_cute_jit_targets", None)
+            if callable(cute_hook):
+                extra_cute_targets.extend(cute_hook())
+            cute_module = getattr(self.runner, "watched_cute_module", None)
+            with CompileMonitor(
+                triton_kernels=watched_kernels,
+                cute_module=cute_module,
+                cute_jit_targets=extra_cute_targets,
+            ) as compile_monitor:
+                spies = compile_monitor.triton_spies
+                cache_baselines = compile_monitor.triton_cache_baselines
+                watched_count = compile_monitor.snapshot().watched_count
                 pipelined = callable(getattr(self.runner, "launch", None)) and callable(
                     getattr(self.runner, "finish", None)
                 )
@@ -878,14 +870,7 @@ class RuntimeLoop:
                                 f"{pending[0]} was still pending"
                             )
                         self._prefill_runahead.drain()
-                        recompiled_count = sum(spy.call_count for _, spy in spies) + sum(
-                            max(
-                                0,
-                                sum(len(dc[0]) for dc in krn.device_caches.values())
-                                - base_len,
-                            )
-                            for _, krn, base_len in cache_baselines
-                        )
+                        recompiled_count = compile_monitor.snapshot().total_recompilations
                         manifest = getattr(self, "_warmup_manifest", None)
                         if manifest is not None:
                             final_deltas = self._collect_triton_recomp_deltas(

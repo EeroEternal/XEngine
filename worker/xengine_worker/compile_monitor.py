@@ -1,0 +1,229 @@
+# Copyright (c) 2026 xengine Contributors
+# SPDX-License-Identifier: MIT
+
+"""Runtime JIT compilation monitor covering both Triton and CuTe DSL kernels.
+
+Monitors post-warmup kernel compilations across:
+1. Triton (`_do_compile` spies and `device_caches` growth baselines);
+2. CuTe DSL (`cute.compile` invocations, direct `@cute.jit` calls on serving paths,
+   and scalar specialization bloat where distinct Python scalar argument tuples
+   exceed a bounded budget).
+
+Zero cross-backend imports and zero dependency on `cutlass` being installed.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from contextlib import ExitStack
+from dataclasses import dataclass
+import time
+from typing import Any
+from unittest.mock import patch
+
+
+@dataclass(frozen=True)
+class CompileEvent:
+    """One recorded post-warmup JIT compilation or CuTe specialization violation."""
+
+    backend: str
+    kernel_name: str
+    reason: str
+    specialization_key: str = ""
+    distinct_specializations: int = 0
+    wall_ms: float = 0.0
+
+
+@dataclass(frozen=True)
+class CompileMonitorSnapshot:
+    """Point-in-time compilation and specialization audit counts."""
+
+    watched_triton_kernels: int
+    watched_cute_kernels: int
+    triton_recompilations: int
+    cute_recompilations: int
+    direct_cute_jit_calls: int
+    scalar_bloat_kernels: tuple[str, ...]
+    events: tuple[CompileEvent, ...]
+
+    @property
+    def watched_count(self) -> int:
+        return self.watched_triton_kernels + self.watched_cute_kernels
+
+    @property
+    def total_recompilations(self) -> int:
+        return self.triton_recompilations + self.cute_recompilations + self.direct_cute_jit_calls
+
+
+def _extract_scalar_signature(args: tuple[Any, ...], kwargs: dict[str, Any]) -> tuple[Any, ...]:
+    """Extract Python primitive scalar values that trigger CuTe DSL specialization bloat."""
+    scalars: list[Any] = []
+    for idx, arg in enumerate(args):
+        if isinstance(arg, bool | int | float | str):
+            scalars.append((idx, type(arg).__name__, arg))
+    for key in sorted(kwargs):
+        val = kwargs[key]
+        if isinstance(val, bool | int | float | str):
+            scalars.append((key, type(val).__name__, val))
+    return tuple(scalars)
+
+
+class CompileMonitor:
+    """Context manager tracking unexpected post-warmup Triton & CuTe DSL compilations."""
+
+    def __init__(
+        self,
+        *,
+        triton_kernels: Sequence[tuple[str, object]] = (),
+        cute_module: object | None = None,
+        cute_jit_targets: Sequence[tuple[str, object, str]] = (),
+        max_scalar_specializations: int = 4,
+    ) -> None:
+        if max_scalar_specializations <= 0:
+            raise ValueError(
+                f"max_scalar_specializations must be > 0 (got {max_scalar_specializations})"
+            )
+        self._triton_kernels = list(triton_kernels)
+        self._cute_module = cute_module
+        self._cute_jit_targets = list(cute_jit_targets)
+        self._max_scalar_specializations = int(max_scalar_specializations)
+
+        self._stack: ExitStack | None = None
+        self.triton_spies: list[tuple[str, Any]] = []
+        self.triton_cache_baselines: list[tuple[str, Any, int]] = []
+        self._cute_compile_calls = 0
+        self._direct_cute_jit_calls = 0
+        self._scalar_sigs_by_kernel: dict[str, set[tuple[Any, ...]]] = {}
+        self._scalar_bloat_kernels: set[str] = set()
+        self._events: list[CompileEvent] = []
+        self._watched_cute_count = 0
+
+    def __enter__(self) -> CompileMonitor:
+        stack = ExitStack()
+        self._stack = stack
+        self.triton_spies.clear()
+        self.triton_cache_baselines.clear()
+        self._watched_cute_count = 0
+
+        for name, kernel in self._triton_kernels:
+            if hasattr(kernel, "_do_compile"):
+                spy = stack.enter_context(patch.object(kernel, "_do_compile", wraps=kernel._do_compile))
+                self.triton_spies.append((name, spy))
+            elif hasattr(kernel, "device_caches"):
+                init_len = sum(len(dc[0]) for dc in kernel.device_caches.values())
+                self.triton_cache_baselines.append((name, kernel, init_len))
+
+        if self._cute_module is not None and hasattr(self._cute_module, "compile"):
+            orig_compile: Callable[..., Any] = self._cute_module.compile
+            self._watched_cute_count += 1
+
+            def _wrapped_cute_compile(*args: Any, **kwargs: Any) -> Any:
+                t0 = time.perf_counter()
+                out = orig_compile(*args, **kwargs)
+                wall_ms = (time.perf_counter() - t0) * 1000.0
+                kernel_obj = args[0] if args else kwargs.get("fn")
+                kname = getattr(kernel_obj, "__name__", type(kernel_obj).__name__)
+                sig = _extract_scalar_signature(args[1:], kwargs)
+                self._cute_compile_calls += 1
+                self._record_scalar_signature(kname, sig)
+                self._events.append(
+                    CompileEvent(
+                        backend="cute",
+                        kernel_name=kname,
+                        reason="cute_compile",
+                        specialization_key=repr(sig),
+                        distinct_specializations=len(self._scalar_sigs_by_kernel.get(kname, ())),
+                        wall_ms=wall_ms,
+                    )
+                )
+                return out
+
+            stack.enter_context(
+                patch.object(self._cute_module, "compile", side_effect=_wrapped_cute_compile)
+            )
+
+        for label, owner, attr_name in self._cute_jit_targets:
+            orig_fn = getattr(owner, attr_name)
+            self._watched_cute_count += 1
+
+            def _make_wrapper(
+                name: str, target_fn: Callable[..., Any]
+            ) -> Callable[..., Any]:
+                def _wrapped_jit(*args: Any, **kwargs: Any) -> Any:
+                    t0 = time.perf_counter()
+                    out = target_fn(*args, **kwargs)
+                    wall_ms = (time.perf_counter() - t0) * 1000.0
+                    sig = _extract_scalar_signature(args, kwargs)
+                    self._direct_cute_jit_calls += 1
+                    self._record_scalar_signature(name, sig)
+                    self._events.append(
+                        CompileEvent(
+                            backend="cute",
+                            kernel_name=name,
+                            reason="direct_cute_jit_call",
+                            specialization_key=repr(sig),
+                            distinct_specializations=len(
+                                self._scalar_sigs_by_kernel.get(name, ())
+                            ),
+                            wall_ms=wall_ms,
+                        )
+                    )
+                    return out
+
+                return _wrapped_jit
+
+            stack.enter_context(
+                patch.object(owner, attr_name, side_effect=_make_wrapper(label, orig_fn))
+            )
+
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        if self._stack is not None:
+            self._stack.__exit__(exc_type, exc, tb)
+            self._stack = None
+
+    def _record_scalar_signature(self, kernel_name: str, sig: tuple[Any, ...]) -> None:
+        if not sig:
+            return
+        seen = self._scalar_sigs_by_kernel.setdefault(kernel_name, set())
+        seen.add(sig)
+        if len(seen) > self._max_scalar_specializations and kernel_name not in self._scalar_bloat_kernels:
+            self._scalar_bloat_kernels.add(kernel_name)
+            self._events.append(
+                CompileEvent(
+                    backend="cute",
+                    kernel_name=kernel_name,
+                    reason="scalar_specialization_bloat",
+                    specialization_key=repr(sig),
+                    distinct_specializations=len(seen),
+                    wall_ms=0.0,
+                )
+            )
+
+    def triton_recompilations(self) -> int:
+        return sum(spy.call_count for _, spy in self.triton_spies) + sum(
+            max(0, sum(len(dc[0]) for dc in krn.device_caches.values()) - base_len)
+            for _, krn, base_len in self.triton_cache_baselines
+        )
+
+    def snapshot(self) -> CompileMonitorSnapshot:
+        return CompileMonitorSnapshot(
+            watched_triton_kernels=len(self.triton_spies) + len(self.triton_cache_baselines),
+            watched_cute_kernels=self._watched_cute_count,
+            triton_recompilations=self.triton_recompilations(),
+            cute_recompilations=self._cute_compile_calls,
+            direct_cute_jit_calls=self._direct_cute_jit_calls,
+            scalar_bloat_kernels=tuple(sorted(self._scalar_bloat_kernels)),
+            events=tuple(self._events),
+        )
+
+    def assert_zero_serving_recompilations(self) -> None:
+        snap = self.snapshot()
+        if snap.total_recompilations > 0 or snap.scalar_bloat_kernels:
+            raise AssertionError(
+                f"unexpected serving JIT recompilations: triton={snap.triton_recompilations}, "
+                f"cute_compile={snap.cute_recompilations}, "
+                f"direct_cute_jit={snap.direct_cute_jit_calls}, "
+                f"scalar_bloat={snap.scalar_bloat_kernels}"
+            )
