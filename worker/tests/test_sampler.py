@@ -1470,7 +1470,7 @@ def test_penalty_slot_state_round_trip_after_wrap() -> None:
         "| migrating a partial slot changes token penalties "
         "| Fix: include every per-slot tensor in the round-trip contract."
     )
-    for token in [3, 1, 2, 1]:
+    for token in [3, 1, 2, 0]:
         state.record_sampled(torch.tensor([0]), torch.tensor([token]))
     snapshot = {name: getattr(state, name)[0].clone() for name in fields}
     for name, row in snapshot.items():
@@ -1483,4 +1483,4 @@ def test_penalty_slot_state_round_trip_after_wrap() -> None:
         torch.zeros((2, 4)), slots=torch.tensor([0, 2]), reset_mask=torch.zeros(2),
         presence_penalties=torch.ones(2), frequency_penalties=torch.ones(2),
     )
-    assert actual.tolist() == [[0, 0, 0, 0], [0, -2, -2, -2]]
+    assert actual.tolist() == [[0, 0, 0, 0], [-2, 0, -2, -2]]

@@ -1535,7 +1535,8 @@ def test_qwen35_dense_graph_sampling_requires_fresh_logits() -> None:
 
 def _narrow_tree_state_indices(source: str) -> list[str]:
     kernels = {"_gdn_tree_wy_sm120_kernel", "_gdn_tree_lazy_commit_kernel"}
-    missing = {(kernel, name) for kernel in kernels for name in ("i_v", "i_n", "i_hv", "idx")}
+    missing = {(kernel, name) for kernel in kernels for name in ("i_v", "i_n", "i_hv", "idx", "row")}
+    missing.add(("_gdn_tree_lazy_commit_kernel", "node"))
     for fn in ast.walk(ast.parse(source)):
         if not isinstance(fn, ast.FunctionDef) or fn.name not in kernels:
             continue
@@ -1565,6 +1566,11 @@ def test_tree_gdn_state_indices_widen_before_stride_arithmetic() -> None:
         "| state offsets can exceed signed 32-bit range before pointer addition "
         "| Fix: cast program IDs and slot indices to tl.int64 before multiplication."
     )
-    for expr in ("tl.program_id(1)", "tl.load(h0_indices + i_n)"):
+    for expr, expected in (
+        ("tl.program_id(1)", 2),
+        ("tl.load(h0_indices + i_n)", 2),
+        ("tl.load(row_ptr + i_n)", 2),
+        ("tl.load(path_ptr + i_n * N + step)", 1),
+    ):
         altered = source.replace(f"{expr}.to(tl.int64)", expr)
-        assert len(_narrow_tree_state_indices(altered)) == 2
+        assert len(_narrow_tree_state_indices(altered)) == expected
