@@ -649,9 +649,10 @@ impl ServingEngine {
                     .to_owned(),
             ));
         }
-        self.snapshot_dram_slots.clear();
-        self.snapshot_slot_state_slots.clear();
         if !config.is_enabled() {
+            self.snapshot_dram_slots.clear();
+            self.snapshot_slot_state_slots.clear();
+            self.snapshot_requires_slot_state = self.recurrent_pool.is_some();
             self.dram_cache = None;
             return Ok(());
         }
@@ -672,6 +673,9 @@ impl ServingEngine {
         cache.set_retention_table(self.retention_table.clone());
         tree.set_soft_pin_max_depth_tokens(config.soft_pin_max_depth_tokens);
         tree.set_swa_branch_replay_blocks(config.swa_skip_replay_blocks);
+        self.snapshot_dram_slots.clear();
+        self.snapshot_slot_state_slots.clear();
+        self.snapshot_requires_slot_state = self.recurrent_pool.is_some();
         self.dram_cache = Some(cache);
         Ok(())
     }

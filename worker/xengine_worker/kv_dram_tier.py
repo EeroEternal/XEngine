@@ -79,6 +79,23 @@ class KvTransferOpReceipt:
         )
 
 
+def is_exact_snapshot_tier_supported(
+    dram_kv_tier: HostDramKvTier,
+    *,
+    dram_skip_swa: bool = False,
+    has_decoupled_swa_pool: bool = False,
+) -> bool:
+    """Return True iff `dram_kv_tier` covers full lossless page KV (MLA + Indexer + SWA).
+
+    Exact zero-recompute snapshot restore sets `prefilled_tokens = prompt_len` directly
+    without APC's SWA replay pass, so partial SWA coverage (`dram_skip_swa` or decoupled
+    `_swa_pool`) and lossy `int8` compression must fail closed with `NOT_SUPPORTED`.
+    """
+    if dram_skip_swa or has_decoupled_swa_pool:
+        return False
+    return getattr(dram_kv_tier, "codec", "none") != "int8"
+
+
 def aggregate_kv_transfer_receipts(
     receipts: Sequence[KvTransferOpReceipt],
     *,

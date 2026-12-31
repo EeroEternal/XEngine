@@ -4782,6 +4782,24 @@ fn snapshot_preemption_dram_bounds_reconfig_and_apc_disjoint_interleaving() {
             .reserved_external_slot_count(),
         3
     );
+
+    // 5) Failed enable_dram_kv_cache (invalid loading_area_ratio) MUST preserve the existing
+    //    DramPrefixCache and snapshot slot reservations intact.
+    let bad_dram_cfg = xe_kv::DramTierConfig {
+        num_dram_blocks: 4,
+        loading_area_ratio: 0.9,
+        ..xe_kv::DramTierConfig::default()
+    };
+    assert!(engine.enable_dram_kv_cache(bad_dram_cfg).is_err());
+    assert_eq!(engine.snapshot_pool_counts(), (3, 1));
+    assert_eq!(
+        engine
+            .dram_cache
+            .as_ref()
+            .expect("old dram cache preserved")
+            .reserved_external_slot_count(),
+        3
+    );
 }
 
 #[test]

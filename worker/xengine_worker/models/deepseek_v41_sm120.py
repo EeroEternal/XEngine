@@ -3179,7 +3179,10 @@ class DeepSeekV41Sm120StepRunner:
         from xengine_worker.kv_dram_tier import (
             KV_TRANSFER_DIR_SLOT_D2H,
             KV_TRANSFER_DIR_SLOT_H2D,
+            KV_TRANSFER_STATUS_NOT_SUPPORTED,
+            KvTransferOpReceipt,
             aggregate_kv_transfer_receipts,
+            is_exact_snapshot_tier_supported,
         )
 
         want_receipts = int(header.num_sample_rows) != 0 or any(
@@ -3189,17 +3192,32 @@ class DeepSeekV41Sm120StepRunner:
         self.start_events[0].record()
         receipts = None
         if want_receipts:
-            receipts = self.dram_kv_tier.execute_transfers_with_receipts(
-                hbm_ids,
-                dram_ids,
-                directions,
-                count,
-                slot_snapshot_pool=getattr(self, "slot_snapshot_pool", None),
-                admission_ids=plan.admission_ids()[:count],
-            )
+            if not is_exact_snapshot_tier_supported(
+                self.dram_kv_tier,
+                dram_skip_swa=bool(self.runtime_config.dram_skip_swa),
+                has_decoupled_swa_pool=getattr(self, "_swa_pool", None) is not None,
+            ):
+                receipts = [
+                    KvTransferOpReceipt(
+                        op_index=i,
+                        status=KV_TRANSFER_STATUS_NOT_SUPPORTED,
+                        direction=int(directions[i]),
+                        dram_slot_id=int(dram_ids[i]),
+                    )
+                    for i in range(count)
+                ]
+            else:
+                receipts = self.dram_kv_tier.execute_transfers_with_receipts(
+                    hbm_ids,
+                    dram_ids,
+                    directions,
+                    count,
+                    slot_snapshot_pool=getattr(self, "slot_snapshot_pool", None),
+                    admission_ids=plan.admission_ids()[:count],
+                )
         else:
             self.dram_kv_tier.execute_transfers(hbm_ids, dram_ids, directions, count)
-        if self.runtime_config.dram_skip_swa:
+        if not want_receipts and self.runtime_config.dram_skip_swa:
             h2d_pages = [
                 int(hbm_ids[i]) + 1
                 for i in range(count)

@@ -9458,7 +9458,10 @@ class DeepSeekV41AscendStepRunner:
         from xengine_worker.kv_dram_tier import (
             KV_TRANSFER_DIR_SLOT_D2H,
             KV_TRANSFER_DIR_SLOT_H2D,
+            KV_TRANSFER_STATUS_NOT_SUPPORTED,
+            KvTransferOpReceipt,
             aggregate_kv_transfer_receipts,
+            is_exact_snapshot_tier_supported,
         )
 
         raw_hbm_ids = plan.token_ids(count)
@@ -9479,7 +9482,16 @@ class DeepSeekV41AscendStepRunner:
             phys_ids[i] = rid + 1
 
         self.start_events[0].record()
-        if self._dp_page_valid_mask is not None:
+        exact_supported = (
+            is_exact_snapshot_tier_supported(
+                self.dram_kv_tier,
+                dram_skip_swa=False,
+                has_decoupled_swa_pool=getattr(self, "swa_pool", None) is not None,
+            )
+            if want_receipts
+            else True
+        )
+        if exact_supported and self._dp_page_valid_mask is not None:
             all_dp_mask = (1 << self.dp_size) - 1
             d2h_sync: list[int] = []
             seen: set[int] = set()
@@ -9495,18 +9507,29 @@ class DeepSeekV41AscendStepRunner:
 
         receipts = None
         if want_receipts:
-            receipts = self.dram_kv_tier.execute_transfers_with_receipts(
-                phys_ids,
-                dram_ids,
-                directions,
-                count,
-                slot_snapshot_pool=getattr(self, "slot_snapshot_pool", None),
-                admission_ids=plan.admission_ids()[:count],
-            )
+            if not exact_supported:
+                receipts = [
+                    KvTransferOpReceipt(
+                        op_index=i,
+                        status=KV_TRANSFER_STATUS_NOT_SUPPORTED,
+                        direction=int(directions[i]),
+                        dram_slot_id=int(dram_ids[i]),
+                    )
+                    for i in range(count)
+                ]
+            else:
+                receipts = self.dram_kv_tier.execute_transfers_with_receipts(
+                    phys_ids,
+                    dram_ids,
+                    directions,
+                    count,
+                    slot_snapshot_pool=getattr(self, "slot_snapshot_pool", None),
+                    admission_ids=plan.admission_ids()[:count],
+                )
         else:
             self.dram_kv_tier.execute_transfers(phys_ids, dram_ids, directions, count)
 
-        if self._dp_page_valid_mask is not None:
+        if exact_supported and self._dp_page_valid_mask is not None:
             all_dp_mask = (1 << self.dp_size) - 1
             for i in range(count):
                 if int(directions[i]) == KV_TRANSFER_DIR_H2D:

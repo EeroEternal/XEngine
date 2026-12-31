@@ -203,4 +203,3 @@ class HostSlotSnapshotPool:
         if 0 <= dram_slot < self.num_snapshot_slots:
             self._admissions[dram_slot] = 0
             self._checksums[dram_slot] = None
-

@@ -694,4 +694,83 @@ def test_real_step_plan_view_to_runner_execute_kv_transfer_and_multirank_aggrega
     ]
     fail_closed = aggregate_kv_transfer_receipts(unreduced, world_size=2)
     assert fail_closed[0].status == KV_TRANSFER_STATUS_IO_ERROR
+
+    # 4) Exact snapshot path MUST return NOT_SUPPORTED under incomplete SWA or lossy int8,
+    #    while ordinary APC (`num_sample_rows=0`, page-only) remains unaffected.
+    from xengine_worker.kv_dram_tier import KV_TRANSFER_STATUS_NOT_SUPPORTED
+
+    sm120_runner.world_size = 1
+    sm120_runner._kv_transfer_receipt_reducer = None
+
+    # 4a) SM120 dram_skip_swa=True -> exact snapshot rejected with NOT_SUPPORTED.
+    sm120_runner.runtime_config = SimpleNamespace(dram_skip_swa=True)
+    sm120_runner._swa_pool = None
+    _, skip_swa_out = sm120_runner.execute_kv_transfer(plan, header)
+    assert [r.accepted_tokens for r in skip_swa_out] == [
+        [KV_TRANSFER_STATUS_NOT_SUPPORTED, KV_TRANSFER_DIR_D2H, 2],
+        [KV_TRANSFER_STATUS_NOT_SUPPORTED, KV_TRANSFER_DIR_SLOT_D2H, 0],
+    ]
+
+    # Ordinary APC path (`num_sample_rows=0`, D2H-only) still succeeds under dram_skip_swa=True.
+    apc_header = StepHeader(
+        step_id=2,
+        opcode=4,
+        num_seqs=1,
+        num_encoder_tokens=1,
+        encoder_graph_bucket=0,
+        num_decoder_rows=1,
+        decoder_graph_bucket=0,
+        num_sample_rows=0,
+        is_dspark_verify=0,
+        flags=0,
+    )
+    apc_us = sm120_runner.execute_kv_transfer(plan, apc_header)
+    assert isinstance(apc_us, int) and apc_us >= 1
+
+    # 4b) SM120 decoupled _swa_pool -> exact snapshot rejected with NOT_SUPPORTED.
+    sm120_runner.runtime_config = SimpleNamespace(dram_skip_swa=False)
+    sm120_runner._swa_pool = object()
+    _, swa_pool_out = sm120_runner.execute_kv_transfer(plan, header)
+    assert [r.accepted_tokens[0] for r in swa_pool_out] == [
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+    ]
+    sm120_runner._swa_pool = None
+
+    # 4c) Lossy int8 codec -> exact snapshot rejected on both SM120 and Ascend.
+    int8_layer = torch.zeros((4, 64), dtype=torch.bfloat16)
+    int8_tier = HostDramKvTier(
+        [int8_layer],
+        total_hbm_blocks=4,
+        num_dram_blocks=4,
+        device=torch.device("cpu"),
+        codec="int8",
+    )
+    sm120_runner.dram_kv_tier = int8_tier
+    _, int8_sm120_out = sm120_runner.execute_kv_transfer(plan, header)
+    assert [r.accepted_tokens[0] for r in int8_sm120_out] == [
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+    ]
+
+    ascend_runner.world_size = 1
+    ascend_runner._kv_transfer_receipt_reducer = None
+    ascend_runner.dram_kv_tier = int8_tier
+    ascend_runner.swa_pool = None
+    _, int8_asc_out = ascend_runner.execute_kv_transfer(plan, header)
+    assert [r.accepted_tokens[0] for r in int8_asc_out] == [
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+    ]
+
+    # 4d) Ascend decoupled swa_pool -> exact snapshot rejected with NOT_SUPPORTED.
+    ascend_runner.dram_kv_tier = tier
+    ascend_runner.swa_pool = object()
+    _, swa_asc_out = ascend_runner.execute_kv_transfer(plan, header)
+    assert [r.accepted_tokens[0] for r in swa_asc_out] == [
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+        KV_TRANSFER_STATUS_NOT_SUPPORTED,
+    ]
+
+    int8_tier.close()
     tier.close()
