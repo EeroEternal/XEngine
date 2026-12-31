@@ -47,6 +47,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --max-mixed-step-tokens N      Piggyback mixed-step cap (default: 3072 on deepseek_v41, 0=off)\n\
   --spec-mixed-prefill           Allow piggybacking prefill onto speculative verify steps\n\
   --spec-greedy-only             Skip speculative verification for batches requiring sampling\n\
+  --fused-prefill-window-us N  Quiet window at 90% mixed headroom (0 disables, bounded by coalesce wait)\n\
   --max-prefill-coalesce-wait-ms N Max wait (ms) to coalesce prefills while decodes run (default: 25)\n\
   --allreduce-blocks N           SHM AllReduce CUDA blocks (default: 8)\n\
   --allreduce-threads N          SHM AllReduce threads/block (default: 256)\n\
@@ -208,6 +209,7 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--step-timeout-secs",
         "--max-mixed-step-tokens",
         "--max-prefill-coalesce-wait-ms",
+        "--fused-prefill-window-us",
         "--prefill-policy",
         "--prefill-starvation-cap-ms",
         "--max-consecutive-prefills",
@@ -920,6 +922,8 @@ impl ServeArgs {
                     ));
                 }
             };
+            policy.fused_prefill_window_us =
+                parse_map_number(&values, "--fused-prefill-window-us", 0u64)?;
             if let Some(raw) = values.get("--prefill-starvation-cap-ms") {
                 policy.starvation_cap_ms = raw.parse::<u64>().map_err(|_| {
                     format!("invalid value `{raw}` for --prefill-starvation-cap-ms")

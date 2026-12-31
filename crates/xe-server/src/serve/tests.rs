@@ -2622,6 +2622,8 @@ fn serve_cli_parses_prefill_scheduling_policy_flags() {
             model_dir.clone(),
             "--prefill-policy".to_owned(),
             "srpt".to_owned(),
+            "--fused-prefill-window-us".to_owned(),
+            "500".to_owned(),
             "--prefill-starvation-cap-ms".to_owned(),
             "15000".to_owned(),
             "--no-dynamic-prefill-budget".to_owned(),
@@ -2630,6 +2632,8 @@ fn serve_cli_parses_prefill_scheduling_policy_flags() {
         None,
     )
     .expect("custom srpt serve args");
+    assert_eq!(fifo_args.prefill_policy.fused_prefill_window_us, 0);
+    assert_eq!(custom_srpt.prefill_policy.fused_prefill_window_us, 500);
     assert!(custom_srpt.prefill_policy.srpt_enabled);
     assert_eq!(custom_srpt.prefill_policy.starvation_cap_ms, 15_000);
     assert!(!custom_srpt.prefill_policy.dynamic_budget_enabled);

@@ -96,6 +96,8 @@ pub struct PrefillSchedulingPolicy {
     /// Maximum cumulative fraction of a chunked prompt's initial uncached tokens it may cede
     /// to waiting prompts across its chunks before taking full passes again.
     pub chunk_share_allowance: f64,
+    /// Minimum quiet window for fusing waiting requests into decode. Zero disables gating.
+    pub fused_prefill_window_us: u64,
 }
 
 impl Default for PrefillSchedulingPolicy {
@@ -109,6 +111,7 @@ impl Default for PrefillSchedulingPolicy {
             max_consecutive_prefills: 1,
             chunk_share_ratio: DEFAULT_PREFILL_CHUNK_SHARE,
             chunk_share_allowance: DEFAULT_PREFILL_CHUNK_SHARE_ALLOWANCE,
+            fused_prefill_window_us: 0,
         }
     }
 }
@@ -125,6 +128,7 @@ impl PrefillSchedulingPolicy {
             max_consecutive_prefills: 1,
             chunk_share_ratio: 0.0,
             chunk_share_allowance: 0.0,
+            fused_prefill_window_us: 0,
         }
     }
 }
