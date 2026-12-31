@@ -2529,10 +2529,29 @@ fn snapshot_retraction_and_restore_preserves_state_and_fails_closed_on_bad_recei
     });
     slot_to_active[slot_idx] = 0;
 
-    // 1) Decode receipts from SeqStepOutput wire structs.
-    let wire_outs = [SeqStepOutput {
+    // 1) Decode receipts from SeqStepOutput wire structs (require exact num_accepted == 3)
+    //    and verify duplicate op_index, truncated receipts, wrong direction, and wrong dram_slot fail closed.
+    let truncated_wire = [SeqStepOutput {
         req_slot: 0,
         num_accepted: 1,
+        accepted_tokens: [
+            KV_TRANSFER_STATUS_OK,
+            KV_TRANSFER_DIR_D2H,
+            10,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ],
+        next_draft_tokens: [0; 8],
+        accepted_logprobs_bits: [0; 8],
+    }];
+    assert!(admission::decode_kv_transfer_receipts(&truncated_wire).is_empty());
+
+    let wire_outs = [SeqStepOutput {
+        req_slot: 0,
+        num_accepted: 3,
         accepted_tokens: [
             KV_TRANSFER_STATUS_OK,
             KV_TRANSFER_DIR_D2H,
@@ -2550,6 +2569,67 @@ fn snapshot_retraction_and_restore_preserves_state_and_fails_closed_on_bad_recei
     assert_eq!(decoded.len(), 1);
     assert!(decoded[0].is_ok());
     assert_eq!(decoded[0].dram_slot_id, 10);
+
+    let two_ops = [
+        admission::SnapshotTransferOp {
+            device_id: 0,
+            dram_slot_id: 10,
+            direction: KV_TRANSFER_DIR_D2H,
+            admission_id: 0,
+        },
+        admission::SnapshotTransferOp {
+            device_id: 1,
+            dram_slot_id: 11,
+            direction: KV_TRANSFER_DIR_D2H,
+            admission_id: 0,
+        },
+    ];
+    // Duplicate op0 OK receipt MUST NOT mask missing op1.
+    let dup_receipts = [
+        admission::KvTransferReceipt {
+            op_index: 0,
+            status: KV_TRANSFER_STATUS_OK,
+            direction: KV_TRANSFER_DIR_D2H,
+            dram_slot_id: 10,
+        },
+        admission::KvTransferReceipt {
+            op_index: 0,
+            status: KV_TRANSFER_STATUS_OK,
+            direction: KV_TRANSFER_DIR_D2H,
+            dram_slot_id: 10,
+        },
+    ];
+    assert!(!admission::all_kv_transfer_receipts_ok(
+        &two_ops,
+        &dup_receipts
+    ));
+    // Wrong direction on op1 MUST fail closed.
+    let wrong_dir = [
+        dup_receipts[0],
+        admission::KvTransferReceipt {
+            op_index: 1,
+            status: KV_TRANSFER_STATUS_OK,
+            direction: KV_TRANSFER_DIR_H2D,
+            dram_slot_id: 11,
+        },
+    ];
+    assert!(!admission::all_kv_transfer_receipts_ok(
+        &two_ops, &wrong_dir
+    ));
+    // Wrong dram_slot_id on op1 MUST fail closed.
+    let wrong_slot = [
+        dup_receipts[0],
+        admission::KvTransferReceipt {
+            op_index: 1,
+            status: KV_TRANSFER_STATUS_OK,
+            direction: KV_TRANSFER_DIR_D2H,
+            dram_slot_id: 99,
+        },
+    ];
+    assert!(!admission::all_kv_transfer_receipts_ok(
+        &two_ops,
+        &wrong_slot
+    ));
 
     // 2) Failed D2H receipt keeps active sequence untouched.
     let mut pt = ShadowPageTableHandle::new(

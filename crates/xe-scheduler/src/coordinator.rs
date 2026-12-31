@@ -1940,6 +1940,11 @@ impl WorkerCoordinator {
         Ok(self.arena.result_slot(&self.layout, slot(step_id))?)
     }
 
+    #[cfg(test)]
+    pub(crate) fn result_slot_mut(&mut self, step_id: u64) -> Result<xe_shm::ResultSlotMut<'_>> {
+        Ok(self.arena.result_slot_mut(&self.layout, slot(step_id))?)
+    }
+
     pub(crate) fn publish_step(&mut self, step_id: u64) -> Result<()> {
         self.publish_prepared(step_id)
     }

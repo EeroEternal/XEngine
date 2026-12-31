@@ -1412,7 +1412,8 @@ fn execute_snapshot_kv_transfers_raw(
         .min(coordinator.config().geometry.max_seqs as usize)
         .max(1);
     let mut all_receipts = Vec::with_capacity(ops.len());
-    for chunk in ops.chunks(max_ops_per_step) {
+    for (chunk_idx, chunk) in ops.chunks(max_ops_per_step).enumerate() {
+        let base_offset = chunk_idx * max_ops_per_step;
         *step_cursor += 1;
         let transfer_sid = *step_cursor;
         {
@@ -1449,7 +1450,8 @@ fn execute_snapshot_kv_transfers_raw(
                 encoder_graph_bucket: 0,
                 num_decoder_rows: chunk.len() as u32,
                 decoder_graph_bucket: 0,
-                num_sample_rows: 0,
+                // Non-zero `num_sample_rows` requests per-op receipt reporting in `StepResultSlot`.
+                num_sample_rows: 1,
                 is_dspark_verify: 0,
                 flags: 0,
                 _reserved: [0; 3],
@@ -1464,9 +1466,26 @@ fn execute_snapshot_kv_transfers_raw(
         let result_slot = coordinator.result_slot(transfer_sid)?;
         let count = result_slot.header()?.num_seq_results as usize;
         let outputs = &result_slot.outputs()?[..count];
-        all_receipts.extend(super::admission::decode_kv_transfer_receipts(outputs));
+        let chunk_receipts = super::admission::decode_kv_transfer_receipts(outputs);
         ledger.mark_gpu_done(token).map_err(ledger_err)?;
         let _ = ledger.finish_slot(token).map_err(ledger_err)?;
+        if !super::admission::all_kv_transfer_receipts_ok(chunk, &chunk_receipts) {
+            // Stop issuing further chunks on first failed/mismatched chunk and return
+            // receipts as-is so callers fail closed into recompute.
+            for r in chunk_receipts {
+                all_receipts.push(super::admission::KvTransferReceipt {
+                    op_index: r.op_index.saturating_add(base_offset as u32),
+                    ..r
+                });
+            }
+            return Ok(all_receipts);
+        }
+        for r in chunk_receipts {
+            all_receipts.push(super::admission::KvTransferReceipt {
+                op_index: r.op_index + base_offset as u32,
+                ..r
+            });
+        }
     }
     Ok(all_receipts)
 }

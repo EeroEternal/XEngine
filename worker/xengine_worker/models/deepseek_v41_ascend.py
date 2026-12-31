@@ -9444,7 +9444,9 @@ class DeepSeekV41AscendStepRunner:
                     mask_arr[phys_p] = writer_bit
 
     @torch.inference_mode()
-    def execute_kv_transfer(self, plan: StepPlanView, header: StepHeader) -> int:
+    def execute_kv_transfer(
+        self, plan: StepPlanView, header: StepHeader
+    ) -> int | tuple[int, list[SeqResult]]:
         if self.dram_kv_tier is None:
             raise RuntimeError(
                 "Received StepOpcode::KvTransfer but HostDramKvTier is disabled "
@@ -9453,16 +9455,27 @@ class DeepSeekV41AscendStepRunner:
         count = int(header.num_seqs)
         if count <= 0:
             return 1
+        from xengine_worker.kv_dram_tier import (
+            KV_TRANSFER_DIR_SLOT_D2H,
+            KV_TRANSFER_DIR_SLOT_H2D,
+        )
+
         raw_hbm_ids = plan.token_ids(count)
+        dram_ids = plan.positions(count)
+        directions = plan.req_slot_ids(count)
+        phys_ids = raw_hbm_ids.astype(np.int32).copy()
+        want_receipts = int(header.num_sample_rows) != 0
         for i in range(count):
+            direction = int(directions[i])
+            if direction in (KV_TRANSFER_DIR_SLOT_D2H, KV_TRANSFER_DIR_SLOT_H2D):
+                want_receipts = True
+                continue
             rid = int(raw_hbm_ids[i])
             if not (0 <= rid < self.num_kv_pages):
                 raise ValueError(
                     f"KvTransfer raw hbm_page_id={rid} out of bounds [0, {self.num_kv_pages})"
                 )
-        phys_hbm_ids = raw_hbm_ids.astype(np.int32) + 1
-        dram_ids = plan.positions(count)
-        directions = plan.req_slot_ids(count)
+            phys_ids[i] = rid + 1
 
         self.start_events[0].record()
         if self._dp_page_valid_mask is not None:
@@ -9471,7 +9484,7 @@ class DeepSeekV41AscendStepRunner:
             seen: set[int] = set()
             for i in range(count):
                 if int(directions[i]) == KV_TRANSFER_DIR_D2H:
-                    p = int(phys_hbm_ids[i])
+                    p = int(phys_ids[i])
                     m = int(self._dp_page_valid_mask[p])
                     if m not in (0, all_dp_mask) and p not in seen:
                         seen.add(p)
@@ -9479,18 +9492,32 @@ class DeepSeekV41AscendStepRunner:
             if d2h_sync:
                 self._sync_kv_pages_across_dp(d2h_sync)
 
-        self.dram_kv_tier.execute_transfers(phys_hbm_ids, dram_ids, directions, count)
+        receipts = None
+        if want_receipts:
+            receipts = self.dram_kv_tier.execute_transfers_with_receipts(
+                phys_ids,
+                dram_ids,
+                directions,
+                count,
+                slot_snapshot_pool=getattr(self, "slot_snapshot_pool", None),
+                admission_ids=plan.admission_ids(count),
+            )
+        else:
+            self.dram_kv_tier.execute_transfers(phys_ids, dram_ids, directions, count)
 
         if self._dp_page_valid_mask is not None:
             all_dp_mask = (1 << self.dp_size) - 1
             for i in range(count):
                 if int(directions[i]) == KV_TRANSFER_DIR_H2D:
-                    self._dp_page_valid_mask[int(phys_hbm_ids[i])] = all_dp_mask
+                    self._dp_page_valid_mask[int(phys_ids[i])] = all_dp_mask
 
         self.end_events[0].record()
         self.end_events[0].synchronize()
         exec_us = max(1, int(self.start_events[0].elapsed_time(self.end_events[0]) * 1000.0))
         self._record_obs("kv_transfer", exec_us)
+        if receipts is not None:
+            out = [r.to_seq_result() for r in receipts] if self.is_result_rank else []
+            return exec_us, out
         return exec_us
 
     def _stage_flash_offload_step(

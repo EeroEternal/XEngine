@@ -3176,8 +3176,28 @@ class DeepSeekV41Sm120StepRunner:
                 "Received StepOpcode::KvTransfer but HostDramKvTier is disabled "
                 "(set --dram-kv-blocks > 0)"
             )
+        from xengine_worker.kv_dram_tier import (
+            KV_TRANSFER_DIR_SLOT_D2H,
+            KV_TRANSFER_DIR_SLOT_H2D,
+        )
+
+        want_receipts = int(header.num_sample_rows) != 0 or any(
+            int(directions[i]) in (KV_TRANSFER_DIR_SLOT_D2H, KV_TRANSFER_DIR_SLOT_H2D)
+            for i in range(count)
+        )
         self.start_events[0].record()
-        self.dram_kv_tier.execute_transfers(hbm_ids, dram_ids, directions, count)
+        receipts = None
+        if want_receipts:
+            receipts = self.dram_kv_tier.execute_transfers_with_receipts(
+                hbm_ids,
+                dram_ids,
+                directions,
+                count,
+                slot_snapshot_pool=getattr(self, "slot_snapshot_pool", None),
+                admission_ids=plan.admission_ids(count),
+            )
+        else:
+            self.dram_kv_tier.execute_transfers(hbm_ids, dram_ids, directions, count)
         if self.runtime_config.dram_skip_swa:
             h2d_pages = [
                 int(hbm_ids[i]) + 1
@@ -3195,7 +3215,11 @@ class DeepSeekV41Sm120StepRunner:
                             self.kv_arena[s0 : s0 + 128].zero_()
         self.end_events[0].record()
         self.end_events[0].synchronize()
-        return max(1, int(self.start_events[0].elapsed_time(self.end_events[0]) * 1000.0))
+        exec_us = max(1, int(self.start_events[0].elapsed_time(self.end_events[0]) * 1000.0))
+        if receipts is not None:
+            out = [r.to_seq_result() for r in receipts] if self.is_result_rank else []
+            return exec_us, out
+        return exec_us
 
     def signal_abort(self) -> None:
         self.argmax_channel.signal_abort()

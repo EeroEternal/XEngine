@@ -526,4 +526,17 @@ def test_execute_transfers_with_receipts_page_and_slot_state() -> None:
         admission_ids=np.array([12], dtype=np.int64),
     )
     assert [r.status for r in bad] == [KV_TRANSFER_STATUS_CHECKSUM_MISMATCH]
+
+    # Without a slot_snapshot_pool, SLOT_D2H/SLOT_H2D must explicitly return NOT_SUPPORTED.
+    from xengine_worker.kv_dram_tier import KV_TRANSFER_STATUS_NOT_SUPPORTED
+
+    unsupported = tier.execute_transfers_with_receipts(
+        np.array([0], dtype=np.int32),
+        np.array([0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_SLOT_D2H], dtype=np.int32),
+        1,
+        slot_snapshot_pool=None,
+        admission_ids=np.array([12], dtype=np.int64),
+    )
+    assert [r.status for r in unsupported] == [KV_TRANSFER_STATUS_NOT_SUPPORTED]
     tier.close()

@@ -778,14 +778,38 @@ impl ServingEngine {
     }
 
     /// Enable opt-in host-DRAM snapshot preemption with explicit free DRAM page slot IDs and
-    /// optional slot-state snapshot slot IDs.
+    /// optional slot-state snapshot slot IDs. Rejects negative or duplicate slot IDs and
+    /// requires Host DRAM KV tier to be enabled when DRAM slots are configured.
     pub fn enable_snapshot_preemption(
         &mut self,
         dram_kv_slots: Vec<i32>,
         slot_state_slots: Vec<i32>,
-    ) {
+    ) -> Result<()> {
+        if !dram_kv_slots.is_empty() && self.dram_cache.is_none() {
+            return Err(EngineError::Protocol(
+                "enable_snapshot_preemption requires Host DRAM KV cache to be enabled first"
+                    .to_owned(),
+            ));
+        }
+        let mut seen_dram = HashSet::with_capacity(dram_kv_slots.len());
+        for &slot in &dram_kv_slots {
+            if slot < 0 || !seen_dram.insert(slot) {
+                return Err(EngineError::Protocol(format!(
+                    "invalid or duplicate snapshot dram_kv_slot {slot}"
+                )));
+            }
+        }
+        let mut seen_state = HashSet::with_capacity(slot_state_slots.len());
+        for &slot in &slot_state_slots {
+            if slot < 0 || !seen_state.insert(slot) {
+                return Err(EngineError::Protocol(format!(
+                    "invalid or duplicate snapshot slot_state_slot {slot}"
+                )));
+            }
+        }
         self.snapshot_dram_slots = dram_kv_slots;
         self.snapshot_slot_state_slots = slot_state_slots;
+        Ok(())
     }
 
     pub fn retracted_snapshot_count(&self) -> usize {

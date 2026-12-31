@@ -3937,3 +3937,117 @@ fn fusion_window_keeps_decode_running_until_wait_deadline() {
     assert_eq!(active.len(), 2);
     assert_eq!(active[0].current_seq_len, before + 2);
 }
+
+#[test]
+fn snapshot_kv_transfer_end_to_end_shm_receipt_validation_and_config_guards() {
+    use xe_wire::{
+        KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_SLOT_D2H, KV_TRANSFER_STATUS_OK, SeqStepOutput,
+    };
+
+    let cfg = make_in_memory_engine_config("snap_e2e", SpeculativeConfig::default(), 16, 4);
+    let mut engine = ServingEngine::new_for_in_memory_test(cfg).expect("in-memory engine");
+
+    // 1) Enabling snapshot preemption without Host DRAM KV tier must fail explicitly.
+    let err_no_dram = engine
+        .enable_snapshot_preemption(vec![0, 1], vec![0])
+        .expect_err("must reject snapshot preemption without dram_cache");
+    assert!(err_no_dram.to_string().contains("Host DRAM KV cache"));
+
+    engine.enable_prefix_caching(1, 0).expect("enable apc");
+    let dram_cfg = xe_kv::DramTierConfig::enabled(4, 0.25).expect("dram cfg");
+    engine.enable_dram_kv_cache(dram_cfg).expect("enable dram");
+    assert!(
+        engine
+            .enable_snapshot_preemption(vec![0, 0], vec![])
+            .is_err()
+    );
+    assert!(engine.enable_snapshot_preemption(vec![-1], vec![]).is_err());
+    engine
+        .enable_snapshot_preemption(vec![0, 1, 2], vec![0])
+        .expect("valid snapshot preemption config");
+
+    // 2) End-to-end SHM StepPlanSlot -> StepResultSlot receipt verification for step 1 (valid 1-to-1).
+    let ops = vec![
+        SnapshotTransferOp {
+            device_id: 2,
+            dram_slot_id: 0,
+            direction: KV_TRANSFER_DIR_D2H,
+            admission_id: 0,
+        },
+        SnapshotTransferOp {
+            device_id: 1,
+            dram_slot_id: 0,
+            direction: KV_TRANSFER_DIR_SLOT_D2H,
+            admission_id: 42,
+        },
+    ];
+    {
+        let mut rslot = engine.coordinator.result_slot_mut(1).expect("res slot 1");
+        let outs = rslot.outputs_mut().expect("outs");
+        outs[0] = SeqStepOutput {
+            req_slot: 0,
+            num_accepted: 3,
+            accepted_tokens: [KV_TRANSFER_STATUS_OK, KV_TRANSFER_DIR_D2H, 0, 0, 0, 0, 0, 0],
+            next_draft_tokens: [0; 8],
+            accepted_logprobs_bits: [0; 8],
+        };
+        outs[1] = SeqStepOutput {
+            req_slot: 1,
+            num_accepted: 3,
+            accepted_tokens: [
+                KV_TRANSFER_STATUS_OK,
+                KV_TRANSFER_DIR_SLOT_D2H,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            ],
+            next_draft_tokens: [0; 8],
+            accepted_logprobs_bits: [0; 8],
+        };
+        let hdr = rslot.header_mut().expect("hdr");
+        hdr.num_seq_results = 2;
+        hdr.status_code = 0;
+        hdr.completed_step_id.store(1, Ordering::Release);
+        let st = engine.coordinator.arena().worker_state(0).expect("r0");
+        st.ready_step_id.store(1, Ordering::Release);
+        st.status_code
+            .store(xe_wire::WORKER_STATUS_READY, Ordering::Release);
+        st.error_code.store(0, Ordering::Release);
+        engine.coordinator.signal_rank_done(0).expect("done 1");
+    }
+    let receipts_ok = engine
+        .execute_snapshot_kv_transfers_with_receipts(&ops)
+        .expect("e2e transfer 1");
+    assert!(all_kv_transfer_receipts_ok(&ops, &receipts_ok));
+
+    // 3) Step 2: worker returns duplicate op0 OK receipts masking op1 -> must fail closed!
+    {
+        let mut rslot = engine.coordinator.result_slot_mut(2).expect("res slot 2");
+        let outs = rslot.outputs_mut().expect("outs");
+        outs[0] = SeqStepOutput {
+            req_slot: 0,
+            num_accepted: 3,
+            accepted_tokens: [KV_TRANSFER_STATUS_OK, KV_TRANSFER_DIR_D2H, 0, 0, 0, 0, 0, 0],
+            next_draft_tokens: [0; 8],
+            accepted_logprobs_bits: [0; 8],
+        };
+        outs[1] = outs[0];
+        let hdr = rslot.header_mut().expect("hdr");
+        hdr.num_seq_results = 2;
+        hdr.status_code = 0;
+        hdr.completed_step_id.store(2, Ordering::Release);
+        let st = engine.coordinator.arena().worker_state(0).expect("r0");
+        st.ready_step_id.store(2, Ordering::Release);
+        st.status_code
+            .store(xe_wire::WORKER_STATUS_READY, Ordering::Release);
+        st.error_code.store(0, Ordering::Release);
+        engine.coordinator.signal_rank_done(0).expect("done 2");
+    }
+    let receipts_dup = engine
+        .execute_snapshot_kv_transfers_with_receipts(&ops)
+        .expect("e2e transfer 2");
+    assert!(!all_kv_transfer_receipts_ok(&ops, &receipts_dup));
+}

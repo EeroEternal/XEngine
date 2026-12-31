@@ -583,10 +583,13 @@ impl KvTransferReceipt {
 }
 
 /// Decode per-op transfer receipts packed into `StepResultSlot::outputs()`.
+///
+/// Requires `num_accepted == 3` (`[status, direction, dram_slot_id]`) so truncated
+/// entries are never silently accepted as valid receipts.
 pub fn decode_kv_transfer_receipts(outputs: &[SeqStepOutput]) -> Vec<KvTransferReceipt> {
     outputs
         .iter()
-        .filter(|out| out.num_accepted >= 1)
+        .filter(|out| out.num_accepted == 3)
         .map(|out| KvTransferReceipt {
             op_index: out.req_slot,
             status: out.accepted_tokens[0],
@@ -596,9 +599,33 @@ pub fn decode_kv_transfer_receipts(outputs: &[SeqStepOutput]) -> Vec<KvTransferR
         .collect()
 }
 
-/// Fail-closed check: requires one `KV_TRANSFER_STATUS_OK` receipt for every requested op.
-pub fn all_kv_transfer_receipts_ok(expected_ops: usize, receipts: &[KvTransferReceipt]) -> bool {
-    receipts.len() == expected_ops && receipts.iter().all(KvTransferReceipt::is_ok)
+/// Fail-closed check: requires exact 1-to-1 unique matching between every requested
+/// [`SnapshotTransferOp`] and its `KV_TRANSFER_STATUS_OK` receipt (`op_index`, `direction`,
+/// and `dram_slot_id`). Rejects duplicate `op_index`, truncated/missing ops, and mismatched
+/// directions or DRAM slots.
+pub fn all_kv_transfer_receipts_ok(
+    expected_ops: &[SnapshotTransferOp],
+    receipts: &[KvTransferReceipt],
+) -> bool {
+    if receipts.len() != expected_ops.len() {
+        return false;
+    }
+    let mut seen = vec![false; expected_ops.len()];
+    for receipt in receipts {
+        let idx = receipt.op_index as usize;
+        if idx >= expected_ops.len() || seen[idx] {
+            return false;
+        }
+        let op = &expected_ops[idx];
+        if !receipt.is_ok()
+            || receipt.direction != op.direction
+            || receipt.dram_slot_id != op.dram_slot_id
+        {
+            return false;
+        }
+        seen[idx] = true;
+    }
+    true
 }
 
 /// One typed page or slot-state transfer operation for snapshot retraction or restore.
@@ -696,7 +723,7 @@ where
         });
     }
     let receipts = execute_transfers(&ops)?;
-    if !all_kv_transfer_receipts_ok(ops.len(), &receipts) {
+    if !all_kv_transfer_receipts_ok(&ops, &receipts) {
         return Ok(None);
     }
 
@@ -825,7 +852,7 @@ where
     }
 
     let receipts = execute_transfers(&ops)?;
-    if !all_kv_transfer_receipts_ok(ops.len(), &receipts) {
+    if !all_kv_transfer_receipts_ok(&ops, &receipts) {
         drop(kv_leases);
         drop(slot_lease);
         return Ok(Err(fallback_retracted_snapshot_to_recompute(snapshot)));
