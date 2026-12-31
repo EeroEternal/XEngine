@@ -502,6 +502,39 @@ fn resolve_actual_wheel_sha256(
     Ok(None)
 }
 
+pub(super) fn qwen4_tail_capacity(max_seqs: u32, drafts: usize) -> usize {
+    // Qwen4 SM120 captures at most 320 verify rows and 128 sequences.
+    // CLI validation reserves max_seqs * (drafts + 1) step tokens.
+    let limit = (max_seqs as usize)
+        .min(128)
+        .min(320 / drafts.saturating_add(1));
+    xe_wire::DECODE_GRAPH_BUCKETS
+        .iter()
+        .rev()
+        .map(|&b| b as usize)
+        .find(|&b| b <= limit)
+        .unwrap_or_default()
+}
+
+pub(super) fn may_offload_qwen4_experts(world_size: u32, layers: Option<&str>) -> bool {
+    match layers.map(str::trim).filter(|value| !value.is_empty()) {
+        // In auto mode the worker may offload on a single GPU below 42 GiB.
+        // The scheduler does not know the worker's device memory at startup.
+        None => world_size == 1,
+        Some(value) if value.eq_ignore_ascii_case("auto") => world_size == 1,
+        Some(value) => value.parse::<usize>() != Ok(0),
+    }
+}
+
+pub(super) fn blocks_tail_graphs(disable_verify: Option<&str>, tree_wy: Option<&str>) -> bool {
+    [disable_verify, tree_wy].into_iter().flatten().any(|v| {
+        !matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "0" | "false" | "no" | "off"
+        )
+    })
+}
+
 impl ServeArgs {
     pub fn parse(argv: &[String]) -> Result<Self, String> {
         let env_api_key = std::env::var("XENGINE_API_KEY").ok();
@@ -556,7 +589,7 @@ impl ServeArgs {
             actual_wheel_sha256,
             auto_probe_wheel_sha256: true,
         };
-        Self::parse_with_adaptive_runtime_context(
+        let mut args = Self::parse_with_adaptive_runtime_context(
             argv,
             env_api_key.as_deref(),
             env_remote_metrics,
@@ -567,7 +600,23 @@ impl ServeArgs {
             env_ascend_dp_size,
             is_ascend_950,
             &adaptive_ctx,
-        )
+        )?;
+        if blocks_tail_graphs(
+            std::env::var("XENGINE_DISABLE_VERIFY_GRAPHS")
+                .ok()
+                .as_deref(),
+            std::env::var("XENGINE_SM120_ENABLE_TREE_GDN_WY")
+                .ok()
+                .as_deref(),
+        ) || may_offload_qwen4_experts(
+            args.world_size,
+            std::env::var("XENGINE_QWEN4_EXPERT_OFFLOAD_LAYERS")
+                .ok()
+                .as_deref(),
+        ) {
+            args.speculative.greedy_tail_graph_capacity = 0;
+        }
+        Ok(args)
     }
 
     #[cfg(test)]
@@ -1219,6 +1268,14 @@ impl ServeArgs {
             high_batch_threshold: parse_map_number(&values, "--spec-high-batch-threshold", 0usize)?,
             high_batch_num_tokens: parse_map_number(&values, "--spec-high-batch-tokens", 0usize)?,
             allow_stochastic_verify,
+            greedy_tail_graph_capacity: if is_qwen4
+                && is_sm120_or_cuda
+                && speculative_method == SpeculativeMethod::Mtp
+            {
+                qwen4_tail_capacity(max_seqs, num_speculative_tokens)
+            } else {
+                0
+            },
             adaptive: adaptive_policy,
         };
         speculative.validate()?;

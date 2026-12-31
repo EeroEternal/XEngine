@@ -974,6 +974,8 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     assert_eq!(cuda_no_auto_mtp.speculative.method, SpeculativeMethod::None);
 
     assert!(!ascend_auto_mtp.speculative.allow_stochastic_verify);
+    assert!(ascend_auto_mtp.speculative.greedy_tail_graph_capacity == 0);
+    assert!(cuda_no_auto_mtp.speculative.greedy_tail_graph_capacity == 0);
     assert!(
         parse_backend(
             &["--model-dir", qwen4_path, "--spec-greedy-only"],
@@ -985,9 +987,17 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         let mut args = vec!["--model-dir", path, "--speculative-method", method];
         let default = parse_backend(&args, Some("sm120")).expect("SM120 speculation");
         assert!(default.speculative.allow_stochastic_verify);
+        assert_eq!(
+            default.speculative.greedy_tail_graph_capacity > 0,
+            method == "mtp"
+        );
         args.push("--spec-greedy-only");
         let greedy = parse_backend(&args, Some("sm120")).expect("greedy-only speculation");
         assert!(!greedy.speculative.allow_stochastic_verify);
+        assert_eq!(
+            greedy.speculative.greedy_tail_graph_capacity > 0,
+            method == "mtp"
+        );
         assert_eq!(greedy.speculative.method, default.speculative.method);
         assert_eq!(
             greedy.speculative.num_speculative_tokens,
@@ -1035,6 +1045,7 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
     assert_eq!(dcu_q4_apc_mtp.speculative.num_speculative_tokens, 3);
     assert_eq!(dcu_q4_apc_mtp.speculative.max_spec_batch_size, 8);
     assert!(!dcu_q4_apc_mtp.speculative.allow_stochastic_verify);
+    assert!(dcu_q4_apc_mtp.speculative.greedy_tail_graph_capacity == 0);
     assert!(
         parse_backend(
             &["--model-dir", dcu_q4_path, "--speculative-method", "ngram",],
@@ -6629,4 +6640,30 @@ fn cli_spec_adaptive_policy_loads_valid_json_rejects_bad_cli_and_falls_back_on_e
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn greedy_mtp_tail_requires_a_captured_verify_bucket() {
+    assert_eq!(cli::qwen4_tail_capacity(32, 3), 32);
+    assert_eq!(cli::qwen4_tail_capacity(128, 3), 64);
+    assert_eq!(cli::qwen4_tail_capacity(256, 1), 128);
+    assert_eq!(cli::qwen4_tail_capacity(7, 1), 4);
+    assert_eq!(cli::qwen4_tail_capacity(3, 3), 2);
+    assert!(!cli::blocks_tail_graphs(None, None));
+    assert!(!cli::blocks_tail_graphs(Some(" Off "), Some("0")));
+    assert!(cli::blocks_tail_graphs(Some("1"), None));
+    assert!(cli::blocks_tail_graphs(None, Some("true")));
+}
+
+#[test]
+fn greedy_tail_requires_no_possible_expert_offload() {
+    for world in [1, 2, 4, 8] {
+        for auto in [None, Some(""), Some(" Auto ")] {
+            assert_eq!(cli::may_offload_qwen4_experts(world, auto), world == 1);
+        }
+        assert!(!cli::may_offload_qwen4_experts(world, Some(" 0 ")));
+        for layers in ["1", "32", "invalid"] {
+            assert!(cli::may_offload_qwen4_experts(world, Some(layers)));
+        }
+    }
 }

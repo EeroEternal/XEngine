@@ -1528,6 +1528,34 @@ fn provenance_collects_xengine_env_overrides_and_redacts_secrets() {
 }
 
 #[test]
+fn final_verify_row_requires_greedy_mtp_and_backend_support() {
+    for method in [
+        SpeculativeMethod::Mtp,
+        SpeculativeMethod::Dspark,
+        SpeculativeMethod::Ngram,
+    ] {
+        for supported in [false, true] {
+            let config = SpeculativeConfig {
+                method,
+                num_speculative_tokens: 3,
+                greedy_tail_graph_capacity: if supported { 2 } else { 0 },
+                ..SpeculativeConfig::default()
+            };
+            for sampling in [false, true] {
+                assert!(!config.can_verify_remaining(0, sampling, 2));
+                assert!(!config.can_verify_remaining(1, sampling, 3));
+                assert!(config.can_verify_remaining(2, sampling, 3));
+                assert_eq!(
+                    config.can_verify_remaining(1, sampling, 2),
+                    method == SpeculativeMethod::Mtp && supported && !sampling
+                );
+                assert!(config.can_verify_remaining(2, sampling, 2));
+            }
+        }
+    }
+}
+
+#[test]
 fn verify_respects_runner_up_and_sampler_requirements() {
     for allow_stochastic_verify in [false, true] {
         let config = SpeculativeConfig {

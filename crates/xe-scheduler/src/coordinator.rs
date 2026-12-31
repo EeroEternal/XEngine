@@ -1296,6 +1296,8 @@ pub struct SpeculativeConfig {
     /// Allow exact lossless stochastic speculative verification (`temperature > 0`) when no
     /// presence/frequency penalties or grammar constraints are active.
     pub allow_stochastic_verify: bool,
+    /// Largest captured verify batch usable for a single final greedy target. Zero disables it.
+    pub greedy_tail_graph_capacity: usize,
     /// Opt-in graph-bucket step-function adaptive draft width policy.
     pub adaptive: AdaptiveDraftPolicy,
 }
@@ -1311,12 +1313,27 @@ impl Default for SpeculativeConfig {
             high_batch_threshold: 0,
             high_batch_num_tokens: 0,
             allow_stochastic_verify: false,
+            greedy_tail_graph_capacity: 0,
             adaptive: AdaptiveDraftPolicy::default(),
         }
     }
 }
 
 impl SpeculativeConfig {
+    pub(crate) fn can_verify_remaining(
+        &self,
+        remaining: usize,
+        any_sampling: bool,
+        decode_count: usize,
+    ) -> bool {
+        // The final greedy target uses the same graph with zero real draft rows.
+        remaining > 1
+            || (remaining == 1
+                && (1..=self.greedy_tail_graph_capacity).contains(&decode_count)
+                && self.method == SpeculativeMethod::Mtp
+                && !any_sampling)
+    }
+
     pub fn enabled(&self) -> bool {
         self.method != SpeculativeMethod::None
     }
