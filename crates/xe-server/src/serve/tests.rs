@@ -994,6 +994,15 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
             default.speculative.num_speculative_tokens
         );
     }
+    {
+        let mut args = vec!["--model-dir", dsv41_path, "--speculative-method", "dspark"];
+        let ascend_default = parse_backend(&args, Some("ascend")).expect("Ascend DSV4.1 DSpark");
+        assert!(ascend_default.speculative.allow_stochastic_verify);
+        args.push("--spec-greedy-only");
+        let ascend_greedy =
+            parse_backend(&args, Some("ascend")).expect("Ascend DSV4.1 greedy-only DSpark");
+        assert!(!ascend_greedy.speculative.allow_stochastic_verify);
+    }
 
     let ascend_small_step = parse_backend(
         &[
