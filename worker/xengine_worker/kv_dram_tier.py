@@ -50,6 +50,33 @@ _LOG = logging.getLogger(__name__)
 
 KV_TRANSFER_DIR_D2H: int = 0
 KV_TRANSFER_DIR_H2D: int = 1
+KV_TRANSFER_DIR_SLOT_D2H: int = 4
+KV_TRANSFER_DIR_SLOT_H2D: int = 5
+KV_TRANSFER_STATUS_OK: int = 0
+KV_TRANSFER_STATUS_IO_ERROR: int = 1
+KV_TRANSFER_STATUS_CHECKSUM_MISMATCH: int = 2
+KV_TRANSFER_STATUS_SLOT_MISMATCH: int = 3
+KV_TRANSFER_STATUS_NOT_SUPPORTED: int = 4
+
+
+@dataclass(frozen=True)
+class KvTransferOpReceipt:
+    """Per-operation status receipt reported via `StepResultSlot` for `StepOpcode::KvTransfer`."""
+
+    op_index: int
+    status: int
+    direction: int
+    dram_slot_id: int
+
+    def to_seq_result(self) -> Any:
+        from xengine_worker.shm_bridge import SeqResult
+
+        return SeqResult(
+            req_slot=int(self.op_index),
+            accepted_token=int(self.status),
+            accepted_logprob_bits=0,
+            accepted_tokens=[int(self.status), int(self.direction), int(self.dram_slot_id)],
+        )
 
 
 def _int8_row_dim(bytes_per_block: int) -> int:
@@ -1093,3 +1120,82 @@ class HostDramKvTier:
             self.crc32_verified_blocks += 1
             self.reload_ops += 1
             self.last_batch_mode = "lossless_zkv1"
+
+    def execute_transfers_with_receipts(
+        self,
+        hbm_page_ids: np.ndarray,
+        dram_slot_ids: np.ndarray,
+        directions: np.ndarray,
+        count: int,
+        *,
+        slot_snapshot_pool: Any | None = None,
+        admission_ids: np.ndarray | None = None,
+    ) -> list[KvTransferOpReceipt]:
+        """Execute page and optional slot-state transfers, returning one receipt per op.
+
+        Keeps existing `execute_transfers()` raising behavior intact while allowing
+        snapshot retraction/restore callers to receive structured per-op status codes
+        (`KV_TRANSFER_STATUS_*`) for `StepResultSlot` reporting.
+        """
+        if count <= 0:
+            return []
+        receipts: list[KvTransferOpReceipt] = []
+        for idx in range(int(count)):
+            dev_id = int(hbm_page_ids[idx])
+            dram_id = int(dram_slot_ids[idx])
+            direction = int(directions[idx])
+            if direction in (KV_TRANSFER_DIR_SLOT_D2H, KV_TRANSFER_DIR_SLOT_H2D):
+                if slot_snapshot_pool is None:
+                    status = KV_TRANSFER_STATUS_NOT_SUPPORTED
+                else:
+                    adm_id = int(admission_ids[idx]) if admission_ids is not None else 0
+                    if direction == KV_TRANSFER_DIR_SLOT_D2H:
+                        status = int(slot_snapshot_pool.snapshot_slot(dev_id, dram_id, adm_id))
+                    else:
+                        status = int(slot_snapshot_pool.restore_slot(dev_id, dram_id, adm_id))
+                receipts.append(
+                    KvTransferOpReceipt(
+                        op_index=idx,
+                        status=status,
+                        direction=direction,
+                        dram_slot_id=dram_id,
+                    )
+                )
+                continue
+
+            if direction not in (KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_H2D):
+                receipts.append(
+                    KvTransferOpReceipt(
+                        op_index=idx,
+                        status=KV_TRANSFER_STATUS_NOT_SUPPORTED,
+                        direction=direction,
+                        dram_slot_id=dram_id,
+                    )
+                )
+                continue
+
+            sub_hbm = np.array([dev_id], dtype=np.int32)
+            sub_dram = np.array([dram_id], dtype=np.int32)
+            sub_dir = np.array([direction], dtype=np.int32)
+            try:
+                outcome = self.try_transfer(sub_hbm, sub_dram, sub_dir, 1)
+                if outcome.succeeded:
+                    status = KV_TRANSFER_STATUS_OK
+                elif (
+                    outcome.error_event is not None
+                    and outcome.error_event.error_kind == "checksum_mismatch"
+                ):
+                    status = KV_TRANSFER_STATUS_CHECKSUM_MISMATCH
+                else:
+                    status = KV_TRANSFER_STATUS_IO_ERROR
+            except ValueError:
+                status = KV_TRANSFER_STATUS_SLOT_MISMATCH
+            receipts.append(
+                KvTransferOpReceipt(
+                    op_index=idx,
+                    status=status,
+                    direction=direction,
+                    dram_slot_id=dram_id,
+                )
+            )
+        return receipts

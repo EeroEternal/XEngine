@@ -52,9 +52,11 @@ mod speculative;
 
 use self::admission::*;
 pub use self::admission::{
-    DEFAULT_BACKLOG_HIGH_TOKENS, DEFAULT_BACKLOG_LOW_TOKENS, DEFAULT_PREFILL_CHUNK_SHARE,
-    DEFAULT_PREFILL_CHUNK_SHARE_ALLOWANCE, DEFAULT_PREFILL_STARVATION_CAP_MS,
-    PrefillSchedulingPolicy, request_kv_page_demand,
+    AdmissionHeadroom, DEFAULT_BACKLOG_HIGH_TOKENS, DEFAULT_BACKLOG_LOW_TOKENS,
+    DEFAULT_PREFILL_CHUNK_SHARE, DEFAULT_PREFILL_CHUNK_SHARE_ALLOWANCE,
+    DEFAULT_PREFILL_STARVATION_CAP_MS, KvTransferReceipt, PrefillSchedulingPolicy,
+    SnapshotTransferOp, all_kv_transfer_receipts_ok, decode_kv_transfer_receipts,
+    request_kv_page_demand,
 };
 use self::decode::*;
 use self::kv_lifecycle::*;
@@ -502,6 +504,10 @@ pub struct ServingEngine {
     attention_dp_width: usize,
     prefill_policy: PrefillSchedulingPolicy,
     optimistic_kv_admission: bool,
+    admission_headroom: AdmissionHeadroom,
+    retracted_snapshots: VecDeque<RetractedSequenceSnapshot>,
+    snapshot_dram_slots: Vec<i32>,
+    snapshot_slot_state_slots: Vec<i32>,
     device_token_overlap: bool,
     pub(crate) pp_decode_pipeline: bool,
     speculative: SpeculativeConfig,
@@ -650,6 +656,14 @@ impl ServingEngine {
             attention_dp_width,
             prefill_policy: PrefillSchedulingPolicy::default(),
             optimistic_kv_admission,
+            admission_headroom: AdmissionHeadroom::new(
+                1,
+                (geometry.max_pages_per_seq as usize).min(16),
+                8,
+            ),
+            retracted_snapshots: VecDeque::new(),
+            snapshot_dram_slots: Vec::new(),
+            snapshot_slot_state_slots: Vec::new(),
             device_token_overlap: false,
             pp_decode_pipeline: std::env::var("XENGINE_PIPELINE_PARALLEL_SIZE")
                 .ok()
@@ -731,6 +745,14 @@ impl ServingEngine {
             attention_dp_width,
             prefill_policy: PrefillSchedulingPolicy::default(),
             optimistic_kv_admission: true,
+            admission_headroom: AdmissionHeadroom::new(
+                1,
+                (geometry.max_pages_per_seq as usize).min(16),
+                8,
+            ),
+            retracted_snapshots: VecDeque::new(),
+            snapshot_dram_slots: Vec::new(),
+            snapshot_slot_state_slots: Vec::new(),
             device_token_overlap: false,
             pp_decode_pipeline: false,
             speculative,
@@ -745,6 +767,29 @@ impl ServingEngine {
 
     pub fn set_optimistic_kv_admission(&mut self, enabled: bool) {
         self.optimistic_kv_admission = enabled;
+    }
+
+    pub fn admission_headroom(&self) -> AdmissionHeadroom {
+        self.admission_headroom
+    }
+
+    pub fn record_clean_completion_headroom(&mut self) {
+        self.admission_headroom.record_completion();
+    }
+
+    /// Enable opt-in host-DRAM snapshot preemption with explicit free DRAM page slot IDs and
+    /// optional slot-state snapshot slot IDs.
+    pub fn enable_snapshot_preemption(
+        &mut self,
+        dram_kv_slots: Vec<i32>,
+        slot_state_slots: Vec<i32>,
+    ) {
+        self.snapshot_dram_slots = dram_kv_slots;
+        self.snapshot_slot_state_slots = slot_state_slots;
+    }
+
+    pub fn retracted_snapshot_count(&self) -> usize {
+        self.retracted_snapshots.len()
     }
 
     /// Acquire a double-buffer `(slot, generation)` fence in [`XeLedger`], bind all active
@@ -1425,6 +1470,13 @@ impl ServingEngine {
                 } else {
                     1
                 };
+                if !self.retracted_snapshots.is_empty() {
+                    let _ = self.restore_ready_retracted_snapshots(
+                        &mut active,
+                        &mut slot_to_active,
+                        waiting_permitted,
+                    )?;
+                }
                 let _ = self.reclaim_kv_for_decode_step(
                     &mut active,
                     &mut slot_to_active,

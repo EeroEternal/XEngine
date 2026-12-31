@@ -99,3 +99,51 @@ def test_penalty_restore(device):
         admission_ids=vec([41, 44]),
     )
     assert state.slot_counts[dst].tolist() == [3, 0]
+
+
+def test_host_slot_snapshot_pool_roundtrip_and_checksum_guards() -> None:
+    torch = pytest.importorskip("torch")
+    from xengine_worker.sampler import SlotPenaltyState
+    from xengine_worker.shm_bridge import (
+        KV_TRANSFER_STATUS_CHECKSUM_MISMATCH,
+        KV_TRANSFER_STATUS_OK,
+        KV_TRANSFER_STATUS_SLOT_MISMATCH,
+    )
+    from xengine_worker.slot_state import HostSlotSnapshotPool, SlotStateLayout
+
+    device = torch.device("cpu")
+    state = SlotPenaltyState(max_seqs=4, device=device, max_history=3)
+    state.reset_and_apply_penalties(
+        torch.zeros((1, 10), device=device),
+        slots=torch.tensor([1], dtype=torch.int64),
+        reset_mask=torch.tensor([1], dtype=torch.int64),
+        presence_penalties=torch.tensor([1], dtype=torch.int64),
+        frequency_penalties=torch.tensor([1], dtype=torch.int64),
+        admission_ids=torch.tensor([77], dtype=torch.int64),
+    )
+    for tok in (4, 6, 8, 9):
+        state.record_sampled(
+            torch.tensor([1], dtype=torch.int64),
+            torch.tensor([tok], dtype=torch.int64),
+        )
+    expected_tokens = state.slot_tokens[1].clone()
+    expected_counts = state.slot_counts[1].clone()
+
+    layout = SlotStateLayout({"penalty": state})
+    pool = HostSlotSnapshotPool(layout, num_snapshot_slots=2)
+
+    assert pool.snapshot_slot(1, 0, 77) == KV_TRANSFER_STATUS_OK
+    assert pool.snapshot_slot(1, 0, 999) == KV_TRANSFER_STATUS_SLOT_MISMATCH
+
+    # Corrupt byte in snapshot 0 -> checksum mismatch leaves destination slot 2 untouched.
+    pool._arena[0, -1] ^= 0xFF
+    assert pool.restore_slot(2, 0, 77) == KV_TRANSFER_STATUS_CHECKSUM_MISMATCH
+    assert int(state.slot_counts[2].item()) == 0
+
+    # Re-snapshot cleanly, reject mismatched admission, then restore into slot 2.
+    assert pool.snapshot_slot(1, 1, 77) == KV_TRANSFER_STATUS_OK
+    assert pool.restore_slot(2, 1, 78) == KV_TRANSFER_STATUS_SLOT_MISMATCH
+    assert pool.restore_slot(2, 1, 77) == KV_TRANSFER_STATUS_OK
+    assert torch.equal(state.slot_tokens[2], expected_tokens)
+    assert torch.equal(state.slot_counts[2], expected_counts)
+    assert int(state.slot_admission_ids[2].item()) == 77

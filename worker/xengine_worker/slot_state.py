@@ -121,3 +121,86 @@ def unpack_slot_rows(
         field.tensor.index_copy_(
             0, slots, data.view(field.tensor.dtype).reshape(len(slots), *field.tensor.shape[1:])
         )
+
+
+class HostSlotSnapshotPool:
+    """Host DRAM snapshot arena backing zero-recompute slot-state retraction/restore.
+
+    Each snapshot slot stores one packed `SlotStateLayout` byte row plus its bound
+    `admission_id` and SHA-256 checksum so corrupt or mismatched restores fail closed
+    with typed `KV_TRANSFER_STATUS_*` codes without modifying live device slots.
+    """
+
+    def __init__(self, layout: SlotStateLayout, num_snapshot_slots: int) -> None:
+        if num_snapshot_slots <= 0:
+            raise ValueError(f"num_snapshot_slots must be > 0 (got {num_snapshot_slots})")
+        self.layout = layout
+        self.num_snapshot_slots = int(num_snapshot_slots)
+        self._arena = torch.zeros(
+            (self.num_snapshot_slots, layout.row_bytes), dtype=torch.uint8, device="cpu"
+        )
+        self._admissions: list[int] = [0] * self.num_snapshot_slots
+        self._checksums: list[bytes | None] = [None] * self.num_snapshot_slots
+
+    def snapshot_slot(self, phys_slot: int, dram_slot: int, admission_id: int) -> int:
+        """Pack `phys_slot` from device owners into host `dram_slot` and record checksum."""
+        from xengine_worker.shm_bridge import (
+            KV_TRANSFER_STATUS_IO_ERROR,
+            KV_TRANSFER_STATUS_OK,
+            KV_TRANSFER_STATUS_SLOT_MISMATCH,
+        )
+
+        if dram_slot < 0 or dram_slot >= self.num_snapshot_slots or admission_id <= 0:
+            return KV_TRANSFER_STATUS_SLOT_MISMATCH
+        device = self.layout.fields[0].tensor.device
+        slots_t = torch.tensor([int(phys_slot)], dtype=torch.int64, device=device)
+        adm_t = torch.tensor([int(admission_id)], dtype=torch.int64, device=device)
+        try:
+            packed = pack_slot_rows(self.layout, slots_t, adm_t)
+        except ValueError:
+            return KV_TRANSFER_STATUS_SLOT_MISMATCH
+        except RuntimeError:
+            return KV_TRANSFER_STATUS_IO_ERROR
+        host_row = packed.to(device="cpu", copy=True)[0]
+        self._arena[dram_slot].copy_(host_row)
+        self._admissions[dram_slot] = int(admission_id)
+        self._checksums[dram_slot] = hashlib.sha256(bytes(host_row.tolist())).digest()
+        return KV_TRANSFER_STATUS_OK
+
+    def restore_slot(self, phys_slot: int, dram_slot: int, admission_id: int) -> int:
+        """Verify checksum & admission, then unpack host `dram_slot` into live `phys_slot`."""
+        from xengine_worker.shm_bridge import (
+            KV_TRANSFER_STATUS_CHECKSUM_MISMATCH,
+            KV_TRANSFER_STATUS_IO_ERROR,
+            KV_TRANSFER_STATUS_OK,
+            KV_TRANSFER_STATUS_SLOT_MISMATCH,
+        )
+
+        if dram_slot < 0 or dram_slot >= self.num_snapshot_slots or admission_id <= 0:
+            return KV_TRANSFER_STATUS_SLOT_MISMATCH
+        expected_digest = self._checksums[dram_slot]
+        if expected_digest is None or self._admissions[dram_slot] != int(admission_id):
+            return KV_TRANSFER_STATUS_SLOT_MISMATCH
+        host_row = self._arena[dram_slot]
+        actual_digest = hashlib.sha256(bytes(host_row.tolist())).digest()
+        if actual_digest != expected_digest:
+            return KV_TRANSFER_STATUS_CHECKSUM_MISMATCH
+
+        device = self.layout.fields[0].tensor.device
+        dev_rows = host_row.unsqueeze(0).to(device=device, copy=True)
+        slots_t = torch.tensor([int(phys_slot)], dtype=torch.int64, device=device)
+        adm_t = torch.tensor([int(admission_id)], dtype=torch.int64, device=device)
+        try:
+            unpack_slot_rows(self.layout, dev_rows, slots_t, adm_t)
+        except ValueError:
+            return KV_TRANSFER_STATUS_SLOT_MISMATCH
+        except RuntimeError:
+            return KV_TRANSFER_STATUS_IO_ERROR
+        self.discard_slot(dram_slot)
+        return KV_TRANSFER_STATUS_OK
+
+    def discard_slot(self, dram_slot: int) -> None:
+        if 0 <= dram_slot < self.num_snapshot_slots:
+            self._admissions[dram_slot] = 0
+            self._checksums[dram_slot] = None
+

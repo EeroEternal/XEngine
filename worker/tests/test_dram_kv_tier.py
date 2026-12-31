@@ -453,3 +453,77 @@ def test_host_dram_kv_tier_fail_stops_on_copy_engine_error_and_opt_in_try_transf
     assert outcome.skipped is True
     assert calls == 1
     tier.close()
+
+
+def test_execute_transfers_with_receipts_page_and_slot_state() -> None:
+    from xengine_worker.kv_dram_tier import (
+        KV_TRANSFER_DIR_D2H,
+        KV_TRANSFER_DIR_H2D,
+        KV_TRANSFER_DIR_SLOT_D2H,
+        KV_TRANSFER_DIR_SLOT_H2D,
+        KV_TRANSFER_STATUS_CHECKSUM_MISMATCH,
+        KV_TRANSFER_STATUS_OK,
+    )
+    from xengine_worker.sampler import SlotPenaltyState
+    from xengine_worker.slot_state import HostSlotSnapshotPool, SlotStateLayout
+
+    layer = torch.arange(4 * 8, dtype=torch.int32).reshape(4, 8)
+    tier = HostDramKvTier(
+        [layer], total_hbm_blocks=4, num_dram_blocks=4, device=torch.device("cpu")
+    )
+    state = SlotPenaltyState(max_seqs=4, device=torch.device("cpu"), max_history=3)
+    state.reset_and_apply_penalties(
+        torch.zeros((1, 8), dtype=torch.float32),
+        slots=torch.tensor([0], dtype=torch.int64),
+        reset_mask=torch.tensor([1], dtype=torch.int64),
+        presence_penalties=torch.tensor([1], dtype=torch.int64),
+        frequency_penalties=torch.tensor([1], dtype=torch.int64),
+        admission_ids=torch.tensor([12], dtype=torch.int64),
+    )
+    state.record_sampled(
+        torch.tensor([0], dtype=torch.int64),
+        torch.tensor([5], dtype=torch.int64),
+    )
+    pool = HostSlotSnapshotPool(SlotStateLayout({"penalty": state}), num_snapshot_slots=2)
+
+    # Mixed page D2H + slot-state D2H produces two OK receipts convertible to SeqResult.
+    receipts = tier.execute_transfers_with_receipts(
+        np.array([1, 0], dtype=np.int32),
+        np.array([2, 0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_SLOT_D2H], dtype=np.int32),
+        2,
+        slot_snapshot_pool=pool,
+        admission_ids=np.array([0, 12], dtype=np.int64),
+    )
+    assert [r.status for r in receipts] == [KV_TRANSFER_STATUS_OK, KV_TRANSFER_STATUS_OK]
+    seq_res = receipts[1].to_seq_result()
+    assert seq_res.req_slot == 1
+    assert seq_res.accepted_tokens == [KV_TRANSFER_STATUS_OK, KV_TRANSFER_DIR_SLOT_D2H, 0]
+
+    # Zero page 3 and slot 2, restore both, verify exact match.
+    layer[3].zero_()
+    restore_receipts = tier.execute_transfers_with_receipts(
+        np.array([3, 2], dtype=np.int32),
+        np.array([2, 0], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_H2D, KV_TRANSFER_DIR_SLOT_H2D], dtype=np.int32),
+        2,
+        slot_snapshot_pool=pool,
+        admission_ids=np.array([0, 12], dtype=np.int64),
+    )
+    assert [r.status for r in restore_receipts] == [KV_TRANSFER_STATUS_OK, KV_TRANSFER_STATUS_OK]
+    assert torch.equal(layer[3], layer[1])
+    assert int(state.slot_counts[2].item()) == 1
+
+    # Checksum-corrupted slot restore returns KV_TRANSFER_STATUS_CHECKSUM_MISMATCH.
+    assert pool.snapshot_slot(2, 1, 12) == KV_TRANSFER_STATUS_OK
+    pool._arena[1, -1] ^= 0x01
+    bad = tier.execute_transfers_with_receipts(
+        np.array([3], dtype=np.int32),
+        np.array([1], dtype=np.int32),
+        np.array([KV_TRANSFER_DIR_SLOT_H2D], dtype=np.int32),
+        1,
+        slot_snapshot_pool=pool,
+        admission_ids=np.array([12], dtype=np.int64),
+    )
+    assert [r.status for r in bad] == [KV_TRANSFER_STATUS_CHECKSUM_MISMATCH]
+    tier.close()

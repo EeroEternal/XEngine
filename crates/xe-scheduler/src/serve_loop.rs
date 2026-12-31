@@ -1398,6 +1398,21 @@ fn online_step(
                 (kv, mixed)
             });
         let step_tokens_per_seq = 1 + 2 * eff_spec_k;
+        if engine.retracted_snapshot_count() > 0 {
+            let waiting_before_restore = online.waiting.len();
+            let _ = engine.restore_ready_retracted_snapshots(
+                &mut online.active,
+                &mut online.slot_to_active,
+                &mut online.waiting,
+            )?;
+            let fallback_requeued = online.waiting.len().saturating_sub(waiting_before_restore);
+            for req in online.waiting.iter().take(fallback_requeued) {
+                online
+                    .queued_tally
+                    .add(req.request_id as u64, true, req.prompt_tokens.len());
+            }
+        }
+        let waiting_before_preempt = online.waiting.len();
         let preempted = engine.reclaim_kv_for_decode_step(
             &mut online.active,
             &mut online.slot_to_active,
@@ -1406,8 +1421,9 @@ fn online_step(
             max_step_tokens,
         )?;
         if preempted > 0 {
+            let requeued = online.waiting.len().saturating_sub(waiting_before_preempt);
             metrics.preemptions.fetch_add(preempted, Ordering::Relaxed);
-            for req in online.waiting.iter().take(preempted as usize) {
+            for req in online.waiting.iter().take(requeued) {
                 online
                     .queued_tally
                     .add(req.request_id as u64, true, req.prompt_tokens.len());

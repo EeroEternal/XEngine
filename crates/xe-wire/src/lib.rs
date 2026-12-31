@@ -176,6 +176,20 @@ pub const KV_TRANSFER_DIR_L2_PUT: i32 = 2;
 /// probe and pull remote Shared L2 KV pages into allocated HBM pages `token_ids[i]` using block
 /// keys staged in `StepPlanSlot::mm_manifest_path`; worker returns pulled block count in `SeqResult`.
 pub const KV_TRANSFER_DIR_L2_PULL: i32 = 3;
+/// Direction value stored in `StepPlanSlot::req_slot_ids[i]` for [`StepOpcode::KvTransfer`]:
+/// snapshot physical slot `token_ids[i]` (via `SlotStateLayout`) into Host DRAM slot `positions[i]`.
+pub const KV_TRANSFER_DIR_SLOT_D2H: i32 = 4;
+/// Direction value stored in `StepPlanSlot::req_slot_ids[i]` for [`StepOpcode::KvTransfer`]:
+/// restore Host DRAM slot `positions[i]` (via `SlotStateLayout`) into physical slot `token_ids[i]`.
+pub const KV_TRANSFER_DIR_SLOT_H2D: i32 = 5;
+
+/// Per-op receipt status codes carried in `SeqStepOutput::accepted_tokens[0]` when workers
+/// report per-operation results for [`StepOpcode::KvTransfer`] inside `StepResultSlot`.
+pub const KV_TRANSFER_STATUS_OK: i32 = 0;
+pub const KV_TRANSFER_STATUS_IO_ERROR: i32 = 1;
+pub const KV_TRANSFER_STATUS_CHECKSUM_MISMATCH: i32 = 2;
+pub const KV_TRANSFER_STATUS_SLOT_MISMATCH: i32 = 3;
+pub const KV_TRANSFER_STATUS_NOT_SUPPORTED: i32 = 4;
 
 /// Step operation codes published in [`StepHeader::opcode`].
 #[repr(u32)]
