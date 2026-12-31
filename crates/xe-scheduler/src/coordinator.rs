@@ -1068,7 +1068,9 @@ impl OnlineAdaptiveVerifyController {
     }
 
     /// Select live draft width `K in 0..=max_k` for `current_step_id` after applying due N-2
-    /// feedback, enforcing cooldown, relative-TPS hysteresis, and periodic bypass probing.
+    /// feedback, reusing [`AdaptiveDraftPolicy::select_draft_width_for_step`] (table hits,
+    /// table-only miss -> 0, disabled/advisory/shadow guards, and `max_decode_kv_tokens`)
+    /// while applying cooldown, hysteresis, and bypass recovery probing only when allowed.
     pub fn select_width_for_step(
         &mut self,
         current_step_id: u64,
@@ -1078,17 +1080,15 @@ impl OnlineAdaptiveVerifyController {
         is_mixed_step: bool,
         policy: &mut AdaptiveDraftPolicy,
     ) -> usize {
+        if !policy.enabled || policy.advisory_only || policy.shadow_only {
+            return if num_seqs == 0 { 0 } else { max_k };
+        }
         self.apply_due_feedback(current_step_id, policy);
         if num_seqs == 0 || max_k == 0 {
             return 0;
         }
         if is_mixed_step && !policy.allow_mixed_step_adaptive {
             return max_k;
-        }
-        if policy.max_decode_kv_tokens > 0 && decode_kv_tokens > policy.max_decode_kv_tokens {
-            self.current_k = Some(0);
-            self.last_change_step = current_step_id;
-            return 0;
         }
         let policy_cap = if policy.max_draft_tokens > 0 {
             max_k.min(policy.max_draft_tokens)
@@ -1099,8 +1099,24 @@ impl OnlineAdaptiveVerifyController {
         if capped_max_k == 0 {
             return 0;
         }
+
+        let kv_hard_bypass =
+            policy.max_decode_kv_tokens > 0 && decode_kv_tokens > policy.max_decode_kv_tokens;
+        let table_hit = policy.lookup_table_draft_width(num_seqs, decode_kv_tokens);
+        let table_only_miss =
+            table_hit.is_none() && !policy.table.is_empty() && policy.verify_dense_curve.is_empty();
+        let hard_constrained = kv_hard_bypass || table_hit.is_some() || table_only_miss;
+
         let candidate_k =
-            policy.select_draft_width_from_curves(num_seqs, decode_kv_tokens, capped_max_k);
+            policy.select_draft_width_for_step(num_seqs, decode_kv_tokens, max_k, is_mixed_step);
+
+        // Hard constraints (max KV cap, explicit policy table entry, or table-only miss -> 0)
+        // always take effect immediately and are never overridden by cooldown or bypass probing.
+        if hard_constrained {
+            self.current_k = Some(candidate_k);
+            self.last_change_step = current_step_id;
+            return candidate_k;
+        }
 
         let Some(prev_k) = self.current_k.map(|k| k.min(capped_max_k)) else {
             self.current_k = Some(candidate_k);
@@ -4029,6 +4045,79 @@ mod tests {
         assert!(
             k_recovered >= 2,
             "expected recovered width >= 2, got {k_recovered}"
+        );
+    }
+
+    #[test]
+    fn online_adaptive_verify_honors_disabled_advisory_shadow_and_policy_table_hard_constraints() {
+        let cfg = OnlineAdaptiveVerifyConfig {
+            feedback_lag_steps: 2,
+            min_steps_between_changes: 5,
+            hysteresis_ratio: 0.03,
+            bypass_probe_interval_steps: 4,
+            max_pending_records: 16,
+        };
+
+        for (enabled, advisory_only, shadow_only) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, true),
+        ] {
+            let mut pol = AdaptiveDraftPolicy {
+                enabled,
+                advisory_only,
+                shadow_only,
+                acceptance_by_pos: [0.9, 0.9, 0.9, 0.0, 0.0, 0.0, 0.0],
+                ..AdaptiveDraftPolicy::default()
+            };
+            let mut ctrl = OnlineAdaptiveVerifyController::new(cfg);
+            ctrl.enqueue_harvest(1, 3, 0);
+            assert_eq!(
+                ctrl.select_width_for_step(5, 2, 1024, 3, false, &mut pol),
+                3
+            );
+            assert_eq!(ctrl.applied_observations(), 0);
+            assert!((pol.acceptance_by_pos[0] - 0.9).abs() < 1e-12);
+        }
+
+        let mut table_policy = AdaptiveDraftPolicy {
+            enabled: true,
+            advisory_only: false,
+            shadow_only: false,
+            verify_dense_curve: Vec::new(),
+            table: vec![
+                AdaptiveDraftTableEntry {
+                    batch_size: 4,
+                    kv_bucket: 1024,
+                    optimal_draft_width: 3,
+                },
+                AdaptiveDraftTableEntry {
+                    batch_size: 4,
+                    kv_bucket: 4096,
+                    optimal_draft_width: 0,
+                },
+            ],
+            ..AdaptiveDraftPolicy::default()
+        };
+        let mut ctrl = OnlineAdaptiveVerifyController::new(cfg);
+        assert_eq!(
+            ctrl.select_width_for_step(1, 4, 4 * 1024, 3, false, &mut table_policy),
+            3
+        );
+        // Step 2 is inside cooldown (2 - 1 < 5), but table hit K=0 is a hard constraint -> immediate 0.
+        assert_eq!(
+            ctrl.select_width_for_step(2, 4, 4 * 4096, 3, false, &mut table_policy),
+            0
+        );
+        // Past probe interval -> hard table=0 MUST NOT probe K=1.
+        assert_eq!(
+            ctrl.select_width_for_step(20, 4, 4 * 4096, 3, false, &mut table_policy),
+            0
+        );
+        // Table-only miss (batch=8 > max declared 4) -> returns 0 and never probes K=1.
+        assert_eq!(
+            ctrl.select_width_for_step(30, 8, 8 * 1024, 3, false, &mut table_policy),
+            0
         );
     }
 }
