@@ -4,8 +4,8 @@
 from __future__ import annotations
 
 import ctypes
-import sys
 from pathlib import Path
+import sys
 from typing import Any
 
 import pytest
@@ -126,12 +126,24 @@ def test_vmm_memory_saver_sleep_wake_backup_and_rollback() -> None:
         sync_fn=_sync,
         release_cache_fn=_empty_cache,
     )
+    # Empty saver must fail closed (never report success).
+    with pytest.raises(RuntimeError, match="no registered VMM regions"):
+        saver.sleep(level=1)
+    with pytest.raises(RuntimeError, match="no registered VMM regions"):
+        saver.wake(level=1)
+
     weights = saver.allocate_region("weights", size_bytes=4 << 20, tag="weights", cpu_backup=True)
     kv = saver.allocate_region("kv_cache", size_bytes=2 << 20, tag="kv_cache", cpu_backup=False)
     device_mem[weights.handle.va_ptr] = b"weights-v1"
     device_mem[kv.handle.va_ptr] = b"kv-ephemeral"
     w_va = weights.handle.va_ptr
     kv_va = kv.handle.va_ptr
+
+    # Level 2 is explicitly rejected without a verified reload hook.
+    with pytest.raises(ValueError, match="only level=1"):
+        saver.sleep(level=2)
+    with pytest.raises(ValueError, match="only level=1"):
+        saver.wake(level=2)
 
     # Level 1 sleep: backs up weights, discards kv_cache, releases ordinary cache.
     st_sleep = saver.sleep(level=1)
@@ -154,12 +166,6 @@ def test_vmm_memory_saver_sleep_wake_backup_and_rollback() -> None:
     assert device_mem[w_va] == b"weights-v1"
     assert device_mem[kv_va] == b"zeroed"
 
-    # Level 2 sleep drops CPU backup cleanly.
-    st_sleep2 = saver.sleep(level=2)
-    assert st_sleep2.is_sleeping
-    assert st_sleep2.backed_up_bytes == 0
-    saver.wake(level=2)
-
     # Partial-failure rollback on suspend: fail the second region's cuMemUnmap.
     unmap_calls = 0
     orig_unmap = driver._cu_mem_unmap
@@ -174,7 +180,7 @@ def test_vmm_memory_saver_sleep_wake_backup_and_rollback() -> None:
     driver._cu_mem_unmap = _FakeFunc(_fail_second_unmap)
     with pytest.raises(RuntimeError, match="cuMemUnmap"):
         saver.sleep(level=1)
-    # First region must have been resumed and restored during rollback.
+    assert not saver.faulted
     assert not weights.sleeping and weights.handle.mapped
     assert not kv.sleeping and kv.handle.mapped
     assert device_mem[w_va] == b"weights-v1"
@@ -199,11 +205,112 @@ def test_vmm_memory_saver_sleep_wake_backup_and_rollback() -> None:
     assert sync_count >= 3
 
 
-def test_runtime_loop_sleep_and_wake_opcodes() -> None:
-    from xengine_worker.runtime_loop import OPCODE_SLEEP, OPCODE_WAKE
+def test_vmm_memory_saver_rollback_when_release_fails_after_unmap_and_copy_h2d_fails_after_resume() -> (
+    None
+):
+    # Case 1: cuMemUnmap succeeds, then cuMemRelease returns 801 -> rollback cannot
+    # release the leaked handle and must explicitly fault while keeping backup and
+    # reflecting the actual unmapped state (never reporting awake while mapped=False).
+    libs1 = _FakeVmmDriverLibs()
+    driver1 = CudaDriverGuard(libs1.cdll, libs1.pydll)
+    mem1: dict[int, bytes] = {}
+    saver1 = VmmMemorySaver(
+        driver1,
+        device_id=0,
+        copy_d2h=lambda r: mem1[r.handle.va_ptr],
+        copy_h2d=lambda r, p: mem1.__setitem__(r.handle.va_ptr, p),
+        sync_fn=lambda: None,
+        release_cache_fn=lambda: None,
+    )
+    w1 = saver1.allocate_region("w", size_bytes=2 << 20, tag="weights", cpu_backup=True)
+    mem1[w1.handle.va_ptr] = b"live-weights"
+    driver1._cu_mem_release = _FakeFunc(lambda _h: CUDA_ERROR_NOT_SUPPORTED)
+    with pytest.raises(RuntimeError, match="cuMemRelease"):
+        saver1.sleep(level=1)
+    st1 = saver1.status()
+    assert saver1.faulted is True
+    assert st1.faulted is True
+    assert not w1.handle.mapped
+    assert st1.awake_regions == ()
+    assert st1.sleeping_regions == ("w",)
+    assert w1.backup_payload == b"live-weights"
+    with pytest.raises(RuntimeError, match="faulted"):
+        saver1.wake(level=1)
+    driver1._cu_mem_release = libs1.cdll.cuMemRelease
+    saver1.close()
+
+    # Case 2: vmm_resume succeeds, then copy_h2d raises -> rollback must re-suspend
+    # the resumed region so mapped=False, alloc_handle=0, suspended_bytes matches,
+    # backup_payload is preserved, and a subsequent retry succeeds cleanly.
+    libs2 = _FakeVmmDriverLibs()
+    driver2 = CudaDriverGuard(libs2.cdll, libs2.pydll)
+    mem2: dict[int, bytes] = {}
+    fail_h2d = True
+
+    def _flaky_h2d(region: VmmManagedRegion, payload: bytes) -> None:
+        if fail_h2d:
+            raise RuntimeError("simulated H2D failure")
+        mem2[region.handle.va_ptr] = payload
+
+    saver2 = VmmMemorySaver(
+        driver2,
+        device_id=0,
+        copy_d2h=lambda r: mem2[r.handle.va_ptr],
+        copy_h2d=_flaky_h2d,
+        sync_fn=lambda: None,
+        release_cache_fn=lambda: None,
+    )
+    w2 = saver2.allocate_region("w", size_bytes=2 << 20, tag="weights", cpu_backup=True)
+    mem2[w2.handle.va_ptr] = b"weights-v2"
+    saver2.sleep(level=1)
+    mem2[w2.handle.va_ptr] = b"wiped"
+
+    with pytest.raises(RuntimeError, match="simulated H2D failure"):
+        saver2.wake(level=1)
+    st2 = saver2.status()
+    assert not saver2.faulted
+    assert not w2.handle.mapped and w2.handle.alloc_handle == 0
+    assert w2.sleeping is True
+    assert w2.backup_payload == b"weights-v2"
+    assert st2.suspended_bytes == (2 << 20)
+    assert st2.backed_up_bytes == (2 << 20)
+
+    fail_h2d = False
+    st2_ok = saver2.wake(level=1)
+    assert not st2_ok.is_sleeping
+    assert w2.handle.mapped
+    assert mem2[w2.handle.va_ptr] == b"weights-v2"
+    saver2.close()
+
+
+def test_runtime_loop_sleep_and_wake_opcodes_and_capability_check() -> None:
+    from xengine_worker.runtime_loop import OPCODE_SLEEP, OPCODE_WAKE, _runner_supports_sleep
 
     assert OPCODE_SLEEP == 7
     assert OPCODE_WAKE == 8
+
+    class _NoSleepRunner:
+        pass
+
+    class _EmptySaverRunner:
+        def __init__(self) -> None:
+            libs = _FakeVmmDriverLibs()
+            self.memory_saver = VmmMemorySaver(
+                CudaDriverGuard(libs.cdll, libs.pydll),
+                sync_fn=lambda: None,
+                release_cache_fn=lambda: None,
+            )
+
+    class _PopulatedSaverRunner(_EmptySaverRunner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.memory_saver.allocate_region("w", size_bytes=2 << 20)
+
+    assert not _runner_supports_sleep(_NoSleepRunner())
+    assert not _runner_supports_sleep(_EmptySaverRunner())
+    populated = _PopulatedSaverRunner()
+    assert _runner_supports_sleep(populated)
+    populated.memory_saver.close()
 
 
 @pytest.mark.skipif(
@@ -231,7 +338,9 @@ def test_vmm_memory_saver_cuda_graph_replay_and_zero_caching_allocator_overhead(
             "kv_block", size_bytes=16 << 20, tag="kv_cache", cpu_backup=False
         )
         with torch.cuda.stream(stream):
-            weights = saver.as_cuda_tensor("weights_block", (weights_reg.handle.size_bytes // 4,), torch.int32)
+            weights = saver.as_cuda_tensor(
+                "weights_block", (weights_reg.handle.size_bytes // 4,), torch.int32
+            )
             kv = saver.as_cuda_tensor("kv_block", (kv_reg.handle.size_bytes // 4,), torch.int32)
             assert weights.data_ptr() == weights_reg.handle.va_ptr
             assert kv.data_ptr() == kv_reg.handle.va_ptr
@@ -247,7 +356,6 @@ def test_vmm_memory_saver_cuda_graph_replay_and_zero_caching_allocator_overhead(
             for expected_w in (11, 12):
                 st_s = saver.sleep(level=1)
                 assert st_s.is_sleeping
-                # Ordinary PyTorch caching allocator must hold zero extra segments after sleep.
                 assert torch.cuda.memory_reserved(device) <= baseline_reserved
                 st_w = saver.wake(level=1)
                 assert not st_w.is_sleeping

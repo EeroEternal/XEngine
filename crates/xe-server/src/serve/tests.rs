@@ -4438,11 +4438,11 @@ async fn admin_sleep_and_wake_enforce_opt_in_validation_and_lifecycle() {
     let addr = spawn_server(state).await;
 
     let (st_bad, _, body_bad) = tokio::task::spawn_blocking(move || {
-        http(addr, "POST", "/admin/sleep", Some(r#"{"level":9}"#), &[])
+        http(addr, "POST", "/admin/sleep", Some(r#"{"level":2}"#), &[])
     })
     .await
     .expect("join");
-    assert_eq!(st_bad, 400, "invalid level must be 400: {body_bad}");
+    assert_eq!(st_bad, 400, "level 2 must be rejected with 400: {body_bad}");
     assert!(body_bad.contains("invalid_level"), "{body_bad}");
 
     let (st_sleep, _, body_sleep) = tokio::task::spawn_blocking(move || {

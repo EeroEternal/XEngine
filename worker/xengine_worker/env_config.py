@@ -222,6 +222,7 @@ class WorkerRuntimeConfig:
     kv_offload_contain_errors: bool = False
     warmup_once_per_regime: bool = True
     graph_ptr_guard: bool = False
+    enable_sleep_mode: bool = False
     warmup_manifest_path: str = ""
     swa_kv_pages: int = 0
     kv_budget_fraction: float = 0.0
@@ -631,6 +632,7 @@ class WorkerRuntimeConfig:
             kv_offload_contain_errors=kv_offload_contain_errors,
             warmup_once_per_regime=warmup_once_per_regime,
             graph_ptr_guard=env_flag("XENGINE_GRAPH_PTR_GUARD", default=False, environ=env),
+            enable_sleep_mode=env_flag("XENGINE_ENABLE_SLEEP_MODE", default=False, environ=env),
             warmup_manifest_path=warmup_manifest_path,
             swa_kv_pages=swa_kv_pages,
             kv_budget_fraction=env_float("XENGINE_INTERNAL_KV_BUDGET", 0.0, environ=env),
@@ -929,6 +931,7 @@ class WorkerRuntimeConfig:
             f"sm120_attn=(zero_c={int(self.sm120_fp8_fmha_zero_c_qk)},recycle={int(self.sm120_fp8_fmha_score_recycling)},mla_pf={int(self.enable_sm120_mla_rope_prefetch)},nvfp4_leg={int(self.sm120_nvfp4_legacy_preprocess)}) "
             f"qwen_gdn={int(self.qwen_enable_fused_gdn)}:{self.qwen_gdn_decode_mode} "
             f"graph_ptr_guard={int(self.graph_ptr_guard)} "
+            f"sleep_mode={int(self.enable_sleep_mode)} "
             f"verify_graphs={int(not self.disable_verify_graphs)} "
             f"draft_graphs={int(not self.disable_draft_graphs)} "
             f"prefill_runahead={self.prefill_runahead_depth} "

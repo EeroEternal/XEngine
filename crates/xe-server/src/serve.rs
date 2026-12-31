@@ -831,12 +831,11 @@ async fn parse_sleep_level(req: Request<Body>) -> std::result::Result<u32, Box<R
     };
     match raw_level.as_u64() {
         Some(1) => Ok(1),
-        Some(2) => Ok(2),
         _ => Err(Box::new(error_response(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
             "invalid_level",
-            "sleep/wake level must be integer 1 or 2",
+            "only sleep/wake level 1 (CPU-backed suspend/resume) is supported; level 2 reload is not implemented",
         ))),
     }
 }

@@ -1755,6 +1755,7 @@ impl ServeArgs {
                 }),
                 max_model_len: Some(self.max_model_len),
                 disable_vision: self.disable_vision,
+                enable_sleep_mode: self.enable_sleep_mode,
                 ep_placement_scope: self.ep_placement_scope.clone(),
                 ep_active_extra_replicas: self.ep_active_extra_replicas,
                 shared_l2: self.shared_l2.clone(),

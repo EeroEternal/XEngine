@@ -10,9 +10,9 @@ wake without re-capture. Control-plane only; never invoked on the decode hot pat
 
 from __future__ import annotations
 
-import logging
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import logging
 from typing import Any
 
 from xengine_worker.cuda_driver import CudaDriverGuard, VmmAllocationHandle
@@ -41,6 +41,7 @@ class MemorySaverStatus:
     awake_regions: tuple[str, ...]
     suspended_bytes: int
     backed_up_bytes: int
+    faulted: bool = False
 
     @property
     def is_sleeping(self) -> bool:
@@ -94,7 +95,7 @@ def _default_release_cache() -> None:
 
 
 class VmmMemorySaver:
-    """Coordinates VMM `sleep()` / `wake()` across named private-VA regions."""
+    """Coordinates level-1 CPU-backed VMM `sleep()` / `wake()` across private-VA regions."""
 
     def __init__(
         self,
@@ -116,6 +117,21 @@ class VmmMemorySaver:
         )
         self._regions: dict[str, VmmManagedRegion] = {}
         self._closed = False
+        self._faulted = False
+
+    @property
+    def has_regions(self) -> bool:
+        return bool(self._regions)
+
+    @property
+    def faulted(self) -> bool:
+        return self._faulted
+
+    def _ensure_operational(self) -> None:
+        if self._closed:
+            raise RuntimeError("VmmMemorySaver is closed")
+        if self._faulted:
+            raise RuntimeError("VmmMemorySaver is faulted after incomplete rollback")
 
     def _validate_private_handle(self, handle: VmmAllocationHandle) -> None:
         if handle.closed or handle.exported_fd >= 0 or handle.peer_device_ids:
@@ -130,8 +146,7 @@ class VmmMemorySaver:
         cpu_backup: bool = True,
         owned: bool = False,
     ) -> VmmManagedRegion:
-        if self._closed:
-            raise RuntimeError("VmmMemorySaver is closed")
+        self._ensure_operational()
         if not name or name in self._regions:
             raise ValueError(f"region name {name!r} is empty or already registered")
         self._validate_private_handle(handle)
@@ -155,8 +170,7 @@ class VmmMemorySaver:
         target_va: int = 0,
         cpu_backup: bool = True,
     ) -> VmmManagedRegion:
-        if self._closed:
-            raise RuntimeError("VmmMemorySaver is closed")
+        self._ensure_operational()
         if not name or name in self._regions:
             raise ValueError(f"region name {name!r} is empty or already registered")
         handle = self._driver.vmm_alloc_and_map_fixed_va(
@@ -209,18 +223,67 @@ class VmmMemorySaver:
     def status(self) -> MemorySaverStatus:
         sleeping = tuple(r.name for r in self._regions.values() if r.sleeping)
         awake = tuple(r.name for r in self._regions.values() if not r.sleeping)
-        suspended_bytes = sum(r.handle.size_bytes for r in self._regions.values() if r.sleeping)
+        suspended_bytes = sum(
+            r.handle.size_bytes for r in self._regions.values() if not r.handle.mapped
+        )
         backed_up_bytes = sum(
             r.handle.size_bytes
             for r in self._regions.values()
-            if r.sleeping and r.backup_payload is not None
+            if r.backup_payload is not None
         )
         return MemorySaverStatus(
             sleeping_regions=sleeping,
             awake_regions=awake,
             suspended_bytes=suspended_bytes,
             backed_up_bytes=backed_up_bytes,
+            faulted=self._faulted,
         )
+
+    def _rollback_to_awake(self, region: VmmManagedRegion, saved: Any) -> None:
+        handle = region.handle
+        try:
+            if handle.mapped and handle.alloc_handle != 0 and not handle.access_pending:
+                region.sleeping = False
+                region.backup_payload = None
+                return
+            if handle.alloc_handle != 0 or handle.access_pending:
+                self._driver.vmm_suspend(handle)
+            self._driver.vmm_resume(handle)
+            if saved is not None:
+                self._copy_h2d(region, saved)
+                self._sync_fn()
+            region.sleeping = False
+            region.backup_payload = None
+        except BaseException as rollback_err:
+            self._faulted = True
+            region.sleeping = not handle.mapped
+            region.backup_payload = saved
+            _LOG.warning(
+                "VmmMemorySaver.sleep rollback failed for region %r (mapped=%s alloc=%d): %s",
+                region.name,
+                handle.mapped,
+                handle.alloc_handle,
+                rollback_err,
+            )
+
+    def _rollback_to_sleeping(self, region: VmmManagedRegion, saved: Any) -> None:
+        handle = region.handle
+        try:
+            if handle.mapped or handle.alloc_handle != 0 or handle.access_pending:
+                self._driver.vmm_suspend(handle)
+            region.sleeping = True
+            region.backup_payload = saved
+        except BaseException as rollback_err:
+            self._faulted = True
+            region.sleeping = not handle.mapped
+            region.backup_payload = saved
+            _LOG.warning(
+                "VmmMemorySaver.wake rollback failed for region %r (mapped=%s alloc=%d): %s",
+                region.name,
+                handle.mapped,
+                handle.alloc_handle,
+                rollback_err,
+            )
 
     def sleep(
         self,
@@ -228,47 +291,38 @@ class VmmMemorySaver:
         level: int = 1,
         tags: Sequence[str] | None = None,
     ) -> MemorySaverStatus:
-        if self._closed:
-            raise RuntimeError("VmmMemorySaver is closed")
-        if level not in (1, 2):
-            raise ValueError(f"unsupported sleep level {level!r} (expected 1 or 2)")
-        targets = [r for r in self._select_regions(tags) if not r.sleeping]
+        self._ensure_operational()
+        if level != 1:
+            raise ValueError(
+                f"unsupported sleep level {level!r}: only level=1 (CPU-backed suspend/resume) is supported"
+            )
+        selected = self._select_regions(tags)
+        if not selected:
+            raise RuntimeError("VmmMemorySaver has no registered VMM regions to sleep")
+        targets = [r for r in selected if not r.sleeping]
         if not targets:
             self._release_cache_fn()
             return self.status()
 
         self._sync_fn()
-        staged_backups: list[tuple[VmmManagedRegion, Any]] = []
-        if level == 1:
-            for region in targets:
-                if region.cpu_backup:
-                    staged_backups.append((region, self._copy_d2h(region)))
-            if staged_backups:
-                self._sync_fn()
+        backup_map: dict[str, Any] = {}
+        for region in targets:
+            if region.cpu_backup:
+                backup_map[region.name] = self._copy_d2h(region)
+        if backup_map:
+            self._sync_fn()
 
-        backup_map = {region.name: payload for region, payload in staged_backups}
-        suspended: list[VmmManagedRegion] = []
+        touched: list[tuple[VmmManagedRegion, Any]] = []
         try:
             for region in targets:
+                saved = backup_map.get(region.name)
+                region.backup_payload = saved
+                touched.append((region, saved))
                 self._driver.vmm_suspend(region.handle)
                 region.sleeping = True
-                region.backup_payload = backup_map.get(region.name) if level == 1 else None
-                suspended.append(region)
         except BaseException:
-            for region in reversed(suspended):
-                try:
-                    self._driver.vmm_resume(region.handle)
-                    if region.backup_payload is not None:
-                        self._copy_h2d(region, region.backup_payload)
-                        self._sync_fn()
-                    region.sleeping = False
-                    region.backup_payload = None
-                except BaseException as rollback_err:
-                    _LOG.warning(
-                        "VmmMemorySaver.sleep rollback failed for region %r: %s",
-                        region.name,
-                        rollback_err,
-                    )
+            for region, saved in reversed(touched):
+                self._rollback_to_awake(region, saved)
             raise
 
         self._release_cache_fn()
@@ -280,17 +334,23 @@ class VmmMemorySaver:
         level: int = 1,
         tags: Sequence[str] | None = None,
     ) -> MemorySaverStatus:
-        if self._closed:
-            raise RuntimeError("VmmMemorySaver is closed")
-        if level not in (1, 2):
-            raise ValueError(f"unsupported wake level {level!r} (expected 1 or 2)")
-        targets = [r for r in self._select_regions(tags) if r.sleeping]
+        self._ensure_operational()
+        if level != 1:
+            raise ValueError(
+                f"unsupported wake level {level!r}: only level=1 (CPU-backed suspend/resume) is supported"
+            )
+        selected = self._select_regions(tags)
+        if not selected:
+            raise RuntimeError("VmmMemorySaver has no registered VMM regions to wake")
+        targets = [r for r in selected if r.sleeping]
         if not targets:
             return self.status()
 
-        resumed: list[tuple[VmmManagedRegion, Any]] = []
+        touched: list[tuple[VmmManagedRegion, Any]] = []
         try:
             for region in targets:
+                saved = region.backup_payload
+                touched.append((region, saved))
                 va_before = region.handle.va_ptr
                 self._driver.vmm_resume(region.handle)
                 if region.handle.va_ptr != va_before:
@@ -298,27 +358,16 @@ class VmmMemorySaver:
                         f"VMM VA drifted across wake for {region.name!r}: "
                         f"{va_before:#x} != {region.handle.va_ptr:#x}"
                     )
-                saved = region.backup_payload
                 if saved is not None:
                     self._copy_h2d(region, saved)
-                resumed.append((region, saved))
-            if any(saved is not None for _, saved in resumed):
+            if any(saved is not None for _, saved in touched):
                 self._sync_fn()
-            for region, _ in resumed:
+            for region, _ in touched:
                 region.sleeping = False
                 region.backup_payload = None
         except BaseException:
-            for region, saved in reversed(resumed):
-                try:
-                    self._driver.vmm_suspend(region.handle)
-                    region.sleeping = True
-                    region.backup_payload = saved
-                except BaseException as rollback_err:
-                    _LOG.warning(
-                        "VmmMemorySaver.wake rollback failed for region %r: %s",
-                        region.name,
-                        rollback_err,
-                    )
+            for region, saved in reversed(touched):
+                self._rollback_to_sleeping(region, saved)
             raise
 
         return self.status()

@@ -80,6 +80,18 @@ WORKER_STATUS_RUNNING = 2
 WORKER_STATUS_ERROR = 99
 
 
+def _runner_supports_sleep(runner: object) -> bool:
+    if callable(getattr(runner, "sleep", None)) and callable(getattr(runner, "wake", None)):
+        return True
+    saver = getattr(runner, "memory_saver", None)
+    return (
+        saver is not None
+        and callable(getattr(saver, "sleep", None))
+        and callable(getattr(saver, "wake", None))
+        and bool(getattr(saver, "has_regions", False))
+    )
+
+
 class _SignalTermination(BaseException):
     """Raised on SIGTERM / SIGINT so `finally: runtime.close(abort=True)` runs cleanly."""
 
@@ -626,6 +638,12 @@ class RuntimeLoop:
                     npu_available=npu_available,
                     hip_available=hip_available,
                 )
+                if self.runtime_config.enable_sleep_mode and not _runner_supports_sleep(self.runner):
+                    raise RuntimeError(
+                        f"XENGINE_ENABLE_SLEEP_MODE=1 requested, but runner "
+                        f"{type(self.runner).__name__} does not expose sleep()/wake() "
+                        "or a non-empty memory_saver"
+                    )
                 if self.runtime_config.kv_budget_fraction:
                     if is_sail or use_dcu or use_ascend:
                         self._kv_report = (args.num_kv_pages, self.runtime_config.swa_kv_pages)
@@ -999,17 +1017,20 @@ class RuntimeLoop:
                         self._prefill_runahead.drain()
                         t_sleep0 = time.perf_counter_ns()
                         level = max(1, int(header.num_encoder_tokens))
+                        if level != 1:
+                            raise RuntimeError(
+                                f"unsupported StepOpcode::Sleep level {level} (only level 1 is supported)"
+                            )
+                        if not _runner_supports_sleep(self.runner):
+                            raise RuntimeError(
+                                f"runner {type(self.runner).__name__} does not support "
+                                "StepOpcode::Sleep"
+                            )
                         sleep_fn = getattr(self.runner, "sleep", None)
                         if callable(sleep_fn):
                             sleep_fn(level=level)
                         else:
-                            saver = getattr(self.runner, "memory_saver", None)
-                            if saver is None or not callable(getattr(saver, "sleep", None)):
-                                raise RuntimeError(
-                                    f"runner {type(self.runner).__name__} does not support "
-                                    "StepOpcode::Sleep"
-                                )
-                            saver.sleep(level=level)
+                            self.runner.memory_saver.sleep(level=level)
                         gpu_exec_us = max(1, (time.perf_counter_ns() - t_sleep0) // 1000)
                         self._complete_step(header.step_id, [], gpu_exec_us, watched_count)
                         continue
@@ -1020,17 +1041,20 @@ class RuntimeLoop:
                         self._prefill_runahead.drain()
                         t_wake0 = time.perf_counter_ns()
                         level = max(1, int(header.num_encoder_tokens))
+                        if level != 1:
+                            raise RuntimeError(
+                                f"unsupported StepOpcode::Wake level {level} (only level 1 is supported)"
+                            )
+                        if not _runner_supports_sleep(self.runner):
+                            raise RuntimeError(
+                                f"runner {type(self.runner).__name__} does not support "
+                                "StepOpcode::Wake"
+                            )
                         wake_fn = getattr(self.runner, "wake", None)
                         if callable(wake_fn):
                             wake_fn(level=level)
                         else:
-                            saver = getattr(self.runner, "memory_saver", None)
-                            if saver is None or not callable(getattr(saver, "wake", None)):
-                                raise RuntimeError(
-                                    f"runner {type(self.runner).__name__} does not support "
-                                    "StepOpcode::Wake"
-                                )
-                            saver.wake(level=level)
+                            self.runner.memory_saver.wake(level=level)
                         gpu_exec_us = max(1, (time.perf_counter_ns() - t_wake0) // 1000)
                         self._complete_step(header.step_id, [], gpu_exec_us, watched_count)
                         continue

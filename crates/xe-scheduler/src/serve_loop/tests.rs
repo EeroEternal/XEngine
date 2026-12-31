@@ -574,6 +574,60 @@ fn mock_drain_keeps_loop_alive_until_shutdown_and_tracks_stop_outcomes() {
 }
 
 #[test]
+fn sleep_then_wake_while_request_active_executes_in_strict_fifo_order() {
+    let script = MockScript {
+        tokens: vec![11, 12, 13, 14],
+        per_token_delay: Duration::from_millis(25),
+        ..MockScript::default()
+    };
+    let handle = spawn_mock(script);
+    let (done_tx, done_rx) = std::sync::mpsc::sync_channel(1);
+    let emitted = Arc::new(Mutex::new(Vec::new()));
+    let emitted_cb = Arc::clone(&emitted);
+    let _req_id = handle
+        .submit(SubmitRequest {
+            prompt_tokens: vec![1, 2],
+            cache_key_tokens: None,
+            multimodal: None,
+            max_new_tokens: 4,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            kv_pull_hint_tokens: 0,
+            sink: Arc::new(move |ev| match ev {
+                LoopEvent::Token { token, .. } => {
+                    emitted_cb.lock().expect("lock").push(token);
+                }
+                LoopEvent::Finished { .. } => {
+                    let _ = done_tx.send(true);
+                }
+                LoopEvent::Failed { .. } => {
+                    let _ = done_tx.send(false);
+                }
+            }),
+        })
+        .expect("submit active request");
+
+    let h_sleep = handle.clone();
+    let sleep_thread = std::thread::spawn(move || h_sleep.sleep(1));
+    std::thread::sleep(Duration::from_millis(10));
+    let h_wake = handle.clone();
+    let wake_thread = std::thread::spawn(move || h_wake.wake(1));
+
+    assert!(
+        done_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("active request completes before sleep")
+    );
+    assert_eq!(emitted.lock().expect("lock").as_slice(), &[11, 12, 13, 14]);
+    sleep_thread.join().expect("join sleep").expect("sleep ok");
+    wake_thread.join().expect("join wake").expect("wake ok");
+    assert_eq!(handle.state(), EngineState::Ready);
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
+
+#[test]
 fn apc_hybrid_cancellation_across_prefill_and_decode_leaks_zero_kv_or_checkpoint_slots() {
     let max_seqs = 6usize;
     let max_pages_per_seq = 16usize;
@@ -2951,6 +3005,7 @@ fn make_in_memory_engine_config(
             swa_kv_pages: 0,
             max_model_len: Some(256),
             disable_vision: true,
+            enable_sleep_mode: false,
             ep_placement_scope: "group".to_owned(),
             ep_active_extra_replicas: 0,
             shared_l2: xe_kv::SharedL2Config::default(),

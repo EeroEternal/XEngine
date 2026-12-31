@@ -897,6 +897,11 @@ impl ServingEngine {
     ///
     /// Callers must ensure all in-flight sequences have drained before invoking this method.
     pub fn execute_sleep(&mut self, level: u32) -> Result<()> {
+        if level != 1 {
+            return Err(EngineError::Protocol(format!(
+                "unsupported sleep level {level}: only level 1 (CPU-backed suspend/resume) is supported"
+            )));
+        }
         if let Some(tree) = self.prefix_tree.as_mut() {
             let pages_per_node = tree.pages_per_node();
             let victims = tree.evict_lru_victims(usize::MAX);
@@ -941,6 +946,11 @@ impl ServingEngine {
     /// Publish and await one [`StepOpcode::Wake`] control micro-step across all workers
     /// to rebind physical VMM pages at their reserved VAs and restore backed-up state.
     pub fn execute_wake(&mut self, level: u32) -> Result<()> {
+        if level != 1 {
+            return Err(EngineError::Protocol(format!(
+                "unsupported wake level {level}: only level 1 (CPU-backed suspend/resume) is supported"
+            )));
+        }
         self.step_cursor += 1;
         let wake_sid = self.step_cursor;
         {
