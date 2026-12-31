@@ -1,5 +1,6 @@
 use super::*;
 
+/// Split a thinking-mode completion according to `format` (`Qwen4` & `HyV4Flash` preserve exact whitespace).
 pub fn split_reasoning_content_for_format(
     format: ChatTemplateFormat,
     text: &str,
