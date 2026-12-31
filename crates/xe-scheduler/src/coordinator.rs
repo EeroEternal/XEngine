@@ -1958,6 +1958,14 @@ pub struct WorkerCoordinator {
     rendezvous_file: PathBuf,
 }
 
+#[cfg(test)]
+pub(crate) struct InMemoryTestWorker {
+    pub(crate) arena: SharedMemoryArena,
+    pub(crate) layout: ShmLayout,
+    pub(crate) plan_event: EventFd,
+    pub(crate) done_event: EventFd,
+}
+
 impl WorkerCoordinator {
     /// Create the ABI region, spawn ranks `0..world_size`, and inherit explicit eventfds.
     pub fn launch(config: EngineConfig) -> Result<Self> {
@@ -2027,6 +2035,49 @@ impl WorkerCoordinator {
             rendezvous_file: PathBuf::new(),
             config,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn for_in_memory_worker_test(
+        config: EngineConfig,
+    ) -> Result<(Self, InMemoryTestWorker)> {
+        let layout = ShmLayout::compute(config.geometry)?;
+        let mut arena = SharedMemoryArena::create(&config.shm_name, layout.total_bytes)?;
+        arena.initialize(&layout)?;
+        let worker_arena = SharedMemoryArena::open(&config.shm_name, layout.total_bytes, true)?;
+        arena.unlink_now()?;
+        let world_size = config.geometry.world_size as usize;
+        let plan_events = (0..world_size)
+            .map(|_| EventFd::new())
+            .collect::<xe_shm::Result<Vec<_>>>()?;
+        let done_events = (0..world_size)
+            .map(|_| EventFd::new())
+            .collect::<xe_shm::Result<Vec<_>>>()?;
+        for rank in 0..world_size {
+            let st = arena.worker_state(rank)?;
+            st.status_code.store(WORKER_STATUS_READY, Ordering::Release);
+            st.error_code.store(0, Ordering::Release);
+            st.ready_step_id.store(0, Ordering::Release);
+            st.heartbeat_ns.store(1, Ordering::Release);
+        }
+        let worker = InMemoryTestWorker {
+            arena: worker_arena,
+            layout: layout.clone(),
+            plan_event: plan_events[0].try_clone()?,
+            done_event: done_events[0].try_clone()?,
+        };
+        let coord = Self {
+            workers: WorkerProcesses::default(),
+            plan_events,
+            done_events,
+            pending_done_signals: vec![0; world_size],
+            last_published_step: 0,
+            arena,
+            layout,
+            rendezvous_file: PathBuf::new(),
+            config,
+        };
+        Ok((coord, worker))
     }
 
     #[cfg(test)]

@@ -3179,6 +3179,7 @@ class DeepSeekV41Sm120StepRunner:
         from xengine_worker.kv_dram_tier import (
             KV_TRANSFER_DIR_SLOT_D2H,
             KV_TRANSFER_DIR_SLOT_H2D,
+            aggregate_kv_transfer_receipts,
         )
 
         want_receipts = int(header.num_sample_rows) != 0 or any(
@@ -3194,7 +3195,7 @@ class DeepSeekV41Sm120StepRunner:
                 directions,
                 count,
                 slot_snapshot_pool=getattr(self, "slot_snapshot_pool", None),
-                admission_ids=plan.admission_ids(count),
+                admission_ids=plan.admission_ids()[:count],
             )
         else:
             self.dram_kv_tier.execute_transfers(hbm_ids, dram_ids, directions, count)
@@ -3217,6 +3218,21 @@ class DeepSeekV41Sm120StepRunner:
         self.end_events[0].synchronize()
         exec_us = max(1, int(self.start_events[0].elapsed_time(self.end_events[0]) * 1000.0))
         if receipts is not None:
+            reduce_group = getattr(self, "exchange_group", None)
+            reduce_dev = (
+                torch.device("cpu")
+                if reduce_group is not None
+                else getattr(self, "device", None)
+            )
+            if reduce_group is None:
+                reduce_group = getattr(self, "nccl_group", None)
+            receipts = aggregate_kv_transfer_receipts(
+                receipts,
+                world_size=int(getattr(self, "world_size", 1)),
+                group=reduce_group,
+                device=reduce_dev,
+                reduce_status_max=getattr(self, "_kv_transfer_receipt_reducer", None),
+            )
             out = [r.to_seq_result() for r in receipts] if self.is_result_rank else []
             return exec_us, out
         return exec_us

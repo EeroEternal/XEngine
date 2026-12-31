@@ -16,7 +16,7 @@ INT8 (`int8`, `~1.99x` PCIe + Host DRAM compression) codecs.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import logging
 from typing import TYPE_CHECKING, Any
@@ -77,6 +77,54 @@ class KvTransferOpReceipt:
             accepted_logprob_bits=0,
             accepted_tokens=[int(self.status), int(self.direction), int(self.dram_slot_id)],
         )
+
+
+def aggregate_kv_transfer_receipts(
+    receipts: Sequence[KvTransferOpReceipt],
+    *,
+    world_size: int = 1,
+    group: Any | None = None,
+    device: torch.device | None = None,
+    reduce_status_max: Callable[[list[int]], Sequence[int]] | None = None,
+) -> list[KvTransferOpReceipt]:
+    """Reduce per-op transfer receipt statuses across all worker ranks via MAX.
+
+    Because `KV_TRANSFER_STATUS_OK == 0` and all error codes are positive,
+    element-wise MAX guarantees the result rank reports `OK` for op `i` if and
+    only if every rank succeeded on op `i`. Fails closed when `world_size > 1`
+    and no collective reduction backend is available.
+    """
+    if not receipts or int(world_size) <= 1:
+        return list(receipts)
+    statuses = [int(r.status) for r in receipts]
+    if reduce_status_max is not None:
+        reduced = [int(v) for v in reduce_status_max(statuses)]
+    else:
+        import torch.distributed as dist
+
+        if not (dist.is_available() and dist.is_initialized()):
+            reduced = [max(s, KV_TRANSFER_STATUS_IO_ERROR) for s in statuses]
+        else:
+            reduce_dev = device if device is not None else torch.device("cpu")
+            buf = torch.tensor(statuses, dtype=torch.int32, device=reduce_dev)
+            if group is not None:
+                dist.all_reduce(buf, op=dist.ReduceOp.MAX, group=group)
+            else:
+                dist.all_reduce(buf, op=dist.ReduceOp.MAX)
+            reduced = [int(v) for v in buf.cpu().tolist()]
+    if len(reduced) != len(receipts):
+        raise ValueError(
+            f"aggregated receipt status length {len(reduced)} != expected {len(receipts)}"
+        )
+    return [
+        KvTransferOpReceipt(
+            op_index=r.op_index,
+            status=max(int(r.status), int(agg_status)),
+            direction=r.direction,
+            dram_slot_id=r.dram_slot_id,
+        )
+        for r, agg_status in zip(receipts, reduced, strict=True)
+    ]
 
 
 def _int8_row_dim(bytes_per_block: int) -> int:

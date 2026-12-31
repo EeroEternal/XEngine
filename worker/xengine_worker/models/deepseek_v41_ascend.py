@@ -9458,6 +9458,7 @@ class DeepSeekV41AscendStepRunner:
         from xengine_worker.kv_dram_tier import (
             KV_TRANSFER_DIR_SLOT_D2H,
             KV_TRANSFER_DIR_SLOT_H2D,
+            aggregate_kv_transfer_receipts,
         )
 
         raw_hbm_ids = plan.token_ids(count)
@@ -9500,7 +9501,7 @@ class DeepSeekV41AscendStepRunner:
                 directions,
                 count,
                 slot_snapshot_pool=getattr(self, "slot_snapshot_pool", None),
-                admission_ids=plan.admission_ids(count),
+                admission_ids=plan.admission_ids()[:count],
             )
         else:
             self.dram_kv_tier.execute_transfers(phys_ids, dram_ids, directions, count)
@@ -9516,6 +9517,13 @@ class DeepSeekV41AscendStepRunner:
         exec_us = max(1, int(self.start_events[0].elapsed_time(self.end_events[0]) * 1000.0))
         self._record_obs("kv_transfer", exec_us)
         if receipts is not None:
+            receipts = aggregate_kv_transfer_receipts(
+                receipts,
+                world_size=int(getattr(self, "world_size", 1)),
+                group=getattr(self, "hccl_group", None),
+                device=getattr(self, "device", None),
+                reduce_status_max=getattr(self, "_kv_transfer_receipt_reducer", None),
+            )
             out = [r.to_seq_result() for r in receipts] if self.is_result_rank else []
             return exec_us, out
         return exec_us

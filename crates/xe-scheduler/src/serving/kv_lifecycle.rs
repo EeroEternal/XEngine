@@ -316,6 +316,9 @@ impl ServingEngine {
         self.pages_per_prefix_node = pages_per_node;
         self.recurrent_pool = (num_recurrent_checkpoints > 0)
             .then(|| BlockPool::new(CacheGroupKind::RecurrentState, num_recurrent_checkpoints));
+        if num_recurrent_checkpoints > 0 {
+            self.snapshot_requires_slot_state = true;
+        }
         Ok(())
     }
 
@@ -357,10 +360,19 @@ impl ServingEngine {
             };
             let victim_pages = active[victim_idx].page_ids.len();
             let mut retracted = false;
-            if victim_pages > 0 && self.snapshot_dram_slots.len() >= victim_pages {
+            let slot_state_ready =
+                !self.snapshot_requires_slot_state || !self.snapshot_slot_state_slots.is_empty();
+            if victim_pages > 0
+                && self.snapshot_dram_slots.len() >= victim_pages
+                && slot_state_ready
+            {
                 let start = self.snapshot_dram_slots.len() - victim_pages;
                 let reserved_dram: Vec<i32> = self.snapshot_dram_slots.drain(start..).collect();
-                let reserved_state = self.snapshot_slot_state_slots.pop();
+                let reserved_state = if self.snapshot_requires_slot_state {
+                    self.snapshot_slot_state_slots.pop()
+                } else {
+                    None
+                };
                 match self.try_retract_active_to_snapshot(
                     victim_idx,
                     active,
@@ -416,6 +428,19 @@ impl ServingEngine {
             if self.kv_pool.available() < front.required_hbm_pages()
                 || self.slot_pool.available() == 0
             {
+                if active.is_empty() && front.required_hbm_pages() > self.kv_pool.capacity() {
+                    let snap = self.retracted_snapshots.pop_front().expect("checked front");
+                    let dram_slots = snap.dram_kv_slots.clone();
+                    let state_slot = snap.slot_state_dram_slot;
+                    self.snapshot_dram_slots.extend(dram_slots);
+                    if let Some(s) = state_slot {
+                        self.snapshot_slot_state_slots.push(s);
+                    }
+                    waiting.push_front(super::admission::fallback_retracted_snapshot_to_recompute(
+                        snap,
+                    ));
+                    continue;
+                }
                 break;
             }
             let snap = self.retracted_snapshots.pop_front().expect("checked front");
@@ -446,7 +471,8 @@ impl ServingEngine {
         slot_state_dram_slot: Option<i32>,
     ) -> Result<Option<super::admission::RetractedSequenceSnapshot>> {
         let victim = &active[victim_idx];
-        if victim.prefilled_tokens < victim.prompt_tokens.len()
+        if (self.snapshot_requires_slot_state && slot_state_dram_slot.is_none())
+            || victim.prefilled_tokens < victim.prompt_tokens.len()
             || victim.computed_prompt_tokens < victim.prompt_tokens.len()
             || dram_kv_slots.len() != victim.page_ids.len()
         {
@@ -510,6 +536,11 @@ impl ServingEngine {
         active: &mut Vec<ActiveSequence>,
         slot_to_active: &mut [usize],
     ) -> Result<std::result::Result<usize, PendingRequest>> {
+        if self.snapshot_requires_slot_state && snapshot.slot_state_dram_slot.is_none() {
+            return Ok(Err(
+                super::admission::fallback_retracted_snapshot_to_recompute(snapshot),
+            ));
+        }
         let geometry = self.coordinator.config().geometry;
         let page_block_tokens = geometry.page_block_tokens as usize;
         let max_pages_per_seq = geometry.max_pages_per_seq as usize;

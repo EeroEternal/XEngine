@@ -508,6 +508,7 @@ pub struct ServingEngine {
     retracted_snapshots: VecDeque<RetractedSequenceSnapshot>,
     snapshot_dram_slots: Vec<i32>,
     snapshot_slot_state_slots: Vec<i32>,
+    snapshot_requires_slot_state: bool,
     device_token_overlap: bool,
     pub(crate) pp_decode_pipeline: bool,
     speculative: SpeculativeConfig,
@@ -664,6 +665,7 @@ impl ServingEngine {
             retracted_snapshots: VecDeque::new(),
             snapshot_dram_slots: Vec::new(),
             snapshot_slot_state_slots: Vec::new(),
+            snapshot_requires_slot_state: false,
             device_token_overlap: false,
             pp_decode_pipeline: std::env::var("XENGINE_PIPELINE_PARALLEL_SIZE")
                 .ok()
@@ -753,12 +755,94 @@ impl ServingEngine {
             retracted_snapshots: VecDeque::new(),
             snapshot_dram_slots: Vec::new(),
             snapshot_slot_state_slots: Vec::new(),
+            snapshot_requires_slot_state: false,
             device_token_overlap: false,
             pp_decode_pipeline: false,
             speculative,
             poisoned: false,
             last_generation_schedule: GenerationScheduleStats::default(),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_for_in_memory_worker_test(
+        config: EngineConfig,
+    ) -> Result<(Self, crate::coordinator::InMemoryTestWorker)> {
+        let geometry = config.geometry;
+        validate_serving_max_seqs(geometry.max_seqs)?;
+        let speculative = config.speculative.clone();
+        let attention_dp_width = config.launch.attention_dp_width.clamp(1, 4);
+        let num_kv_pages = config.launch.num_kv_pages as usize;
+        let dummy_page = num_kv_pages as i32;
+        let (mut coordinator, worker) = WorkerCoordinator::for_in_memory_worker_test(config)?;
+        let pt_len = geometry.max_seqs as usize * geometry.max_pages_per_seq as usize;
+        let shadow_page_table = vec![dummy_page; pt_len];
+        for slot_step in [0u64, 1u64] {
+            coordinator
+                .plan_slot_mut(slot_step)?
+                .global_kv_page_table_mut()?
+                .fill(dummy_page);
+        }
+        let ledger = XeLedger::new(num_kv_pages, 2, false).map_err(ledger_err)?;
+        let engine = Self {
+            coordinator,
+            slot_pool: SlotPool::new(geometry.max_seqs),
+            slot_mm_dirty: vec![false; geometry.max_seqs as usize],
+            kv_pool: BlockPool::new(CacheGroupKind::GlobalAndIndex, num_kv_pages),
+            ledger,
+            inflight_step_fences: [None, None],
+            inflight_shared_readers: [Vec::new(), Vec::new()],
+            seen_prefix_leaves_scratch: Vec::with_capacity(geometry.max_seqs as usize),
+            prefix_tree: None,
+            dram_cache: None,
+            shared_l2: None,
+            shared_l2_stats: SharedL2Stats::default(),
+            shared_l2_hash_seed: String::new(),
+            shared_l2_published: HashSet::new(),
+            shared_l2_published_order: VecDeque::new(),
+            shared_l2_probed_reqs: HashSet::new(),
+            shared_l2_pull_hints: HashMap::new(),
+            prefix_event_sink: None,
+            retention_table: None,
+            recurrent_pool: None,
+            pages_per_prefix_node: 1,
+            prefix_cache_queries_tokens: 0,
+            prefix_cache_hits_tokens: 0,
+            prefix_cache_evictions_pages: 0,
+            shadow_page_table,
+            dirty_pt_slots: EMPTY_DIRTY_PT_SLOTS,
+            decode_scratch: DecodeScratch::new(geometry.max_seqs as usize),
+            decode_mask_scratch: Vec::new(),
+            step_cursor: 0,
+            worker_numa_nodes: vec![-1; geometry.world_size as usize],
+            max_mixed_step_tokens: None,
+            spec_mixed_prefill: false,
+            max_prefill_coalesce_wait_ms: 0,
+            idle_burst_gap: Duration::ZERO,
+            idle_first_gap: Duration::ZERO,
+            adaptive_idle_bursts: false,
+            prefill_chunk_align: 1,
+            sampling_prefill_limit: None,
+            attention_dp_width,
+            prefill_policy: PrefillSchedulingPolicy::default(),
+            optimistic_kv_admission: true,
+            admission_headroom: AdmissionHeadroom::new(
+                1,
+                (geometry.max_pages_per_seq as usize).min(16),
+                8,
+            ),
+            retracted_snapshots: VecDeque::new(),
+            snapshot_dram_slots: Vec::new(),
+            snapshot_slot_state_slots: Vec::new(),
+            snapshot_requires_slot_state: false,
+            device_token_overlap: false,
+            pp_decode_pipeline: false,
+            speculative,
+            poisoned: false,
+            last_generation_schedule: GenerationScheduleStats::default(),
+            init_wall_us: 0,
+        };
+        Ok((engine, worker))
     }
 
     pub fn optimistic_kv_admission(&self) -> bool {
@@ -778,8 +862,10 @@ impl ServingEngine {
     }
 
     /// Enable opt-in host-DRAM snapshot preemption with explicit free DRAM page slot IDs and
-    /// optional slot-state snapshot slot IDs. Rejects negative or duplicate slot IDs and
-    /// requires Host DRAM KV tier to be enabled when DRAM slots are configured.
+    /// optional slot-state snapshot slot IDs. Rejects negative or duplicate slot IDs, requires
+    /// Host DRAM KV tier to be enabled when DRAM slots are configured, and requires non-empty
+    /// `slot_state_slots` when recurrent slot state is enabled so pool exhaustion can never
+    /// silently degrade to KV-only snapshots.
     pub fn enable_snapshot_preemption(
         &mut self,
         dram_kv_slots: Vec<i32>,
@@ -788,6 +874,13 @@ impl ServingEngine {
         if !dram_kv_slots.is_empty() && self.dram_cache.is_none() {
             return Err(EngineError::Protocol(
                 "enable_snapshot_preemption requires Host DRAM KV cache to be enabled first"
+                    .to_owned(),
+            ));
+        }
+        if self.recurrent_pool.is_some() && !dram_kv_slots.is_empty() && slot_state_slots.is_empty()
+        {
+            return Err(EngineError::Protocol(
+                "recurrent-state model requires non-empty slot_state_slots for snapshot preemption"
                     .to_owned(),
             ));
         }
@@ -807,6 +900,8 @@ impl ServingEngine {
                 )));
             }
         }
+        self.snapshot_requires_slot_state =
+            !slot_state_slots.is_empty() || self.recurrent_pool.is_some();
         self.snapshot_dram_slots = dram_kv_slots;
         self.snapshot_slot_state_slots = slot_state_slots;
         Ok(())
@@ -814,6 +909,69 @@ impl ServingEngine {
 
     pub fn retracted_snapshot_count(&self) -> usize {
         self.retracted_snapshots.len()
+    }
+
+    pub(crate) fn retracted_snapshot_request_ids(&self) -> Vec<u64> {
+        self.retracted_snapshots
+            .iter()
+            .map(|snap| snap.request_id as u64)
+            .collect()
+    }
+
+    pub(crate) fn cancel_retracted_snapshots(
+        &mut self,
+        cancelled: &HashSet<u64>,
+        completed_stops: &HashSet<u64>,
+    ) -> Vec<(u64, bool, usize)> {
+        if self.retracted_snapshots.is_empty()
+            || (cancelled.is_empty() && completed_stops.is_empty())
+        {
+            return Vec::new();
+        }
+        let mut removed = Vec::new();
+        let mut idx = 0;
+        while idx < self.retracted_snapshots.len() {
+            let id = self.retracted_snapshots[idx].request_id as u64;
+            let is_stop = completed_stops.contains(&id);
+            let is_cancel = cancelled.contains(&id);
+            if is_stop || is_cancel {
+                if let Some(snap) = self.retracted_snapshots.remove(idx) {
+                    self.snapshot_dram_slots.extend(snap.dram_kv_slots);
+                    if let Some(state_slot) = snap.slot_state_dram_slot {
+                        self.snapshot_slot_state_slots.push(state_slot);
+                    }
+                    removed.push((id, is_stop, snap.cached_prefix_tokens));
+                }
+            } else {
+                idx += 1;
+            }
+        }
+        removed
+    }
+
+    pub(crate) fn clear_retracted_snapshots(&mut self) {
+        while let Some(snap) = self.retracted_snapshots.pop_front() {
+            self.snapshot_dram_slots.extend(snap.dram_kv_slots);
+            if let Some(state_slot) = snap.slot_state_dram_slot {
+                self.snapshot_slot_state_slots.push(state_slot);
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(in crate::serving) fn push_retracted_snapshot_for_test(
+        &mut self,
+        snap: RetractedSequenceSnapshot,
+    ) {
+        self.retracted_snapshots.push_back(snap);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn snapshot_pool_counts(&self) -> (usize, usize) {
+        (
+            self.snapshot_dram_slots.len(),
+            self.snapshot_slot_state_slots.len(),
+        )
     }
 
     /// Acquire a double-buffer `(slot, generation)` fence in [`XeLedger`], bind all active
