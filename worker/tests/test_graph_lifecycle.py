@@ -507,3 +507,106 @@ def test_graph_guard_hot_reload_blocks_replaced_runner_tensor(monkeypatch):
     assert not result["ok"]
     assert result["dirty"]
     assert "XEngine-Graph-01" in result["error"]
+
+
+def test_ascend_generation_detection_and_capture_fallback_rollback() -> None:
+    import numpy as np
+
+    from xengine_worker.graph_lifecycle import (
+        ASCEND_CAPTURE_FALLBACK_MODES,
+        capture_with_fallback_and_rollback,
+        default_ascend_capture_modes,
+        detect_ascend_generation,
+    )
+
+    assert detect_ascend_generation("Ascend950PR") == "A5"
+    assert detect_ascend_generation("Ascend950DT") == "A5"
+    assert detect_ascend_generation("Ascend910_9392") == "A3"
+    assert detect_ascend_generation("Ascend910B4") == "A2"
+    assert detect_ascend_generation("other") == "unknown"
+    assert default_ascend_capture_modes("A5") == ASCEND_CAPTURE_FALLBACK_MODES
+    assert default_ascend_capture_modes("unknown") == ("static-eager",)
+
+    # Simulate live static KV buffer mutated during failed npu-graph attempt and successful npugraph-ex.
+    live_kv = np.array([10, 20, 30, 40], dtype=np.int32)
+    cleanups: list[int] = []
+
+    def _attempt(mode: str) -> str:
+        live_kv[:] = -999
+        if mode == "npu-graph":
+            raise RuntimeError("EE1017 sub-stream capture failure")
+        return f"captured:{mode}"
+
+    res = capture_with_fallback_and_rollback(
+        default_ascend_capture_modes("A5"),
+        _attempt,
+        snapshot_buffers=(live_kv,),
+        cleanup_fn=lambda: cleanups.append(1),
+    )
+    assert res.selected_mode == "npugraph-ex"
+    assert res.artifact == "captured:npugraph-ex"
+    assert len(res.attempts) == 2
+    assert not res.attempts[0].succeeded and "EE1017" in res.attempts[0].error
+    assert res.attempts[1].succeeded
+    assert len(cleanups) == 1
+    assert np.array_equal(live_kv, np.array([10, 20, 30, 40], dtype=np.int32))
+
+    # All modes fail -> buffer still restored bit-for-bit and RuntimeError lists every attempt.
+    def _always_fail(mode: str) -> str:
+        live_kv[:] = 777
+        raise RuntimeError(f"boom:{mode}")
+
+    with pytest.raises(RuntimeError, match="npu-graph: boom:npu-graph.*static-eager: boom:static-eager"):
+        capture_with_fallback_and_rollback(
+            ("npu-graph", "static-eager"),
+            _always_fail,
+            snapshot_buffers=(live_kv,),
+        )
+    assert np.array_equal(live_kv, np.array([10, 20, 30, 40], dtype=np.int32))
+
+    # Cleanup failure MUST abort fallback immediately (never advance to next mode) while restoring buffers.
+    visited_modes: list[str] = []
+
+    def _fail_first_mode(mode: str) -> str:
+        visited_modes.append(mode)
+        live_kv[:] = -555
+        raise RuntimeError("capture failed")
+
+    def _broken_cleanup() -> None:
+        raise RuntimeError("cleanup poisoned context")
+
+    with pytest.raises(RuntimeError, match="cleanup poisoned context"):
+        capture_with_fallback_and_rollback(
+            ("npu-graph", "static-eager"),
+            _fail_first_mode,
+            snapshot_buffers=(live_kv,),
+            cleanup_fn=_broken_cleanup,
+        )
+    assert visited_modes == ["npu-graph"]
+    assert np.array_equal(live_kv, np.array([10, 20, 30, 40], dtype=np.int32))
+
+    # Restore failure on buffer 0 MUST still restore buffer 1 and raise a combined RuntimeError.
+    class _BrokenRestoreBuf:
+        def __init__(self, val: int) -> None:
+            self.val = val
+
+        def copy(self) -> int:
+            return self.val
+
+        def copy_(self, _saved: int) -> None:
+            raise RuntimeError("restore boom on buf0")
+
+    bad_buf = _BrokenRestoreBuf(1)
+    good_buf = np.array([7, 8, 9], dtype=np.int32)
+
+    def _mutate_both(mode: str) -> str:
+        good_buf[:] = -1
+        return f"ok:{mode}"
+
+    with pytest.raises(RuntimeError, match="buffer\\[0\\]: restore boom on buf0"):
+        capture_with_fallback_and_rollback(
+            ("npu-graph",),
+            _mutate_both,
+            snapshot_buffers=(bad_buf, good_buf),
+        )
+    assert np.array_equal(good_buf, np.array([7, 8, 9], dtype=np.int32))

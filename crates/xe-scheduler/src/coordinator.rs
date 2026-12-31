@@ -1500,6 +1500,7 @@ pub struct WorkerLaunchConfig {
     pub swa_kv_pages: usize,
     pub max_model_len: Option<usize>,
     pub disable_vision: bool,
+    pub enable_sleep_mode: bool,
     /// Expert-parallel placement scope (`group` or `node` for zero-migration P/D switching).
     pub ep_placement_scope: String,
     /// Active redundant expert replicas per node-scoped EP rank (`0` = base shard only).
@@ -2312,6 +2313,11 @@ fn spawn_workers(
             command.env("XENGINE_DISABLE_VISION", "1");
         } else {
             command.env_remove("XENGINE_DISABLE_VISION");
+        }
+        if config.launch.enable_sleep_mode {
+            command.env("XENGINE_ENABLE_SLEEP_MODE", "1");
+        } else {
+            command.env_remove("XENGINE_ENABLE_SLEEP_MODE");
         }
         if !config.launch.ep_placement_scope.is_empty() {
             command.env(
