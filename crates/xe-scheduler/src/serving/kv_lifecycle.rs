@@ -416,7 +416,8 @@ impl ServingEngine {
     }
 
     /// Attempt to restore any retracted host snapshots whose HBM pages and request slot now fit,
-    /// falling back to recompute (`waiting.push_front`) if any per-op receipt fails.
+    /// reclaiming evictable APC pages when needed and falling back deterministically to recompute
+    /// (`waiting.push_front`) if no active sequence can free additional pages or if any receipt fails.
     pub(super) fn restore_ready_retracted_snapshots(
         &mut self,
         active: &mut Vec<ActiveSequence>,
@@ -425,10 +426,32 @@ impl ServingEngine {
     ) -> Result<usize> {
         let mut restored = 0usize;
         while let Some(front) = self.retracted_snapshots.front() {
-            if self.kv_pool.available() < front.required_hbm_pages()
-                || self.slot_pool.available() == 0
+            if self.slot_pool.available() == 0 {
+                break;
+            }
+            let needed_pages = front.required_hbm_pages();
+            if self.kv_pool.available() < needed_pages
+                && self.reclaimable_kv_pages() >= needed_pages
             {
-                if active.is_empty() && front.required_hbm_pages() > self.kv_pool.capacity() {
+                self.prepare_hbm_for_pages(needed_pages)?;
+                if self.kv_pool.available() < needed_pages
+                    && let Some(tree) = self.prefix_tree.as_mut()
+                {
+                    let shortfall = needed_pages - self.kv_pool.available();
+                    let nodes_needed = shortfall.div_ceil(tree.pages_per_node());
+                    let victims = tree.evict_lru_victims(nodes_needed);
+                    let pages_per_node = tree.pages_per_node();
+                    for victim in &victims {
+                        for &pid in victim.lease.ids() {
+                            self.ledger.release_shared_ref(pid).map_err(ledger_err)?;
+                        }
+                    }
+                    self.prefix_cache_evictions_pages += (victims.len() * pages_per_node) as u64;
+                    drop(victims);
+                }
+            }
+            if self.kv_pool.available() < needed_pages {
+                if active.is_empty() {
                     let snap = self.retracted_snapshots.pop_front().expect("checked front");
                     let dram_slots = snap.dram_kv_slots.clone();
                     let state_slot = snap.slot_state_dram_slot;
@@ -620,6 +643,14 @@ impl ServingEngine {
     /// Enable the Exclusive Host DRAM KV tier with Victim Chain demotion and a reserved
     /// HBM Loading Area (Issue #40 Proposals 1 & 2).
     pub fn enable_dram_kv_cache(&mut self, config: DramTierConfig) -> Result<()> {
+        if !self.retracted_snapshots.is_empty() {
+            return Err(EngineError::Protocol(
+                "cannot reconfigure Host DRAM KV cache while retracted snapshots are active"
+                    .to_owned(),
+            ));
+        }
+        self.snapshot_dram_slots.clear();
+        self.snapshot_slot_state_slots.clear();
         if !config.is_enabled() {
             self.dram_cache = None;
             return Ok(());

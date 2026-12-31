@@ -861,16 +861,22 @@ impl ServingEngine {
         self.admission_headroom.record_completion();
     }
 
-    /// Enable opt-in host-DRAM snapshot preemption with explicit free DRAM page slot IDs and
-    /// optional slot-state snapshot slot IDs. Rejects negative or duplicate slot IDs, requires
-    /// Host DRAM KV tier to be enabled when DRAM slots are configured, and requires non-empty
-    /// `slot_state_slots` when recurrent slot state is enabled so pool exhaustion can never
-    /// silently degrade to KV-only snapshots.
+    /// Enable opt-in host-DRAM snapshot preemption with explicit free DRAM page slot IDs
+    /// exclusively reserved out of `DramPrefixCache`'s allocator, plus optional slot-state
+    /// snapshot slot IDs. Rejects reconfiguration while active retracted snapshots exist,
+    /// rejects negative/out-of-range/duplicate/APC-occupied DRAM slots, and requires
+    /// non-empty `slot_state_slots` when recurrent slot state is enabled.
     pub fn enable_snapshot_preemption(
         &mut self,
         dram_kv_slots: Vec<i32>,
         slot_state_slots: Vec<i32>,
     ) -> Result<()> {
+        if !self.retracted_snapshots.is_empty() {
+            return Err(EngineError::Protocol(
+                "cannot reconfigure snapshot preemption while retracted snapshots are active"
+                    .to_owned(),
+            ));
+        }
         if !dram_kv_slots.is_empty() && self.dram_cache.is_none() {
             return Err(EngineError::Protocol(
                 "enable_snapshot_preemption requires Host DRAM KV cache to be enabled first"
@@ -884,20 +890,25 @@ impl ServingEngine {
                     .to_owned(),
             ));
         }
-        let mut seen_dram = HashSet::with_capacity(dram_kv_slots.len());
-        for &slot in &dram_kv_slots {
-            if slot < 0 || !seen_dram.insert(slot) {
-                return Err(EngineError::Protocol(format!(
-                    "invalid or duplicate snapshot dram_kv_slot {slot}"
-                )));
-            }
-        }
         let mut seen_state = HashSet::with_capacity(slot_state_slots.len());
         for &slot in &slot_state_slots {
             if slot < 0 || !seen_state.insert(slot) {
                 return Err(EngineError::Protocol(format!(
                     "invalid or duplicate snapshot slot_state_slot {slot}"
                 )));
+            }
+        }
+        if let Some(dram) = self.dram_cache.as_mut() {
+            dram.replace_exclusive_slots(&self.snapshot_dram_slots, &dram_kv_slots)
+                .map_err(|err| EngineError::Protocol(err.to_string()))?;
+        } else {
+            let mut seen_dram = HashSet::with_capacity(dram_kv_slots.len());
+            for &slot in &dram_kv_slots {
+                if slot < 0 || !seen_dram.insert(slot) {
+                    return Err(EngineError::Protocol(format!(
+                        "invalid or duplicate snapshot dram_kv_slot {slot}"
+                    )));
+                }
             }
         }
         self.snapshot_requires_slot_state =
@@ -964,6 +975,22 @@ impl ServingEngine {
         snap: RetractedSequenceSnapshot,
     ) {
         self.retracted_snapshots.push_back(snap);
+    }
+
+    #[cfg(test)]
+    pub(in crate::serving) fn pop_snapshot_slots_for_test(
+        &mut self,
+        num_dram: usize,
+        with_state: bool,
+    ) -> (Vec<i32>, Option<i32>) {
+        let start = self.snapshot_dram_slots.len().saturating_sub(num_dram);
+        let dram = self.snapshot_dram_slots.drain(start..).collect();
+        let state = if with_state {
+            self.snapshot_slot_state_slots.pop()
+        } else {
+            None
+        };
+        (dram, state)
     }
 
     #[cfg(test)]
