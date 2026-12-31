@@ -143,6 +143,16 @@ class SlotPenaltyState:
             max_history, dtype=torch.int32, device=device
         ).unsqueeze(0)
 
+        self.slot_admission_ids = torch.zeros(max_seqs, dtype=torch.int64, device=device)
+
+    def slot_state_tensors(self) -> dict[str, torch.Tensor]:
+        return {
+            "slot_tokens": self.slot_tokens,
+            "slot_counts": self.slot_counts,
+            "slot_write_pos": self.slot_write_pos,
+            "slot_admission_ids": self.slot_admission_ids,
+        }
+
     def reset_and_apply_penalties(
         self,
         logits_f32: torch.Tensor,
@@ -151,9 +161,14 @@ class SlotPenaltyState:
         reset_mask: torch.Tensor,
         presence_penalties: torch.Tensor,
         frequency_penalties: torch.Tensor,
+        admission_ids: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Reset new-sequence slots and apply OpenAI presence/frequency penalties in float32."""
         num_rows, vocab_dim = logits_f32.shape
+        if admission_ids is not None:
+            previous = self.slot_admission_ids.index_select(0, slots)
+            reset_mask = (reset_mask != 0) | (previous != admission_ids) | (admission_ids <= 0)
+            self.slot_admission_ids.index_copy_(0, slots, admission_ids)
         keep = (reset_mask == 0).to(torch.int32)
         cur_counts = self.slot_counts.index_select(0, slots) * keep
         cur_write = self.slot_write_pos.index_select(0, slots) * keep

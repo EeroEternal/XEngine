@@ -1465,7 +1465,9 @@ def test_penalty_slot_state_round_trip_after_wrap() -> None:
         name for name, value in vars(state).items()
         if isinstance(value, torch.Tensor) and state.max_seqs in value.shape
     }
-    assert fields == {"slot_tokens", "slot_counts", "slot_write_pos"}, (
+    assert fields == set(state.slot_state_tensors()) == {
+        "slot_tokens", "slot_counts", "slot_write_pos", "slot_admission_ids",
+    }, (
         "[XEngine-SLOT-01] Unclassified penalty state "
         "| migrating a partial slot changes token penalties "
         "| Fix: include every per-slot tensor in the round-trip contract."
