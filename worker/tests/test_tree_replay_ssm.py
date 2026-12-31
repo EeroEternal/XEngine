@@ -139,3 +139,77 @@ def test_compact_and_replay_ssm_matches_sequential_decode_and_rolls_back(device_
     assert torch.allclose(cell_tree.conv_state, cell_ref.conv_state, atol=1e-6, rtol=1e-6)
     assert torch.allclose(cell_tree.ssm_state, cell_ref.ssm_state, atol=1e-6, rtol=1e-6)
     assert torch.equal(cell_tree.slot_admission_ids, cell_ref.slot_admission_ids)
+
+
+@pytest.mark.parametrize("device_name", ["cpu", "cuda"])
+def test_compact_tree_rejects_oob_active_paths_and_zeroes_nonfinite_padding(
+    device_name: str,
+) -> None:
+    if torch is None:
+        pytest.skip("requires torch")
+    if device_name == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+
+    from xengine_worker.tree_replay_ssm import (
+        GenericGatedDeltaReplayCell,
+        TreeReplaySSMVerifier,
+        compact_accepted_tree_rows,
+    )
+
+    device = torch.device(device_name)
+
+    # 1) Non-finite values (NaN, +Inf, -Inf) in rejected/padded tree nodes MUST become exact finite 0.0.
+    tree_vals = torch.ones((2, 4, 3), device=device, dtype=torch.float32)
+    tree_vals[0, 2, :] = float("nan")
+    tree_vals[0, 3, :] = float("inf")
+    tree_vals[1, 1, :] = float("-inf")
+    paths = torch.tensor([[0, 2, 3], [0, 1, 0]], dtype=torch.int64, device=device)
+    lens = torch.tensor([1, 0], dtype=torch.int64, device=device)
+    compacted, valid_mask = compact_accepted_tree_rows(
+        tree_vals, paths, lens, validate_bounds=True
+    )
+    assert torch.isfinite(compacted).all()
+    assert torch.equal(compacted[0, 1:], torch.zeros((2, 3), device=device))
+    assert torch.equal(compacted[1], torch.zeros((3, 3), device=device))
+    assert valid_mask.tolist() == [[True, False, False], [False, False, False]]
+
+    # 2) Out-of-bounds index in active prefix or out-of-bounds accepted_lens MUST raise ValueError
+    #    BEFORE mutating live SSM slot state.
+    cell = GenericGatedDeltaReplayCell(max_seqs=4, num_heads=2, head_dim=4, device=device)
+    slots = torch.tensor([0, 1], dtype=torch.int64, device=device)
+    admissions = torch.tensor([11, 12], dtype=torch.int64, device=device)
+    cell.slot_admission_ids.index_copy_(0, slots, admissions)
+    cell.ssm_state.fill_(3.25)
+    verifier = TreeReplaySSMVerifier(cell)
+    ckpt = verifier.checkpoint_slots(slots, admissions)
+
+    # Mutate live state to a sentinel value; failed compact_and_replay must NOT overwrite it.
+    cell.ssm_state.fill_(7.5)
+    sentinel_before = cell.ssm_state.clone()
+    tree_in = torch.zeros((2, 4, 2, 5), device=device)
+
+    oob_paths = torch.tensor([[0, 99, 0], [0, 0, 0]], dtype=torch.int64, device=device)
+    with pytest.raises(ValueError, match="out-of-range node index"):
+        verifier.compact_and_replay(
+            checkpoint=ckpt,
+            tree_inputs=tree_in,
+            accepted_paths=oob_paths,
+            accepted_lens=torch.tensor([2, 1], dtype=torch.int64, device=device),
+            slots=slots,
+            admissions=admissions,
+            validate_bounds=True,
+        )
+    assert torch.equal(cell.ssm_state, sentinel_before)
+
+    oob_lens = torch.tensor([5, 1], dtype=torch.int64, device=device)
+    with pytest.raises(ValueError, match="out-of-range length"):
+        verifier.compact_and_replay(
+            checkpoint=ckpt,
+            tree_inputs=tree_in,
+            accepted_paths=torch.zeros((2, 3), dtype=torch.int64, device=device),
+            accepted_lens=oob_lens,
+            slots=slots,
+            admissions=admissions,
+            validate_bounds=True,
+        )
+    assert torch.equal(cell.ssm_state, sentinel_before)
