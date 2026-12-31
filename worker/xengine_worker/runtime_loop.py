@@ -41,7 +41,11 @@ os.environ.setdefault("OMP_NUM_THREADS", "1")
 os.environ.setdefault("MKL_NUM_THREADS", "1")
 os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
 
-from xengine_worker.compile_monitor import CompileMonitor
+from xengine_worker.compile_monitor import (
+    CompileMonitor,
+    CompileMonitorSnapshot,
+    format_shutdown_report,
+)
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.hot_reload import HotReloadManager
 from xengine_worker.numa_pin import (
@@ -865,6 +869,7 @@ class RuntimeLoop:
                 prev_triton_recomps: dict[str, int] = {}
                 # A step launched under STEP_FLAG_NEXT_PREPUBLISHED and not yet completed.
                 pending: tuple[int, object] | None = None
+                final_snapshot: CompileMonitorSnapshot | None = None
                 while True:
                     self._wait_for_plan_signal(poller)
                     plan = self.bridge.plan(self.current_step + 1)
@@ -890,7 +895,7 @@ class RuntimeLoop:
                                 f"{pending[0]} was still pending"
                             )
                         self._prefill_runahead.drain()
-                        recompiled_count = compile_monitor.snapshot().total_recompilations
+                        final_snapshot = compile_monitor.snapshot()
                         manifest = getattr(self, "_warmup_manifest", None)
                         if manifest is not None:
                             final_deltas = self._collect_triton_recomp_deltas(
@@ -919,8 +924,8 @@ class RuntimeLoop:
                         self._write_state(
                             status=WORKER_STATUS_READY,
                             error_code=0,
-                            triton_recompilations=recompiled_count,
-                            watched_kernels=watched_count,
+                            triton_recompilations=final_snapshot.triton_recompilations,
+                            watched_kernels=final_snapshot.watched_count,
                         )
                         os.eventfd_write(self.args.done_fd, 1)
                         break
@@ -1121,31 +1126,17 @@ class RuntimeLoop:
                         pending = (header.step_id, launched)
                         continue
                     self._finish_pending((header.step_id, launched), watched_count)
-                recompiled = [
-                    f"{name}={spy.call_count}" for name, spy in spies if spy.call_count != 0
-                ]
-                recompiled_total = sum(spy.call_count for _, spy in spies)
-                for name, krn, base_len in cache_baselines:
-                    delta = max(
-                        0,
-                        sum(len(dc[0]) for dc in krn.device_caches.values()) - base_len,
-                    )
-                    if delta != 0:
-                        recompiled.append(f"{name}={delta}")
-                        recompiled_total += delta
-                if self.args.rank == 0:
-                    print(
-                        f"TRITON_RECOMPILATIONS={recompiled_total} WATCHED_KERNELS={watched_count}",
-                        flush=True,
-                    )
-                if recompiled:
-                    print(
-                        f"rank {self.args.rank}: runtime step triggered unexpected Triton JIT "
-                        f"recompilation: {', '.join(recompiled)}",
-                        flush=True,
-                    )
-                    return 1
-                return 0
+                if final_snapshot is None:
+                    final_snapshot = compile_monitor.snapshot()
+                summary_line, error_line, exit_code = format_shutdown_report(
+                    final_snapshot,
+                    rank=self.args.rank,
+                )
+                if summary_line is not None:
+                    print(summary_line, flush=True)
+                if error_line is not None:
+                    print(error_line, flush=True)
+                return exit_code
         finally:
             if was_gc_enabled:
                 gc.enable()

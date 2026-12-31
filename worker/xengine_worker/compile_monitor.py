@@ -48,6 +48,7 @@ class CompileMonitorSnapshot:
     scalar_bloat_kernels: tuple[str, ...]
     events: tuple[CompileEvent, ...]
     dropped_events: int = 0
+    triton_details: tuple[tuple[str, int], ...] = ()
 
     @property
     def watched_count(self) -> int:
@@ -56,6 +57,47 @@ class CompileMonitorSnapshot:
     @property
     def total_recompilations(self) -> int:
         return self.triton_recompilations + self.cute_recompilations + self.direct_cute_jit_calls
+
+    @property
+    def has_violations(self) -> bool:
+        return self.total_recompilations > 0 or bool(self.scalar_bloat_kernels)
+
+
+def format_shutdown_report(
+    snapshot: CompileMonitorSnapshot,
+    *,
+    rank: int,
+) -> tuple[str | None, str | None, int]:
+    """Build rank-0 summary line, violation diagnostic line, and worker exit code."""
+    summary_line: str | None = None
+    if rank == 0:
+        summary_line = (
+            f"TRITON_RECOMPILATIONS={snapshot.triton_recompilations} "
+            f"WATCHED_KERNELS={snapshot.watched_count} "
+            f"CUTE_RECOMPILATIONS={snapshot.cute_recompilations} "
+            f"DIRECT_CUTE_JIT_CALLS={snapshot.direct_cute_jit_calls} "
+            f"SCALAR_BLOAT_KERNELS={len(snapshot.scalar_bloat_kernels)}"
+        )
+
+    violations: list[str] = [
+        f"{name}={count}" for name, count in snapshot.triton_details if count > 0
+    ]
+    if snapshot.cute_recompilations > 0:
+        violations.append(f"cute_compile={snapshot.cute_recompilations}")
+    if snapshot.direct_cute_jit_calls > 0:
+        violations.append(f"direct_cute_jit={snapshot.direct_cute_jit_calls}")
+    if snapshot.scalar_bloat_kernels:
+        violations.append(f"scalar_bloat={','.join(snapshot.scalar_bloat_kernels)}")
+
+    if snapshot.has_violations:
+        if not violations:
+            violations.append(f"total={snapshot.total_recompilations}")
+        error_line = (
+            f"rank {rank}: runtime step triggered unexpected JIT "
+            f"recompilation/specialization: {', '.join(violations)}"
+        )
+        return summary_line, error_line, 1
+    return summary_line, None, 0
 
 
 class _LightweightCallCounter:
@@ -242,27 +284,40 @@ class CompileMonitor:
                 )
             )
 
+    def _collect_triton_details(self) -> tuple[tuple[str, int], ...]:
+        details: list[tuple[str, int]] = []
+        for name, spy in self.triton_spies:
+            if spy.call_count != 0:
+                details.append((name, int(spy.call_count)))
+        for name, krn, base_len in self.triton_cache_baselines:
+            delta = max(
+                0,
+                sum(len(dc[0]) for dc in krn.device_caches.values()) - base_len,
+            )
+            if delta != 0:
+                details.append((name, int(delta)))
+        return tuple(details)
+
     def triton_recompilations(self) -> int:
-        return sum(spy.call_count for _, spy in self.triton_spies) + sum(
-            max(0, sum(len(dc[0]) for dc in krn.device_caches.values()) - base_len)
-            for _, krn, base_len in self.triton_cache_baselines
-        )
+        return sum(count for _, count in self._collect_triton_details())
 
     def snapshot(self) -> CompileMonitorSnapshot:
+        triton_details = self._collect_triton_details()
         return CompileMonitorSnapshot(
             watched_triton_kernels=len(self.triton_spies) + len(self.triton_cache_baselines),
             watched_cute_kernels=self._watched_cute_count,
-            triton_recompilations=self.triton_recompilations(),
+            triton_recompilations=sum(count for _, count in triton_details),
             cute_recompilations=self._cute_compile_calls,
             direct_cute_jit_calls=self._direct_cute_jit_calls,
             scalar_bloat_kernels=tuple(sorted(self._scalar_bloat_kernels)),
             events=tuple(self._events),
             dropped_events=self._dropped_events,
+            triton_details=triton_details,
         )
 
     def assert_zero_serving_recompilations(self) -> None:
         snap = self.snapshot()
-        if snap.total_recompilations > 0 or snap.scalar_bloat_kernels:
+        if snap.has_violations:
             raise AssertionError(
                 f"unexpected serving JIT recompilations: triton={snap.triton_recompilations}, "
                 f"cute_compile={snap.cute_recompilations}, "
