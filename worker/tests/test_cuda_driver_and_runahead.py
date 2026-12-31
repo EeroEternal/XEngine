@@ -450,6 +450,8 @@ def test_cuda_driver_guard_vmm_fixed_va_alloc_access_and_idempotent_free() -> No
     assert h.granularity_bytes == 2 * 1024 * 1024
     assert h.peer_device_ids == (1, 2, 3)
 
+    with pytest.raises(ValueError, match="private"):
+        guard.vmm_suspend(h)
     guard.vmm_free(h)
     guard.vmm_free(h)  # idempotent
     assert [name for name, _ in vmm_calls] == [
@@ -462,3 +464,77 @@ def test_cuda_driver_guard_vmm_fixed_va_alloc_access_and_idempotent_free() -> No
         "cuMemAddressFree",
         "cuMemRelease",
     ]
+
+    vmm_calls.clear()
+    private = guard.vmm_alloc_and_map_fixed_va(device_id=0, size_bytes=4096)
+    guard.vmm_suspend(private)
+    guard.vmm_suspend(private)
+    guard._cu_mem_set_access = _FakeFunc(lambda *_: CUDA_ERROR_NOT_SUPPORTED)
+    with pytest.raises(CudaDriverError, match="cuMemSetAccess"):
+        guard.vmm_resume(private)
+    assert not private.mapped and not private.alloc_handle
+    guard._cu_mem_set_access = libs.cdll.cuMemSetAccess
+    guard.vmm_resume(private)
+    guard.vmm_resume(private)
+    guard.vmm_suspend(private)
+    guard.vmm_free(private)
+    names = [name for name, _ in vmm_calls]
+    assert names.count("cuMemAddressReserve") == names.count("cuMemAddressFree") == 1
+    assert names.count("cuMemMap") == names.count("cuMemUnmap") == 3
+    assert names.count("cuMemCreate") == names.count("cuMemRelease") == 3
+    with pytest.raises(ValueError, match="open private"):
+        guard.vmm_resume(private)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available() or not torch.version.cuda, reason="requires CUDA")
+def test_private_vmm_suspend_resume_keeps_graph_and_contents() -> None:
+    import os
+
+    from xengine_worker.cuda_driver import load_cuda_driver
+
+    torch.cuda.init()
+    device = torch.cuda.current_device()
+    stream = torch.cuda.Stream()
+    driver = load_cuda_driver()
+    assert driver is not None and driver.has_vmm_ops
+    torch.cuda.empty_cache()
+    baseline = torch.cuda.memory_reserved(device)
+    if os.environ.get("XENGINE_TEST_ISOLATED_VMM") == "1":
+        assert baseline == 0
+    handle = driver.vmm_alloc_and_map_fixed_va(device_id=device, size_bytes=32 << 20, target_va=0)
+    try:
+
+        class View:
+            __cuda_array_interface__ = {
+                "version": 3,
+                "shape": (handle.size_bytes // 4,),
+                "typestr": "<i4",
+                "data": (handle.va_ptr, False),
+            }
+
+        with torch.cuda.stream(stream):
+            data = torch.as_tensor(View(), device="cuda")
+            assert data.data_ptr() == handle.va_ptr
+            data.fill_(41)
+            data.add_(1)
+            stream.synchronize()
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph, stream=stream):
+                data.add_(1)
+            for expected in (43, 44):
+                backup = data.cpu()
+                stream.synchronize()
+                driver.vmm_suspend(handle)
+                assert torch.cuda.memory_reserved(device) == baseline
+                assert not handle.mapped and not handle.alloc_handle
+                driver.vmm_resume(handle)
+                assert handle.va_ptr == data.data_ptr()
+                data.copy_(backup)
+                graph.replay()
+                assert (data.cpu() == expected).all()
+            stream.synchronize()
+            del graph, data
+            driver.vmm_suspend(handle)
+    finally:
+        stream.synchronize()
+        driver.vmm_free(handle)
