@@ -34,11 +34,7 @@ from evokernels.sm120.qwen4_ops import (
     hc_combine_and_grouped_rmsnorm,
     hc_mix_from_normed,
     mtp_fuse_residual_broadcast,
-    paged_qsa_decode_gated,
-    paged_qsa_prefill_varlen_gated,
     qwen4_projection,
-    qwen4_qsa_prologue_decode,
-    qwen4_qsa_prologue_varlen,
     ungrouped_zero_centered_rmsnorm_8192,
 )
 from xengine_worker.shm_bridge import (
@@ -333,6 +329,10 @@ class Qwen4MtpDrafter:
         attn = self.attn[:rows]
         skinny_linear(mixed, self.layer.w_qkv_idx, out=qkv_idx)
         use_compact_qsa = rows <= runner.partial_acc_buf.shape[0]
+        qwen4_qsa_prologue_decode = runner.qsa_plan.prologue.decode
+        qwen4_qsa_prologue_varlen = runner.qsa_plan.prologue.varlen
+        paged_qsa_decode_gated = runner.qsa_plan.decode
+        paged_qsa_prefill_varlen_gated = runner.qsa_plan.prefill
         if rows == 1 or is_decode_batch:
             qwen4_qsa_prologue_decode(
                 qkv_idx,

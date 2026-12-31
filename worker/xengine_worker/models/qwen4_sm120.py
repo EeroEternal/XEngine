@@ -69,6 +69,7 @@ from evokernels.sm120.qwen4_ops import (
 )
 from evokernels.sm120.shm_allreduce import HostMappedShmAllReduce
 from xengine_worker.graph_lifecycle import GraphLifecycleRegistry, PrivateCudaCaptureStream
+from xengine_worker.models._kernel_plan import AttentionPrologue, KernelPlan
 from xengine_worker.models._qwen4_common import has_nvfp4_experts
 from xengine_worker.models._qwen4_mxfp8 import unpack_nvfp4_embedding
 from xengine_worker.models._qwen4_sm120_weights import (
@@ -122,6 +123,18 @@ from xengine_worker.spec_decode import (
 )
 
 
+_QSA_PLANS = {
+    ("sm120", 16): KernelPlan(
+        prologue=AttentionPrologue(
+            decode=qwen4_qsa_prologue_decode,
+            varlen=qwen4_qsa_prologue_varlen,
+        ),
+        decode=paged_qsa_decode_gated,
+        prefill=paged_qsa_prefill_varlen_gated,
+    ),
+}
+
+
 class Qwen4StepRunner:
     """Explicit GPU step runner for Qwen/Qwen4-35B-A3B (`TP in {1,2,4,8}`, `bfloat16`, `sm_120`)."""
 
@@ -147,10 +160,9 @@ class Qwen4StepRunner:
             raise ValueError(
                 f"Qwen4StepRunner requires world_size in (1, 2, 4, 8), got world_size={self.world_size}"
             )
-        if self.geometry.page_block_tokens != 16:
-            raise ValueError(
-                f"Qwen4StepRunner requires page_block_tokens=16, got {self.geometry.page_block_tokens}"
-            )
+        self.qsa_plan = KernelPlan.select(
+            _QSA_PLANS, backend="sm120", page_block_tokens=self.geometry.page_block_tokens
+        )
 
         torch.cuda.set_device(rank)
         self.device: torch.device = torch.device("cuda", rank)
@@ -1797,6 +1809,8 @@ class Qwen4StepRunner:
             hyper, self.layers[0].attn_hc.hc_norm_w, out=h_norm, eps=eps
         )
 
+        qwen4_qsa_prologue_decode = self.qsa_plan.prologue.decode
+        paged_qsa_decode_gated = self.qsa_plan.decode
         for idx, lw in enumerate(self.layers):
             if idx == ple_layer_idx and self.ple is not None:
                 if ple_prefetched:
@@ -2116,6 +2130,9 @@ class Qwen4StepRunner:
             hyper, self.layers[0].attn_hc.hc_norm_w, out=h_norm, eps=eps
         )
 
+        qwen4_qsa_prologue_varlen = self.qsa_plan.prologue.varlen
+        paged_qsa_decode_gated = self.qsa_plan.decode
+        paged_qsa_prefill_varlen_gated = self.qsa_plan.prefill
         for idx, lw in enumerate(self.layers):
             if idx == ple_layer_idx and self.ple is not None:
                 if ple_prefetched:
