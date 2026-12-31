@@ -35,6 +35,7 @@ use xe_scheduler::{
 };
 use xe_wire::{MAX_DECODE_GRAPH_SEQS, ShmGeometry};
 
+pub mod otlp;
 mod serve;
 
 #[derive(Debug, Deserialize)]

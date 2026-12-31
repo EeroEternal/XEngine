@@ -32,6 +32,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --apc-eviction-policy MODE     APC leaf eviction policy: lru | recency-soft-pin | legacy-soft-pin (default: lru)\n\
   --kv-events-endpoint ADDR      Optional ZeroMQ PUB endpoint for BlockStored/BlockRemoved events\n\
   --kv-events-topic TOPIC        ZeroMQ topic (default: <served-model-name>/0)\n\
+  --otlp-traces-endpoint URL     Optional OTLP/HTTP JSON endpoint for non-blocking post-hoc spans (or XENGINE_OTLP_TRACES_ENDPOINT)\n\
   --dram-kv-blocks N             Host DRAM KV blocks per GPU (default: 0 = disabled; enables Exclusive DRAM + sm_h2d)\n\
   --kv-loading-area-ratio F      HBM fraction reserved for DRAM->HBM reloads in (0.0, 0.5] (default: 0.10)\n\
   --max-waiting-requests N       Bounded HTTP waiting queue depth (default: 1024)\n\
@@ -125,6 +126,7 @@ pub struct ServeArgs {
     pub apc_eviction_policy: xe_scheduler::PrefixEvictionPolicy,
     pub kv_events_endpoint: Option<String>,
     pub kv_events_topic: Option<String>,
+    pub otlp_traces_endpoint: Option<String>,
     pub max_waiting_requests: usize,
     pub drain_timeout: Duration,
     pub python: String,
@@ -200,6 +202,7 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--apc-eviction-policy",
         "--kv-events-endpoint",
         "--kv-events-topic",
+        "--otlp-traces-endpoint",
         "--num-kv-pages",
         "--kv-cache-dtype",
         "--tokenizer-mode",
@@ -917,6 +920,21 @@ impl ServeArgs {
             .get("--kv-events-topic")
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
+        let otlp_traces_endpoint = values
+            .get("--otlp-traces-endpoint")
+            .map(|s| s.trim().to_owned())
+            .or_else(|| {
+                std::env::var("XENGINE_OTLP_TRACES_ENDPOINT")
+                    .ok()
+                    .map(|s| s.trim().to_owned())
+            })
+            .filter(|s| !s.is_empty());
+        if let Some(ref endpoint) = otlp_traces_endpoint {
+            crate::otlp::OtlpTraceConfig::new(
+                endpoint.clone(),
+                env!("CARGO_PKG_VERSION").to_owned(),
+            )?;
+        }
         let max_waiting_requests: usize =
             parse_map_number(&values, "--max-waiting-requests", 1024)?;
         if max_waiting_requests == 0 {
@@ -1499,6 +1517,7 @@ impl ServeArgs {
             apc_eviction_policy,
             kv_events_endpoint,
             kv_events_topic,
+            otlp_traces_endpoint,
             max_waiting_requests,
             drain_timeout: Duration::from_secs(drain_timeout_secs),
             python: values

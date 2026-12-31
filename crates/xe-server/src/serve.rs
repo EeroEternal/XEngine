@@ -159,6 +159,7 @@ struct AppState {
     started: Instant,
     request_counter: AtomicU64,
     kv_events_dropped: Arc<AtomicU64>,
+    otlp: Option<crate::otlp::OtlpTraceExporter>,
     retention: SharedKvRetentionTable,
     pd_role: Mutex<PdRoleState>,
     identity: RuntimeIdentity,
@@ -1912,6 +1913,10 @@ struct StreamState {
     reasoning_tokens: usize,
     sent_role: bool,
     sent_done: bool,
+    otlp: Option<crate::otlp::OtlpTraceExporter>,
+    traceparent: Option<String>,
+    received_unix_ns: u64,
+    first_token_unix_ns: Option<u64>,
 }
 
 struct CancelGuard {
@@ -2223,6 +2228,7 @@ async fn chat_completions_authorized(
     body: Body,
     request_id: String,
 ) -> Response {
+    let received_unix_ns = crate::otlp::now_unix_ns();
     let traceparent = extract_traceparent(&headers).map(str::to_owned);
     let kv_pull_hint_tokens = extract_kv_pull_hint_tokens(&headers);
 
@@ -2650,6 +2656,10 @@ async fn chat_completions_authorized(
             reasoning_tokens: 0,
             sent_role: false,
             sent_done: false,
+            otlp: state.otlp.clone(),
+            traceparent: traceparent.clone(),
+            received_unix_ns,
+            first_token_unix_ns: None,
         };
 
         let event_stream = stream::unfold(initial_state, |mut s| async move {
@@ -2664,6 +2674,9 @@ async fn chat_completions_authorized(
                     cached_tokens,
                     ..
                 }) => {
+                    if s.first_token_unix_ns.is_none() {
+                        s.first_token_unix_ns = Some(crate::otlp::now_unix_ns());
+                    }
                     if !s.sent_role {
                         payloads.push(format!(
                             "data: {}\n\n",
@@ -2734,6 +2747,21 @@ async fn chat_completions_authorized(
                         }
                         payloads.push("data: [DONE]\n\n".to_owned());
                         s.sent_done = true;
+                        if let Some(ref otlp) = s.otlp {
+                            otlp.record(crate::otlp::RequestTraceRecord {
+                                request_id: s.req_id.clone(),
+                                traceparent: s.traceparent.clone(),
+                                model: s.model.clone(),
+                                stream: true,
+                                prompt_tokens: s.prompt_tokens,
+                                output_tokens: s.decoder.token_count(),
+                                cached_tokens,
+                                finish_reason: stop_reason.to_owned(),
+                                received_unix_ns: s.received_unix_ns,
+                                first_token_unix_ns: s.first_token_unix_ns,
+                                finished_unix_ns: crate::otlp::now_unix_ns(),
+                            });
+                        }
                         return Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s));
                     }
                     Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s))
@@ -2780,6 +2808,21 @@ async fn chat_completions_authorized(
                         ));
                         payloads.push("data: [DONE]\n\n".to_owned());
                         s.sent_done = true;
+                        if let Some(ref otlp) = s.otlp {
+                            otlp.record(crate::otlp::RequestTraceRecord {
+                                request_id: s.req_id.clone(),
+                                traceparent: s.traceparent.clone(),
+                                model: s.model.clone(),
+                                stream: true,
+                                prompt_tokens: s.prompt_tokens,
+                                output_tokens: s.decoder.token_count(),
+                                cached_tokens,
+                                finish_reason: "tool_parse_error".to_owned(),
+                                received_unix_ns: s.received_unix_ns,
+                                first_token_unix_ns: s.first_token_unix_ns,
+                                finished_unix_ns: crate::otlp::now_unix_ns(),
+                            });
+                        }
                         return Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s));
                     }
                     let base_reason = if stopped_by_stop_str {
@@ -2823,6 +2866,21 @@ async fn chat_completions_authorized(
                     }
                     payloads.push("data: [DONE]\n\n".to_owned());
                     s.sent_done = true;
+                    if let Some(ref otlp) = s.otlp {
+                        otlp.record(crate::otlp::RequestTraceRecord {
+                            request_id: s.req_id.clone(),
+                            traceparent: s.traceparent.clone(),
+                            model: s.model.clone(),
+                            stream: true,
+                            prompt_tokens: s.prompt_tokens,
+                            output_tokens: s.decoder.token_count(),
+                            cached_tokens,
+                            finish_reason: final_reason.to_owned(),
+                            received_unix_ns: s.received_unix_ns,
+                            first_token_unix_ns: s.first_token_unix_ns,
+                            finished_unix_ns: crate::otlp::now_unix_ns(),
+                        });
+                    }
                     Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s))
                 }
                 Some(LoopEvent::Failed { message, .. }) => {
@@ -2833,6 +2891,21 @@ async fn chat_completions_authorized(
                     ));
                     payloads.push("data: [DONE]\n\n".to_owned());
                     s.sent_done = true;
+                    if let Some(ref otlp) = s.otlp {
+                        otlp.record(crate::otlp::RequestTraceRecord {
+                            request_id: s.req_id.clone(),
+                            traceparent: s.traceparent.clone(),
+                            model: s.model.clone(),
+                            stream: true,
+                            prompt_tokens: s.prompt_tokens,
+                            output_tokens: s.decoder.token_count(),
+                            cached_tokens: 0,
+                            finish_reason: "failed".to_owned(),
+                            received_unix_ns: s.received_unix_ns,
+                            first_token_unix_ns: s.first_token_unix_ns,
+                            finished_unix_ns: crate::otlp::now_unix_ns(),
+                        });
+                    }
                     Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s))
                 }
                 None => {
@@ -2896,6 +2969,7 @@ async fn chat_completions_authorized(
     let mut finish_reason_str = "length";
     let mut stopped_by_stop_string = false;
     let mut cached_tokens = 0usize;
+    let mut first_token_unix_ns: Option<u64> = None;
     let mut failure: Option<String> = None;
 
     while let Some(event) = rx.recv().await {
@@ -2906,6 +2980,9 @@ async fn chat_completions_authorized(
                 cached_tokens: token_cached_tokens,
                 ..
             } => {
+                if first_token_unix_ns.is_none() {
+                    first_token_unix_ns = Some(crate::otlp::now_unix_ns());
+                }
                 cached_tokens = token_cached_tokens;
                 if enable_logprobs {
                     logprobs_content.push(format_logprob_item(
@@ -2998,6 +3075,21 @@ async fn chat_completions_authorized(
             ),
             &request_id,
         );
+    }
+    if let Some(ref otlp) = state.otlp {
+        otlp.record(crate::otlp::RequestTraceRecord {
+            request_id: request_id.clone(),
+            traceparent: traceparent.clone(),
+            model: model.clone(),
+            stream: false,
+            prompt_tokens,
+            output_tokens: completion_tokens,
+            cached_tokens,
+            finish_reason: finish_reason_str.to_owned(),
+            received_unix_ns,
+            first_token_unix_ns,
+            finished_unix_ns: crate::otlp::now_unix_ns(),
+        });
     }
     let body = json!({
         "id": request_id,
@@ -3266,6 +3358,31 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let num_kv_pages = args.resolved_num_kv_pages() as usize;
     let max_pages_per_seq = args.resolved_max_pages_per_seq() as usize;
 
+    // Cap HTTP worker threads to avoid scattering lightweight SSE framing across dozens
+    // of NUMA-remote cores and contending with the latency-critical `xengine-serve-loop` thread.
+    let http_worker_threads = std::thread::available_parallelism()
+        .map(usize::from)
+        .unwrap_or(4)
+        .clamp(2, MAX_HTTP_WORKERS);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(http_worker_threads)
+        .enable_all()
+        .build()?;
+
+    let otlp = match args.otlp_traces_endpoint.as_ref() {
+        Some(endpoint) => {
+            let cfg = crate::otlp::OtlpTraceConfig::new(
+                endpoint.clone(),
+                env!("CARGO_PKG_VERSION").to_owned(),
+            )?;
+            Some(crate::otlp::OtlpTraceExporter::spawn_on(
+                cfg,
+                runtime.handle(),
+            )?)
+        }
+        None => None,
+    };
+
     let state = Arc::new(AppState {
         phase: Arc::new(AtomicU8::new(EngineState::Starting as u8)),
         handle: Mutex::new(None),
@@ -3287,6 +3404,7 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         started: Instant::now(),
         request_counter: AtomicU64::new(0),
         kv_events_dropped: Arc::new(AtomicU64::new(0)),
+        otlp,
         retention: KvRetentionTable::new_shared(),
         pd_role: Mutex::new(PdRoleState::with_ep_config(
             &args.ep_placement_scope,
@@ -3294,17 +3412,6 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         )),
         identity,
     });
-
-    // Cap HTTP worker threads to avoid scattering lightweight SSE framing across dozens
-    // of NUMA-remote cores and contending with the latency-critical `xengine-serve-loop` thread.
-    let http_worker_threads = std::thread::available_parallelism()
-        .map(usize::from)
-        .unwrap_or(4)
-        .clamp(2, MAX_HTTP_WORKERS);
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(http_worker_threads)
-        .enable_all()
-        .build()?;
     runtime.block_on(async move {
         let address: SocketAddr = format!("{}:{}", args.host, args.port).parse()?;
         let listener = tokio::net::TcpListener::bind(address).await?;
