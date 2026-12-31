@@ -24,6 +24,36 @@ use super::{
 use crate::coordinator::{EngineError, Result, SpeculativeMethod};
 use crate::select_graph_bucket;
 
+#[derive(Clone, Copy)]
+struct FusionWindow {
+    quiet_us: u64,
+    deadline_ms: u64,
+    free_slots: usize,
+    free_tokens: usize,
+}
+
+impl FusionWindow {
+    fn opens(self, pending: impl Iterator<Item = (usize, std::time::Duration)>) -> bool {
+        use std::time::Duration;
+        if self.quiet_us == 0 || self.deadline_ms == 0 {
+            return true;
+        }
+        let mut tokens = 0usize;
+        let mut quiet = true;
+        for (index, (cost, age)) in pending.enumerate() {
+            tokens = tokens.saturating_add(cost);
+            if age >= Duration::from_millis(self.deadline_ms)
+                || index + 1 >= self.free_slots
+                || tokens >= self.free_tokens
+            {
+                return true;
+            }
+            quiet &= age >= Duration::from_micros(self.quiet_us);
+        }
+        quiet && tokens >= self.free_tokens - self.free_tokens / 10
+    }
+}
+
 pub(super) fn sampling_prefill_budget(
     budget: usize,
     limit: Option<std::num::NonZeroUsize>,
@@ -870,8 +900,29 @@ impl ServingEngine {
             prefill_seqs_staged += 1;
         }
 
-        // Pass 3 (Region 3 / 1): Admit new waiting requests.
-        while active.len() < max_seqs && token_cursor < step_budget {
+        // Keep partial chunks and decode progress outside the optional admission window.
+        let admit_waiting = decode_active_count == 0
+            || decode_active_count != active.len()
+            || self.prefill_policy.fused_prefill_window_us == 0
+            || FusionWindow {
+                quiet_us: self.prefill_policy.fused_prefill_window_us,
+                deadline_ms: self.max_prefill_coalesce_wait_ms,
+                free_slots: max_seqs.saturating_sub(active.len()),
+                free_tokens: step_budget.saturating_sub(token_cursor),
+            }
+            .opens(waiting_permitted.iter().map(|req| {
+                let tokens = self
+                    .prefix_tree
+                    .as_ref()
+                    .map_or(req.prompt_tokens.len(), |tree| {
+                        req.uncached_prompt_tokens(tree)
+                    });
+                (
+                    tokens.min(max_prefill_chunk),
+                    now.saturating_duration_since(req.permit_time),
+                )
+            }));
+        while admit_waiting && active.len() < max_seqs && token_cursor < step_budget {
             let avail_by_dp = self.slot_pool.available_by_dp(dp_width);
             let max_dp_rem = (0..dp_width)
                 .filter(|&d| avail_by_dp[d] > 0)
@@ -1233,4 +1284,42 @@ impl ServingEngine {
         seq.current_seq_len = chunk_end;
         Ok(row_has_logit_mask)
     }
+}
+
+#[test]
+fn fusion_window_requires_quiet_and_ninety_percent_or_any_limit() {
+    use std::time::Duration;
+    let gate = FusionWindow {
+        quiet_us: 500,
+        deadline_ms: 3,
+        free_slots: 4,
+        free_tokens: 101,
+    };
+    let check = |items: &[(usize, u64)]| {
+        gate.opens(
+            items
+                .iter()
+                .map(|&(tokens, age)| (tokens, Duration::from_micros(age))),
+        )
+    };
+    assert!(!check(&[(90, 500)]));
+    assert!(check(&[(91, 500)]));
+    assert!(!check(&[(90, 800), (1, 499)]));
+    assert!(check(&[(1, 0), (1, 3000)]));
+    assert!(check(&[(100, 0), (1, 0)]));
+    assert!(check(&[(1, 0); 4]));
+    assert!(
+        FusionWindow {
+            quiet_us: 0,
+            ..gate
+        }
+        .opens(std::iter::empty())
+    );
+    assert!(
+        FusionWindow {
+            deadline_ms: 0,
+            ..gate
+        }
+        .opens(std::iter::empty())
+    );
 }

@@ -3860,3 +3860,80 @@ fn mixed_step_with_stochastic_seq_suppresses_multi_row_drafts_and_aligns_samplin
     assert_eq!(&plan_g.query_start_loc_mut().expect("qsl")[..3], &[0, 3, 7]);
     assert_eq!(active_g[0].staged_verify, Some((8, 2)));
 }
+
+#[test]
+fn fusion_window_keeps_decode_running_until_wait_deadline() {
+    let mut engine = ServingEngine::new_for_in_memory_test(make_in_memory_engine_config(
+        "fusion_window",
+        SpeculativeConfig::default(),
+        32,
+        0,
+    ))
+    .expect("engine");
+    let mut policy = engine.prefill_scheduling_policy();
+    policy.fused_prefill_window_us = 500;
+    engine.set_prefill_scheduling_policy(policy);
+    engine.set_max_prefill_coalesce_wait_ms(3);
+    let now = Instant::now();
+    let request = |request_id| PendingRequest {
+        request_id,
+        prompt_tokens: vec![9; 4],
+        cache_key_tokens: None,
+        multimodal: None,
+        target_output_len: 8,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        permit_time: now,
+        submit_time: now,
+    };
+    let mut active = Vec::new();
+    let mut slots = vec![usize::MAX; 32];
+    let mut waiting = VecDeque::from([request(1)]);
+    let idle = engine
+        .stage_mixed_step(1, 64, &mut active, &mut slots, &mut waiting, now)
+        .expect("idle");
+    assert!(matches!(
+        idle,
+        MixedStepOutcome::MixedOrPrefill {
+            had_decodes: false,
+            ..
+        }
+    ));
+    assert!(waiting.is_empty());
+    active[0].last_token = 42;
+    let before = active[0].current_seq_len;
+    waiting.push_back(request(2));
+    let delayed = engine
+        .stage_mixed_step(
+            2,
+            64,
+            &mut active,
+            &mut slots,
+            &mut waiting,
+            now + std::time::Duration::from_micros(2999),
+        )
+        .expect("decode");
+    assert!(matches!(delayed, MixedStepOutcome::PureDecodeFallback));
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(active[0].current_seq_len, before + 1);
+    let mixed = engine
+        .stage_mixed_step(
+            3,
+            64,
+            &mut active,
+            &mut slots,
+            &mut waiting,
+            now + std::time::Duration::from_millis(3),
+        )
+        .expect("deadline");
+    assert!(matches!(
+        mixed,
+        MixedStepOutcome::MixedOrPrefill {
+            had_decodes: true,
+            ..
+        }
+    ));
+    assert!(waiting.is_empty());
+    assert_eq!(active.len(), 2);
+    assert_eq!(active[0].current_seq_len, before + 2);
+}
