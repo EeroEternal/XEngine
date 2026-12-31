@@ -2593,5 +2593,5 @@ fn idle_burst_coalesce_remaining(s: IdleBurstCoalesceState) -> Option<Duration> 
 }
 
 #[cfg(test)]
-#[path = "serve_loop/tests.rs"]
+#[path = "serve_loop/tests/mod.rs"]
 mod tests;
