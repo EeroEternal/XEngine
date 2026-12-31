@@ -451,3 +451,17 @@ def test_dsv41_refresh_decode_metadata_replay_and_stable_buffers():
         assert r.row_comp_slots_gpu.tolist() == [2, 1, 0, 0]
         assert r.lookback_gpu[2:].eq(-1).all()
         assert initial == pointers()
+
+
+def test_sm120_qsa_plan_keeps_native_callables() -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.version.cuda is None:
+        pytest.skip("requires NVIDIA CUDA")
+    from evokernels.sm120 import qwen4_ops
+    from xengine_worker.models.qwen4_sm120 import _QSA_PLANS, KernelPlan
+
+    plan = KernelPlan.select(_QSA_PLANS, backend="sm120", page_block_tokens=16)
+    assert plan.prologue.decode is qwen4_ops.qwen4_qsa_prologue_decode
+    assert plan.prologue.varlen is qwen4_ops.qwen4_qsa_prologue_varlen
+    assert plan.decode is qwen4_ops.paged_qsa_decode_gated
+    assert plan.prefill is qwen4_ops.paged_qsa_prefill_varlen_gated
