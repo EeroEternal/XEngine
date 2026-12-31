@@ -200,6 +200,36 @@ def test_vmm_memory_saver_sleep_wake_backup_and_rollback() -> None:
     with pytest.raises(ValueError, match="private"):
         saver.register_region("shared", shared)
 
+    # Non-discardable tag ("weights") must reject cpu_backup=False.
+    with pytest.raises(ValueError, match="discardable cache tags"):
+        saver.allocate_region("w_nobackup", size_bytes=2 << 20, tag="weights", cpu_backup=False)
+
+    # Abnormal initial handles (unmapped / missing alloc_handle / access_pending) must be rejected.
+    unmapped = VmmAllocationHandle(
+        va_ptr=0x8100_0000_0000,
+        size_bytes=2 << 20,
+        granularity_bytes=2 << 20,
+        alloc_handle=0,
+        device_id=0,
+        exact_va_honored=True,
+        mapped=False,
+    )
+    with pytest.raises(ValueError, match="active mapped VMM allocation"):
+        saver.register_region("unmapped", unmapped)
+
+    pending_handle = VmmAllocationHandle(
+        va_ptr=0x8200_0000_0000,
+        size_bytes=2 << 20,
+        granularity_bytes=2 << 20,
+        alloc_handle=123,
+        device_id=0,
+        exact_va_honored=True,
+        mapped=True,
+        access_pending=True,
+    )
+    with pytest.raises(ValueError, match="active mapped VMM allocation"):
+        saver.register_region("pending", pending_handle)
+
     saver.close()
     saver.close()
     assert sync_count >= 3

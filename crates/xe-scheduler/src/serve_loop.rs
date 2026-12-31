@@ -842,8 +842,13 @@ fn run_loop(
                     flush_prefix_cache,
                     reply,
                 }) => {
+                    let sleep_pending = pending_power_ops
+                        .iter()
+                        .any(|op| matches!(op.kind, PowerOpKind::Sleep(_)));
                     if draining || shutting_down {
                         let _ = reply.send(Err("engine is draining or shutting down".to_owned()));
+                    } else if sleeping || sleep_pending {
+                        let _ = reply.send(Err("engine is sleeping or entering sleep".to_owned()));
                     } else {
                         pending_hot_reloads.push_back(PendingHotReload {
                             manifest_path,
@@ -860,10 +865,13 @@ fn run_loop(
                     participating_nodes,
                     reply,
                 }) => {
+                    let sleep_pending = pending_power_ops
+                        .iter()
+                        .any(|op| matches!(op.kind, PowerOpKind::Sleep(_)));
                     if draining || shutting_down {
                         let _ = reply.send(Err("engine is draining or shutting down".to_owned()));
-                    } else if sleeping {
-                        let _ = reply.send(Err("engine is sleeping".to_owned()));
+                    } else if sleeping || sleep_pending {
+                        let _ = reply.send(Err("engine is sleeping or entering sleep".to_owned()));
                     } else {
                         pending_ep_updates.push_back(PendingEpReplicaUpdate {
                             active_extra_replicas,
@@ -1006,6 +1014,10 @@ fn run_loop(
             if online.published_ahead.is_none() && online.active.is_empty() {
                 online.pre_staged = None;
                 while let Some(item) = pending_hot_reloads.pop_front() {
+                    if sleeping {
+                        let _ = item.reply.send(Err("engine is sleeping".to_owned()));
+                        continue;
+                    }
                     match engine
                         .execute_reload_forward(&item.manifest_path, item.flush_prefix_cache)
                     {

@@ -163,8 +163,12 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                             flush_prefix_cache: _,
                             reply,
                         }) => {
+                            let sleep_pending =
+                                pending_power_ops.iter().any(|(is_sleep, _)| *is_sleep);
                             if draining || shutting_down {
                                 let _ = reply.send(Err("mock engine is draining".to_owned()));
+                            } else if sleeping || sleep_pending {
+                                let _ = reply.send(Err("mock engine is sleeping".to_owned()));
                             } else {
                                 let res = std::fs::read_to_string(&manifest_path)
                                     .map_err(|err| err.to_string())

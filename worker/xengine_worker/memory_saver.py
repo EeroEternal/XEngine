@@ -18,6 +18,7 @@ from typing import Any
 from xengine_worker.cuda_driver import CudaDriverGuard, VmmAllocationHandle
 
 _LOG = logging.getLogger(__name__)
+DISCARDABLE_CACHE_TAGS: frozenset[str] = frozenset({"kv_cache", "scratch"})
 
 
 @dataclass
@@ -136,6 +137,10 @@ class VmmMemorySaver:
     def _validate_private_handle(self, handle: VmmAllocationHandle) -> None:
         if handle.closed or handle.exported_fd >= 0 or handle.peer_device_ids:
             raise ValueError("VmmMemorySaver requires an open private VMM allocation")
+        if handle.access_pending or not handle.mapped or handle.alloc_handle == 0:
+            raise ValueError(
+                "VmmMemorySaver requires an active mapped VMM allocation with live physical backing"
+            )
 
     def register_region(
         self,
@@ -149,6 +154,11 @@ class VmmMemorySaver:
         self._ensure_operational()
         if not name or name in self._regions:
             raise ValueError(f"region name {name!r} is empty or already registered")
+        if not cpu_backup and tag not in DISCARDABLE_CACHE_TAGS:
+            raise ValueError(
+                f"cpu_backup=False is only allowed for discardable cache tags "
+                f"{sorted(DISCARDABLE_CACHE_TAGS)} (got tag={tag!r})"
+            )
         self._validate_private_handle(handle)
         region = VmmManagedRegion(
             name=name,
@@ -156,7 +166,7 @@ class VmmMemorySaver:
             handle=handle,
             cpu_backup=bool(cpu_backup),
             owned=bool(owned),
-            sleeping=not handle.mapped,
+            sleeping=False,
         )
         self._regions[name] = region
         return region
