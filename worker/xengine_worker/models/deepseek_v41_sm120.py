@@ -2150,6 +2150,116 @@ class DeepSeekV41Sm120StepRunner:
         torch.cuda.synchronize(self.device)
         dist.barrier(group=self.exchange_group)
 
+    def refresh_decode_metadata(
+        self,
+        actual_bs: int,
+        bucket: int,
+        *,
+        for_graph_replay: bool,
+        use_dev_tok: bool = False,
+        tok_np: np.ndarray | None = None,
+        pos_np: np.ndarray | None = None,
+        slot_np: np.ndarray | None = None,
+        prev_win_np: np.ndarray | None = None,
+        pt_np: np.ndarray | None = None,
+    ) -> None:
+        """Update stable decode buffers. A zero active batch prepares capture."""
+        if bucket <= 0 or not 0 <= actual_bs <= bucket or (actual_bs == 0 and not for_graph_replay):
+            raise ValueError("invalid decode batch or capture bucket")
+        if actual_bs == 0:
+            self.token_ids_gpu[:bucket].fill_(1)
+            self.positions_gpu[:bucket].fill_(1)
+            self.row_seq_ids_gpu[:bucket].copy_(torch.arange(bucket, dtype=torch.int32, device=self.device))
+            self.row_comp_slots_gpu[:bucket].zero_()
+            self.swa_write_slots_gpu[:bucket].zero_()
+            self.mla_write_pages_gpu[:bucket].zero_()
+            self.lookback_gpu[:bucket].fill_(-1)
+            self.mla_bt_gpu[:bucket].zero_()
+            self.swa_bt_gpu[:bucket].zero_()
+            return
+        if (
+            tok_np is None
+            or pos_np is None
+            or slot_np is None
+            or prev_win_np is None
+            or pt_np is None
+        ):
+            raise ValueError("missing live decode metadata")
+        num_seqs = actual_bs
+        self.slots_cpu[:num_seqs].numpy()[:] = slot_np.astype(np.int64)
+        self.slots_gpu[:num_seqs].copy_(self.slots_cpu[:num_seqs], non_blocking=True)
+
+        pos_i64 = pos_np.astype(np.int64)
+        active_mla_pt = (pt_np[slot_np, :] + 1).astype(np.int32)
+        swa_pt = (
+            self._swa_pool.map_active_windows(active_mla_pt, pos_i64, pos_i64)
+            if self._swa_pool is not None
+            else active_mla_pt
+        )
+
+        mla_bt_np = self.mla_bt_cpu[:bucket].numpy()
+        mla_bt_np[:num_seqs] = active_mla_pt
+        if bucket > num_seqs:
+            mla_bt_np[num_seqs:bucket] = 0
+
+        swa_bt_np = self.swa_bt_cpu[:bucket].numpy()
+        swa_bt_np[:num_seqs] = swa_pt
+        if bucket > num_seqs:
+            swa_bt_np[num_seqs:bucket] = 0
+
+        if not use_dev_tok:
+            lb_np = self.lookback_cpu[:bucket].numpy()
+            lb_np[:num_seqs] = prev_win_np
+            if bucket > num_seqs:
+                lb_np[num_seqs:bucket] = -1
+            tok_c = self.token_ids_cpu[:bucket].numpy()
+            tok_c[:num_seqs] = tok_np
+            if bucket > num_seqs:
+                tok_c[num_seqs:bucket] = 0
+
+        pos_c = self.positions_cpu[:bucket].numpy()
+        pos_c[:num_seqs] = pos_np
+        if bucket > num_seqs:
+            pos_c[num_seqs:bucket] = 0
+
+        self.row_seq_ids_cpu[:bucket].numpy()[:] = np.arange(bucket, dtype=np.int32)
+        cs_c = self.row_comp_slots_cpu[:bucket].numpy()
+        cs_c[:num_seqs] = slot_np.astype(np.int64) + 1
+        if bucket > num_seqs:
+            cs_c[num_seqs:bucket] = 0
+
+        c_hi = np.clip(pos_i64 // 128, 0, self.bt_width - 1)
+        mla_vb_tok = active_mla_pt[np.arange(num_seqs), c_hi].astype(np.int64)
+        swa_vb_tok = swa_pt[np.arange(num_seqs), c_hi].astype(np.int64)
+        sw_c = self.swa_write_slots_cpu[:bucket].numpy()
+        sw_c[:num_seqs] = np.where(swa_vb_tok > 0, swa_vb_tok * 128 + (pos_i64 % 128), 0)
+        if bucket > num_seqs:
+            sw_c[num_seqs:bucket] = 0
+
+        mw_c = self.mla_write_pages_cpu[:bucket].numpy()
+        mw_c[:num_seqs] = mla_vb_tok
+        if bucket > num_seqs:
+            mw_c[num_seqs:bucket] = 0
+
+        self.mla_bt_gpu[:bucket].copy_(self.mla_bt_cpu[:bucket], non_blocking=True)
+        self.swa_bt_gpu[:bucket].copy_(self.swa_bt_cpu[:bucket], non_blocking=True)
+        if use_dev_tok:
+            s_idx = self.slots_gpu[:num_seqs]
+            torch.index_select(self.slot_last_tok_gpu, 0, s_idx, out=self.token_ids_gpu[:num_seqs])
+            torch.index_select(self.slot_lb_gpu, 0, s_idx, out=self.lookback_gpu[:num_seqs])
+            if bucket > num_seqs:
+                self.token_ids_gpu[num_seqs:bucket].zero_()
+                self.lookback_gpu[num_seqs:bucket].fill_(-1)
+        else:
+            self.lookback_gpu[:bucket].copy_(self.lookback_cpu[:bucket], non_blocking=True)
+            self.token_ids_gpu[:bucket].copy_(self.token_ids_cpu[:bucket], non_blocking=True)
+        self.positions_gpu[:bucket].copy_(self.positions_cpu[:bucket], non_blocking=True)
+        self.row_seq_ids_gpu[:bucket].copy_(self.row_seq_ids_cpu[:bucket], non_blocking=True)
+        self.row_comp_slots_gpu[:bucket].copy_(self.row_comp_slots_cpu[:bucket], non_blocking=True)
+        self.swa_write_slots_gpu[:bucket].copy_(self.swa_write_slots_cpu[:bucket], non_blocking=True)
+        self.mla_write_pages_gpu[:bucket].copy_(self.mla_write_pages_cpu[:bucket], non_blocking=True)
+        self._h2d_done_event.record()
+
     def _capture_decode_graphs(
         self,
         *,
@@ -2163,15 +2273,7 @@ class DeepSeekV41Sm120StepRunner:
         if capture_stream is None:
             capture_stream = self._capture_stream.stream(self.device)
         max_b = max(self.decode_buckets)
-        self.token_ids_gpu[:max_b].fill_(1)
-        self.positions_gpu[:max_b].fill_(1)
-        self.row_seq_ids_gpu[:max_b].copy_(torch.arange(max_b, dtype=torch.int32, device=self.device))
-        self.row_comp_slots_gpu[:max_b].zero_()
-        self.swa_write_slots_gpu[:max_b].zero_()
-        self.mla_write_pages_gpu[:max_b].zero_()
-        self.lookback_gpu[:max_b].fill_(-1)
-        self.mla_bt_gpu[:max_b].zero_()
-        self.swa_bt_gpu[:max_b].zero_()
+        self.refresh_decode_metadata(0, max_b, for_graph_replay=True)
 
         # Eager warmup for decode buckets (short + long context tiers)
         def _run_bucket(b: int, max_seq_bound: int) -> None:
@@ -2488,80 +2590,16 @@ class DeepSeekV41Sm120StepRunner:
 
         if decode_bucket > 0:
             bucket = decode_bucket
-            self.slots_cpu[:num_seqs].numpy()[:] = slot_np.astype(np.int64)
-            self.slots_gpu[:num_seqs].copy_(self.slots_cpu[:num_seqs], non_blocking=True)
-
-            pos_i64 = pos_np.astype(np.int64)
-            active_mla_pt = (pt_np[slot_np, :] + 1).astype(np.int32)
-            swa_pt = (
-                self._swa_pool.map_active_windows(active_mla_pt, pos_i64, pos_i64)
-                if self._swa_pool is not None
-                else active_mla_pt
+            self.refresh_decode_metadata(
+                num_seqs, bucket,
+                for_graph_replay=True,
+                use_dev_tok=use_dev_tok,
+                tok_np=tok_np,
+                pos_np=pos_np,
+                slot_np=slot_np,
+                prev_win_np=prev_win_np,
+                pt_np=pt_np,
             )
-
-            mla_bt_np = self.mla_bt_cpu[:bucket].numpy()
-            mla_bt_np[:num_seqs] = active_mla_pt
-            if bucket > num_seqs:
-                mla_bt_np[num_seqs:bucket] = 0
-
-            swa_bt_np = self.swa_bt_cpu[:bucket].numpy()
-            swa_bt_np[:num_seqs] = swa_pt
-            if bucket > num_seqs:
-                swa_bt_np[num_seqs:bucket] = 0
-
-            if not use_dev_tok:
-                lb_np = self.lookback_cpu[:bucket].numpy()
-                lb_np[:num_seqs] = prev_win_np
-                if bucket > num_seqs:
-                    lb_np[num_seqs:bucket] = -1
-                tok_c = self.token_ids_cpu[:bucket].numpy()
-                tok_c[:num_seqs] = tok_np
-                if bucket > num_seqs:
-                    tok_c[num_seqs:bucket] = 0
-
-            pos_c = self.positions_cpu[:bucket].numpy()
-            pos_c[:num_seqs] = pos_np
-            if bucket > num_seqs:
-                pos_c[num_seqs:bucket] = 0
-
-            self.row_seq_ids_cpu[:bucket].numpy()[:] = np.arange(bucket, dtype=np.int32)
-            cs_c = self.row_comp_slots_cpu[:bucket].numpy()
-            cs_c[:num_seqs] = slot_np.astype(np.int64) + 1
-            if bucket > num_seqs:
-                cs_c[num_seqs:bucket] = 0
-
-            c_hi = np.clip(pos_i64 // 128, 0, self.bt_width - 1)
-            mla_vb_tok = active_mla_pt[np.arange(num_seqs), c_hi].astype(np.int64)
-            swa_vb_tok = swa_pt[np.arange(num_seqs), c_hi].astype(np.int64)
-            sw_c = self.swa_write_slots_cpu[:bucket].numpy()
-            sw_c[:num_seqs] = np.where(swa_vb_tok > 0, swa_vb_tok * 128 + (pos_i64 % 128), 0)
-            if bucket > num_seqs:
-                sw_c[num_seqs:bucket] = 0
-
-            mw_c = self.mla_write_pages_cpu[:bucket].numpy()
-            mw_c[:num_seqs] = mla_vb_tok
-            if bucket > num_seqs:
-                mw_c[num_seqs:bucket] = 0
-
-            self.mla_bt_gpu[:bucket].copy_(self.mla_bt_cpu[:bucket], non_blocking=True)
-            self.swa_bt_gpu[:bucket].copy_(self.swa_bt_cpu[:bucket], non_blocking=True)
-            if use_dev_tok:
-                s_idx = self.slots_gpu[:num_seqs]
-                torch.index_select(self.slot_last_tok_gpu, 0, s_idx, out=self.token_ids_gpu[:num_seqs])
-                torch.index_select(self.slot_lb_gpu, 0, s_idx, out=self.lookback_gpu[:num_seqs])
-                if bucket > num_seqs:
-                    self.token_ids_gpu[num_seqs:bucket].zero_()
-                    self.lookback_gpu[num_seqs:bucket].fill_(-1)
-            else:
-                self.lookback_gpu[:bucket].copy_(self.lookback_cpu[:bucket], non_blocking=True)
-                self.token_ids_gpu[:bucket].copy_(self.token_ids_cpu[:bucket], non_blocking=True)
-            self.positions_gpu[:bucket].copy_(self.positions_cpu[:bucket], non_blocking=True)
-            self.row_seq_ids_gpu[:bucket].copy_(self.row_seq_ids_cpu[:bucket], non_blocking=True)
-            self.row_comp_slots_gpu[:bucket].copy_(self.row_comp_slots_cpu[:bucket], non_blocking=True)
-            self.swa_write_slots_gpu[:bucket].copy_(self.swa_write_slots_cpu[:bucket], non_blocking=True)
-            self.mla_write_pages_gpu[:bucket].copy_(self.mla_write_pages_cpu[:bucket], non_blocking=True)
-            self._h2d_done_event.record()
-
             assert decode_graph_obj is not None
             self.exec_auditor.record_graph_step(
                 phase="decode",

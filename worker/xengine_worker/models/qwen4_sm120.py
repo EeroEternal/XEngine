@@ -1669,6 +1669,74 @@ class Qwen4StepRunner:
             self.lin_group_gated_out_buf, out=self.lin_gated_out_buf, rows=total_tokens
         )
 
+    def refresh_decode_metadata(
+        self,
+        actual_bs: int,
+        bucket: int,
+        *,
+        for_graph_replay: bool,
+        use_dev_tok: bool = False,
+        tok_np: np.ndarray | None = None,
+        pos_np: np.ndarray | None = None,
+        slot_np: np.ndarray | None = None,
+        seq_lens_np: np.ndarray | None = None,
+        parity: int = 0,
+        max_slot_end: int = 0,
+        active_pages: int = 0,
+        use_active_pt_slice: bool = False,
+    ) -> None:
+        """Update stable decode buffers. A zero active batch prepares capture."""
+        if bucket <= 0 or not 0 <= actual_bs <= bucket or (actual_bs == 0 and not for_graph_replay):
+            raise ValueError("invalid decode batch or capture bucket")
+        if actual_bs == 0:
+            self.dec_token_ids_gpu[:bucket].zero_()
+            self.dec_positions_gpu[:bucket].zero_()
+            self.dec_rope_positions_gpu[:bucket].zero_()
+            self.dec_req_slot_ids_gpu[:bucket].fill_(self.dummy_slot)
+            self.dec_seq_lens_gpu[:bucket].zero_()
+            self.dec_mode_gpu.zero_()
+            return
+        if (
+            tok_np is None
+            or pos_np is None
+            or slot_np is None
+            or seq_lens_np is None
+        ):
+            raise ValueError("missing live decode metadata")
+        num_seqs = actual_bs
+        db = self.max_graph_bucket
+        io = self._dec_io_np[parity]
+        io[0:num_seqs] = tok_np
+        io[db : db + num_seqs] = pos_np
+        io[2 * db : 2 * db + num_seqs] = slot_np
+        io[3 * db : 3 * db + num_seqs] = seq_lens_np
+        if bucket > num_seqs:
+            io[num_seqs:bucket] = 0
+            io[db + num_seqs : db + bucket] = 0
+            io[2 * db + num_seqs : 2 * db + bucket] = self.dummy_slot
+            io[3 * db + num_seqs : 3 * db + bucket] = 0
+        io[self._dec_mode_offset] = 1 if use_dev_tok else 0
+        dec_rp = self._dec_rope_positions_np[parity]
+        dec_rp[:num_seqs] = np.maximum(0, pos_np + self._slot_mrope_deltas_np[slot_np])
+        if bucket > num_seqs:
+            dec_rp[num_seqs:bucket] = 0
+        self.dec_rope_positions_gpu[:bucket].copy_(
+            self.dec_rope_positions_cpu[parity, :bucket], non_blocking=True
+        )
+        if use_active_pt_slice:
+            self.dec_io_gpu[: self._dec_pt_offset].copy_(
+                self.dec_io_cpu[parity, : self._dec_pt_offset], non_blocking=True
+            )
+            self.page_table_gpu[:max_slot_end, :active_pages].copy_(
+                self.page_table_cpu[parity][:max_slot_end, :active_pages],
+                non_blocking=True,
+            )
+        else:
+            io_end = self._dec_pt_offset + max_slot_end * self.max_pages_per_seq
+            self.dec_io_gpu[:io_end].copy_(
+                self.dec_io_cpu[parity, :io_end], non_blocking=True
+            )
+
     def _run_decode_bucket_forward(self, bucket: int) -> None:
         eps = self.config.rms_norm_eps
         sm_scale = self.config.head_dim**-0.5
@@ -2467,11 +2535,7 @@ class Qwen4StepRunner:
 
         if self.expert_offload_layers > 0:
             for b in buckets:
-                self.dec_token_ids_gpu[:b].zero_()
-                self.dec_positions_gpu[:b].zero_()
-                self.dec_rope_positions_gpu[:b].zero_()
-                self.dec_req_slot_ids_gpu[:b].fill_(self.dummy_slot)
-                self.dec_seq_lens_gpu[:b].zero_()
+                self.refresh_decode_metadata(0, b, for_graph_replay=True)
                 self._run_decode_bucket_forward(b)
             if self.verify_buckets:
                 width = self.num_spec_tokens + 1
@@ -2503,11 +2567,7 @@ class Qwen4StepRunner:
         graph_pool = torch.cuda.graph_pool_handle()
         capture_stream = self._graph_capture_stream()
         for b in buckets:
-            self.dec_token_ids_gpu[:b].zero_()
-            self.dec_positions_gpu[:b].zero_()
-            self.dec_rope_positions_gpu[:b].zero_()
-            self.dec_req_slot_ids_gpu[:b].fill_(self.dummy_slot)
-            self.dec_seq_lens_gpu[:b].zero_()
+            self.refresh_decode_metadata(0, b, for_graph_replay=True)
             capture_stream.wait_stream(torch.cuda.current_stream(self.device))
             with torch.cuda.stream(capture_stream):
                 for _ in range(2):
@@ -2820,7 +2880,6 @@ class Qwen4StepRunner:
         max_seq_len = int(seq_lens_np.max()) if num_seqs > 0 else 0
         active_pages = min(self.max_pages_per_seq, max(1, (max_seq_len + 15) // 16 + 1))
         use_active_pt_slice = active_pages * 2 < self.max_pages_per_seq
-        pt_end = max_slot_end * self.max_pages_per_seq
         if use_active_pt_slice:
             np.copyto(
                 self._page_table_np[parity][:max_slot_end, :active_pages],
@@ -2832,45 +2891,24 @@ class Qwen4StepRunner:
         self.start_events[parity].record()
         if is_decode:
             bucket = select_decode_bucket(num_seqs, self.max_graph_bucket)
-            db = self.max_graph_bucket
-            io = self._dec_io_np[parity]
-            io[0:num_seqs] = tok_np
-            io[db : db + num_seqs] = pos_np
-            io[2 * db : 2 * db + num_seqs] = slot_np
-            io[3 * db : 3 * db + num_seqs] = seq_lens_np
-            if bucket > num_seqs:
-                io[num_seqs:bucket] = 0
-                io[db + num_seqs : db + bucket] = 0
-                io[2 * db + num_seqs : 2 * db + bucket] = self.dummy_slot
-                io[3 * db + num_seqs : 3 * db + bucket] = 0
-            io[self._dec_mode_offset] = 1 if header.flags & STEP_FLAG_DEVICE_TOKENS else 0
-            dec_rp = self._dec_rope_positions_np[parity]
-            dec_rp[:num_seqs] = np.maximum(0, pos_np + self._slot_mrope_deltas_np[slot_np])
-            if bucket > num_seqs:
-                dec_rp[num_seqs:bucket] = 0
-            self.dec_rope_positions_gpu[:bucket].copy_(
-                self.dec_rope_positions_cpu[parity, :bucket], non_blocking=True
+            used_decode_graph = bucket in self.decode_graphs
+            self.refresh_decode_metadata(
+                num_seqs, bucket,
+                for_graph_replay=used_decode_graph,
+                use_dev_tok=bool(header.flags & STEP_FLAG_DEVICE_TOKENS),
+                tok_np=tok_np,
+                pos_np=pos_np,
+                slot_np=slot_np,
+                seq_lens_np=seq_lens_np,
+                parity=parity,
+                max_slot_end=max_slot_end,
+                active_pages=active_pages,
+                use_active_pt_slice=use_active_pt_slice,
             )
-            if use_active_pt_slice:
-                self.dec_io_gpu[: self._dec_pt_offset].copy_(
-                    self.dec_io_cpu[parity, : self._dec_pt_offset], non_blocking=True
-                )
-                self.page_table_gpu[:max_slot_end, :active_pages].copy_(
-                    self.page_table_cpu[parity][:max_slot_end, :active_pages],
-                    non_blocking=True,
-                )
-            else:
-                io_end = self._dec_pt_offset + pt_end
-                self.dec_io_gpu[:io_end].copy_(
-                    self.dec_io_cpu[parity, :io_end], non_blocking=True
-                )
-
-            if bucket in self.decode_graphs:
+            if used_decode_graph:
                 self.decode_graphs[bucket].replay()
-                used_decode_graph = True
             else:
                 self._run_decode_bucket_forward(bucket)
-                used_decode_graph = False
             if self.exec_auditor.enabled:
                 self.exec_auditor.record_graph_step(
                     phase="decode",
