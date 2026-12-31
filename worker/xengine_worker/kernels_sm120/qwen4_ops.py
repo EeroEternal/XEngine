@@ -265,7 +265,7 @@ def _hc_down_gemv_260cta_kernel(
             elif HAS_INJECT:
                 v = dot.to(tl.bfloat16)
                 tl.store(inj_ptr + m_i * stride_inj + (n - 256), v)
-                tl.store(di_ptr + m_i * stride_di + n * DI_COL_STRIDE, v)
+                tl.store(di_ptr + m_i * stride_di + n.to(tl.int64) * DI_COL_STRIDE, v)
 
 
 @triton.jit
