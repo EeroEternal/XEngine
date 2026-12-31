@@ -507,3 +507,59 @@ def test_graph_guard_hot_reload_blocks_replaced_runner_tensor(monkeypatch):
     assert not result["ok"]
     assert result["dirty"]
     assert "XEngine-Graph-01" in result["error"]
+
+
+def test_ascend_generation_detection_and_capture_fallback_rollback() -> None:
+    import numpy as np
+
+    from xengine_worker.graph_lifecycle import (
+        ASCEND_CAPTURE_FALLBACK_MODES,
+        capture_with_fallback_and_rollback,
+        default_ascend_capture_modes,
+        detect_ascend_generation,
+    )
+
+    assert detect_ascend_generation("Ascend950PR") == "A5"
+    assert detect_ascend_generation("Ascend950DT") == "A5"
+    assert detect_ascend_generation("Ascend910_9392") == "A3"
+    assert detect_ascend_generation("Ascend910B4") == "A2"
+    assert detect_ascend_generation("other") == "unknown"
+    assert default_ascend_capture_modes("A5") == ASCEND_CAPTURE_FALLBACK_MODES
+    assert default_ascend_capture_modes("unknown") == ("static-eager",)
+
+    # Simulate live static KV buffer mutated during failed npu-graph attempt and successful npugraph-ex.
+    live_kv = np.array([10, 20, 30, 40], dtype=np.int32)
+    cleanups: list[int] = []
+
+    def _attempt(mode: str) -> str:
+        live_kv[:] = -999
+        if mode == "npu-graph":
+            raise RuntimeError("EE1017 sub-stream capture failure")
+        return f"captured:{mode}"
+
+    res = capture_with_fallback_and_rollback(
+        default_ascend_capture_modes("A5"),
+        _attempt,
+        snapshot_buffers=(live_kv,),
+        cleanup_fn=lambda: cleanups.append(1),
+    )
+    assert res.selected_mode == "npugraph-ex"
+    assert res.artifact == "captured:npugraph-ex"
+    assert len(res.attempts) == 2
+    assert not res.attempts[0].succeeded and "EE1017" in res.attempts[0].error
+    assert res.attempts[1].succeeded
+    assert len(cleanups) == 1
+    assert np.array_equal(live_kv, np.array([10, 20, 30, 40], dtype=np.int32))
+
+    # All modes fail -> buffer still restored bit-for-bit and RuntimeError lists every attempt.
+    def _always_fail(mode: str) -> str:
+        live_kv[:] = 777
+        raise RuntimeError(f"boom:{mode}")
+
+    with pytest.raises(RuntimeError, match="npu-graph: boom:npu-graph.*static-eager: boom:static-eager"):
+        capture_with_fallback_and_rollback(
+            ("npu-graph", "static-eager"),
+            _always_fail,
+            snapshot_buffers=(live_kv,),
+        )
+    assert np.array_equal(live_kv, np.array([10, 20, 30, 40], dtype=np.int32))
