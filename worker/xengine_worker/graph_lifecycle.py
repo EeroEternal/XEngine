@@ -403,3 +403,127 @@ class GraphLifecycleRegistry:
                 )
             )
         return self.active_stages()
+
+
+ASCEND_CAPTURE_FALLBACK_MODES: tuple[str, ...] = (
+    "npu-graph",
+    "npugraph-ex",
+    "torchair-aclgraph",
+    "static-eager",
+)
+
+
+@dataclass(frozen=True)
+class GraphCaptureAttempt:
+    """Audit record for one attempted capture mode in `capture_with_fallback_and_rollback`."""
+
+    mode: str
+    succeeded: bool
+    error: str = ""
+
+
+@dataclass(frozen=True)
+class GraphCaptureFallbackResult:
+    """Outcome of tiered graph capture with guaranteed static-buffer snapshot rollback."""
+
+    selected_mode: str
+    artifact: Any
+    attempts: tuple[GraphCaptureAttempt, ...]
+
+
+def detect_ascend_generation(soc_name: str) -> str:
+    """Classify an Ascend SoC string into `'A5'` (950), `'A3'` (910_93/910C), `'A2'` (910B), or `'unknown'`."""
+    lower = str(soc_name or "").strip().lower()
+    if "950" in lower or "arch35" in lower:
+        return "A5"
+    if "910_93" in lower or "910c" in lower:
+        return "A3"
+    if "910b" in lower:
+        return "A2"
+    return "unknown"
+
+
+def default_ascend_capture_modes(generation: str) -> tuple[str, ...]:
+    """Return ordered capture fallback chain for an Ascend generation (`A2`/`A3`/`A5`)."""
+    if generation in ("A2", "A3", "A5"):
+        return ASCEND_CAPTURE_FALLBACK_MODES
+    return ("static-eager",)
+
+
+def _snapshot_buffer(buf: Any) -> Any:
+    if hasattr(buf, "detach") and callable(buf.detach):
+        return buf.detach().clone()
+    if hasattr(buf, "copy") and callable(buf.copy):
+        return buf.copy()
+    raise TypeError(f"snapshot buffer {type(buf).__name__} must support clone() or copy()")
+
+
+def _restore_buffer(buf: Any, saved: Any) -> None:
+    if hasattr(buf, "copy_") and callable(buf.copy_):
+        buf.copy_(saved)
+        return
+    if hasattr(buf, "__setitem__"):
+        buf[...] = saved
+        return
+    raise TypeError(f"snapshot buffer {type(buf).__name__} must support copy_() or slice assignment")
+
+
+def capture_with_fallback_and_rollback(
+    modes: Sequence[str],
+    attempt_fn: Callable[[str], Any],
+    *,
+    snapshot_buffers: Sequence[Any] = (),
+    cleanup_fn: Callable[[], None] | None = None,
+) -> GraphCaptureFallbackResult:
+    """Try capture `modes` in order while guaranteeing static buffers are restored after every attempt.
+
+    Snapshots every tensor/array in `snapshot_buffers` prior to capture and restores it inside
+    `finally` after each mode attempt (whether warmup/capture succeeds or fails) so live KV
+    and recurrent states are never polluted by graph warmup or partial-capture failures.
+    """
+    mode_list = tuple(str(m) for m in modes)
+    if not mode_list:
+        raise ValueError("modes must be a non-empty sequence of capture mode names")
+
+    saved_buffers = [_snapshot_buffer(buf) for buf in snapshot_buffers]
+    attempts: list[GraphCaptureAttempt] = []
+    for mode in mode_list:
+        restore_errors: list[str] = []
+        try:
+            artifact = attempt_fn(mode)
+        except Exception as exc:
+            attempts.append(GraphCaptureAttempt(mode=mode, succeeded=False, error=str(exc)))
+            if cleanup_fn is not None:
+                cleanup_fn()
+        else:
+            attempts.append(GraphCaptureAttempt(mode=mode, succeeded=True))
+            for idx, (buf, saved) in enumerate(zip(snapshot_buffers, saved_buffers, strict=True)):
+                try:
+                    _restore_buffer(buf, saved)
+                except Exception as restore_exc:
+                    restore_errors.append(f"buffer[{idx}]: {restore_exc}")
+            if restore_errors:
+                raise RuntimeError(
+                    f"failed to restore snapshot buffers after mode={mode}: {'; '.join(restore_errors)}"
+                )
+            return GraphCaptureFallbackResult(
+                selected_mode=mode,
+                artifact=artifact,
+                attempts=tuple(attempts),
+            )
+        finally:
+            if not attempts or not attempts[-1].succeeded:
+                for idx, (buf, saved) in enumerate(
+                    zip(snapshot_buffers, saved_buffers, strict=True)
+                ):
+                    try:
+                        _restore_buffer(buf, saved)
+                    except Exception as restore_exc:
+                        restore_errors.append(f"buffer[{idx}]: {restore_exc}")
+                if restore_errors:
+                    raise RuntimeError(
+                        f"failed to restore snapshot buffers after mode={mode}: {'; '.join(restore_errors)}"
+                    )
+
+    summary = "; ".join(f"{a.mode}: {a.error}" for a in attempts)
+    raise RuntimeError(f"all graph capture fallback modes failed ({summary})")

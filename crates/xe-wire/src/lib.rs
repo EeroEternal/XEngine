@@ -188,6 +188,10 @@ pub enum StepOpcode {
     KvTransfer = 4,
     EncodeMultimodal = 5,
     UpdateEpReplicas = 6,
+    /// Release worker VMM physical memory while keeping reserved VAs pinned.
+    Sleep = 7,
+    /// Rebind worker VMM physical memory at reserved VAs and restore backed-up regions.
+    Wake = 8,
     Shutdown = 99,
 }
 
