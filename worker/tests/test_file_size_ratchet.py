@@ -48,8 +48,6 @@ GOVERNED_EXTENSIONS: frozenset[str] = frozenset(
 # High-water-mark allowlist for existing oversized files (EeroEternal/XEngine#191).
 # Values MUST match exact line counts and may only shrink or be removed.
 OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
-    "crates/xe-server/src/serve.rs": 3774,
-    "crates/xe-server/src/serve/cli.rs": 2010,
     "worker/tests/phase3/bench_sm120_qwen35_route_a_ops.py": 4117,
     "worker/tests/test_ascend_dsv41_ops.py": 6220,
     "worker/tests/test_ascend_qwen4_ops.py": 3772,
