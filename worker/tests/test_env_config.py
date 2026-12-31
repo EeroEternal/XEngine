@@ -812,3 +812,10 @@ def test_parse_vision_cache_max_mib() -> None:
         parse_vision_cache_max_mib({"XENGINE_VISION_CACHE_MAX_MIB": "not_an_int"})
         == DEFAULT_VISION_CACHE_MAX_MIB
     )
+
+
+@pytest.mark.parametrize("env,expected", [({}, False), ({"XENGINE_GRAPH_PTR_GUARD": "1"}, True)])
+def test_graph_ptr_guard(env, expected) -> None:
+    cfg = WorkerRuntimeConfig.from_env(env)
+    assert cfg.graph_ptr_guard is expected
+    assert f"graph_ptr_guard={int(expected)} " in cfg.format_log_line()

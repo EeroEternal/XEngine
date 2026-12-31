@@ -45,6 +45,8 @@ class HotReloadCudaGraphTest(unittest.TestCase):
                 self.assertTrue(torch.equal(module.step(x), output))
 
         runner = Runner()
+        runner.runtime_config = types.SimpleNamespace(graph_ptr_guard=True)
+        runner.tokens = x
         manager = HotReloadManager()
         patch = dict(
             module_name=name, original_source=original, new_source="def step(x): return x + 2"
