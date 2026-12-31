@@ -20,18 +20,34 @@ cargo build --release
 
 ### 2. Prepare the SM120 GPU Worker Environment (`8 × RTX 6000D` / `RTX 5090`)
 
-SM120 models import `evokernels.sm120` from the pinned 0.2.10 wheel. Both
+SM120 models import `evokernels.sm120` from the pinned 0.2.11+gdn.4802f67d wheel. Both
 SM120 Dockerfiles install it offline. For a source checkout, run the following
 in the worker Python environment before starting the server.
 
 ```bash
 (cd worker/third_party && sha256sum -c evokernels.sha256 && \
-  python3 -m pip install --no-index --no-deps --force-reinstall evokernels-0.2.10-py3-none-any.whl)
+  python3 -m pip install --no-index --no-deps --force-reinstall evokernels-0.2.11+gdn.4802f67d-py3-none-any.whl)
 ```
 
 The checked-in SM120 sources remain available to Evolith and static checks.
 They are excluded from the worker distribution. Changes to them require a
 matching wheel and checksum. Restart the worker to load a new wheel.
+
+The local wheel uses the EvoKernels 0.2.11 inventory with the SM120 chain
+verification kernel from `c14d888`. To reproduce the checked-in artifact,
+set `E` to a checkout of EvoKernels containing both commits and run the
+following from the XEngine root with uv 0.13.10.
+
+```bash
+X="$PWD"
+work=$(mktemp -d)
+git -C "$E" archive 23d6ffc650edcdfd8b526fee63de52ce2dc79e62 | tar -xf - -C "$work"
+file=src/evokernels/sm120/csrc/qwen35_ops_kernels.cu
+git -C "$E" show c14d88891afafaaf6baa934e20d7b4e6cd52fc97:"$file" >"$work/$file"
+sed -i 's/^version = "0.2.11"$/version = "0.2.11+gdn.4802f67d"/' "$work/pyproject.toml"
+uv build --wheel "$work" -o "$work/dist"
+(cd "$work/dist" && sha256sum -c "$X/worker/third_party/evokernels.sha256")
+```
 
 Reference container stack: `vllm/vllm-openai:v0.31.0` (`torch==2.13.0+cu130`, CUDA `13.0`) overlaid with the deterministic SHA256-verified SM120 FlashInfer bundle (`b12x`, `sm12x_mega_gate`, `sm120_dsa_indexer`):
 
