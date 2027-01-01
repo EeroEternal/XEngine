@@ -223,6 +223,51 @@ pub(super) enum LoopCommand {
     Shutdown,
 }
 
+/// Atomically transition `Ready` or `Sleeping` into `Draining` via a CAS loop so a
+/// concurrent `Ready <-> Sleeping` transition cannot make `drain()` / `shutdown()`
+/// miss the state update.
+pub(super) fn transition_to_draining(state: &AtomicU8) {
+    let mut cur = state.load(Ordering::Acquire);
+    while matches!(
+        EngineState::from_u8(cur),
+        EngineState::Ready | EngineState::Sleeping
+    ) {
+        match state.compare_exchange_weak(
+            cur,
+            EngineState::Draining as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// Conditional `Ready -> Sleeping` transition that preserves concurrent `Draining` / `Faulted`.
+pub(super) fn transition_ready_to_sleeping(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            EngineState::Ready as u8,
+            EngineState::Sleeping as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
+
+/// Conditional `Sleeping -> Ready` transition that preserves concurrent `Draining` / `Faulted`.
+pub(super) fn transition_sleeping_to_ready(state: &AtomicU8) -> bool {
+    state
+        .compare_exchange(
+            EngineState::Sleeping as u8,
+            EngineState::Ready as u8,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .is_ok()
+}
+
 /// Handle cloned into the HTTP layer.
 #[derive(Clone)]
 pub struct ServeLoopHandle {
@@ -340,23 +385,7 @@ impl ServeLoopHandle {
     /// Enter `Draining`: reject new admissions while keeping workers, `/health == 200`,
     /// and `/metrics` alive until [`Self::shutdown`] is invoked on process termination.
     pub fn drain(&self) {
-        if self
-            .state
-            .compare_exchange(
-                EngineState::Ready as u8,
-                EngineState::Draining as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            let _ = self.state.compare_exchange(
-                EngineState::Sleeping as u8,
-                EngineState::Draining as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
+        transition_to_draining(&self.state);
         if let Ok(guard) = self.tx.lock() {
             let _ = guard.try_send(LoopCommand::Drain);
         }
@@ -511,23 +540,7 @@ impl ServeLoopHandle {
 
     /// Stop the loop thread (cancelling any remaining requests) and tear down the engine.
     pub fn shutdown(&self) {
-        if self
-            .state
-            .compare_exchange(
-                EngineState::Ready as u8,
-                EngineState::Draining as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .is_err()
-        {
-            let _ = self.state.compare_exchange(
-                EngineState::Sleeping as u8,
-                EngineState::Draining as u8,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            );
-        }
+        transition_to_draining(&self.state);
         if let Ok(guard) = self.tx.lock() {
             let _ = guard.try_send(LoopCommand::Shutdown);
         }
