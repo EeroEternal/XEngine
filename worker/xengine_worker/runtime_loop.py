@@ -556,6 +556,10 @@ class RuntimeLoop:
                 )
                 if args.rank == 0:
                     print(diag.format_report(), flush=True)
+                else:
+                    rank_warns = diag.format_rank_capacity_warnings(args.rank)
+                    if rank_warns:
+                        print(rank_warns, flush=True)
                 if not diag.ok:
                     raise UnsupportedCombinationError(diag.format_report())
                 is_sail = (

@@ -833,3 +833,104 @@ def test_runtime_loop_passes_live_device_memory_to_preflight() -> None:
     assert "torch.cuda.mem_get_info" in runtime_loop_src
     assert "device_total_bytes=device_total_bytes" in runtime_loop_src
     assert "device_free_bytes=device_free_bytes" in runtime_loop_src
+    assert "diag.format_rank_capacity_warnings(args.rank)" in runtime_loop_src
+
+
+def test_nonzero_rank_capacity_warnings_surface_rank1_shortfall_only(tmp_path: Path) -> None:
+    gib = 1 << 30
+    # 80 GiB coarse index across 8 ranks -> 10 GiB/device: fits rank 0 (64 GiB free), fails rank 1 (8 GiB free).
+    model_dir = _write_model_dir(
+        tmp_path / "rank_skew",
+        config={
+            "model_type": "deepseek_v41",
+            "quantization_config": {"quant_method": "fp8"},
+        },
+        total_size=80 * gib,
+    )
+    diag_r0 = run_startup_diagnostics(
+        model_dir=model_dir,
+        backend="ascend",
+        world_size=8,
+        device_total_bytes=64 * gib,
+        device_free_bytes=64 * gib,
+    )
+    diag_r1 = run_startup_diagnostics(
+        model_dir=model_dir,
+        backend="ascend",
+        world_size=8,
+        device_total_bytes=64 * gib,
+        device_free_bytes=8 * gib,
+    )
+    assert diag_r0.ok is True and diag_r1.ok is True
+    # Rank 0 has headroom: rank-local capacity helper emits nothing (coarse notice stays on rank 0 full report).
+    assert diag_r0.format_rank_capacity_warnings(0) == ""
+    # Rank 1 is tight on free HBM: emits only rank-tagged capacity warning without repeating full report.
+    r1_text = diag_r1.format_rank_capacity_warnings(1)
+    assert "[xengine-preflight] [rank 1] WARNING:" in r1_text
+    assert "90% capacity threshold" in r1_text
+    assert "another process may hold HBM" in r1_text
+    assert "status=PASS" not in r1_text
+
+
+def test_zero_device_free_bytes_warns_without_falling_back_to_total_or_divzero(
+    tmp_path: Path,
+) -> None:
+    gib = 1 << 30
+    model_dir = _write_model_dir(
+        tmp_path / "zero_free",
+        config={
+            "model_type": "deepseek_v41",
+            "quantization_config": {"quant_method": "fp8"},
+        },
+        total_size=8 * gib,
+    )
+    diag = run_startup_diagnostics(
+        model_dir=model_dir,
+        backend="ascend",
+        world_size=8,
+        device_total_bytes=64 * gib,
+        device_free_bytes=0,
+    )
+    assert diag.ok is True
+    assert diag.weight_footprint is not None
+    assert diag.weight_footprint.available_basis == "free"
+    assert diag.weight_footprint.available_bytes == 0
+    assert diag.weight_footprint.fraction_of_available is None
+    assert any(
+        "0.0 GiB free HBM" in w and "90% capacity threshold" in w for w in diag.warnings
+    ), diag.warnings
+    assert "[rank 1] WARNING:" in diag.format_rank_capacity_warnings(1)
+    # JSON serialization must stay strictly finite (no NaN / Infinity).
+    serialized = json.dumps(diag.to_dict(), allow_nan=False)
+    payload = json.loads(serialized)
+    assert payload["weight_footprint"]["available_gib"] == 0.0
+    assert payload["weight_footprint"]["fraction_of_available"] is None
+
+
+@pytest.mark.parametrize(
+    "bad_gib",
+    [1e308, float("inf"), float("-inf"), float("nan"), -4.0, 0.0],
+)
+def test_overflowing_or_invalid_device_hbm_gib_does_not_crash_preflight(
+    tmp_path: Path, bad_gib: float
+) -> None:
+    gib = 1 << 30
+    model_dir = _write_model_dir(
+        tmp_path / "bad_hbm",
+        config={
+            "model_type": "deepseek_v41",
+            "quantization_config": {"quant_method": "fp8"},
+        },
+        total_size=8 * gib,
+    )
+    diag = run_startup_diagnostics(
+        model_dir=model_dir,
+        backend="ascend",
+        world_size=8,
+        device_hbm_gib=bad_gib,
+    )
+    assert diag.ok is True
+    assert diag.weight_footprint is not None
+    assert diag.weight_footprint.available_bytes is None
+    assert any("ignoring invalid device_hbm_gib" in w for w in diag.warnings)
+    json.dumps(diag.to_dict(), allow_nan=False)

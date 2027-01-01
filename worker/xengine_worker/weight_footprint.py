@@ -59,6 +59,12 @@ def _positive_int(value: Any) -> int | None:
     return value
 
 
+def _non_negative_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return None
+    return value
+
+
 def _normalize_quant_scheme(value: Any) -> str:
     token = str(value).strip().lower()
     if not token:
@@ -547,7 +553,7 @@ class WeightFootprint:
 
     @property
     def fraction_of_available(self) -> float | None:
-        if not self.available_bytes:
+        if self.available_bytes is None or self.available_bytes <= 0:
             return None
         return self.estimated_device_bytes / float(self.available_bytes)
 
@@ -602,7 +608,7 @@ def estimate_weight_footprint(
     norm_precision = str(precision or "unknown").strip().lower()
     norm_spec = str(spec_method or "none").strip().lower()
     total_device = _positive_int(device_total_bytes)
-    free_device = _positive_int(device_free_bytes)
+    free_device = _non_negative_int(device_free_bytes)
     if free_device is not None:
         available = free_device
         basis: str | None = "free"
@@ -761,17 +767,10 @@ def estimate_weight_footprint(
     )
 
 
-def _weight_footprint_warnings(fp: WeightFootprint) -> list[str]:
-    messages: list[str] = []
-    if fp.coarse:
-        messages.append(
-            "weight footprint estimate is (coarse): shard headers were unavailable, so "
-            "metadata.total_size was divided by world_size without per-tensor sharding or "
-            "offload modelling; actual per-device usage may differ"
-        )
-    fraction = fp.fraction_of_available
-    if fraction is None:
-        return messages
+def _weight_footprint_capacity_warnings(fp: WeightFootprint) -> list[str]:
+    """Return capacity/headroom advisory warnings for `fp` (excluding coarse-source notices)."""
+    if fp.available_bytes is None:
+        return []
     est_gib = fp.estimated_device_bytes / float(1 << 30)
     avail_gib = fp.available_bytes / float(1 << 30)
     basis_label = (
@@ -780,7 +779,25 @@ def _weight_footprint_warnings(fp: WeightFootprint) -> list[str]:
         else "total HBM configured for the device"
     )
     source = f"source={fp.source}" + (" (coarse)" if fp.coarse else "")
-    if fraction > _WEIGHT_BUDGET_FRACTION:
+    fraction = fp.fraction_of_available
+    if fp.available_bytes == 0:
+        if fp.estimated_device_bytes <= 0:
+            return []
+        reason = (
+            f"estimated weight footprint {est_gib:.1f} GiB/device cannot fit in "
+            f"0.0 GiB {basis_label} ({source}), above the 90% capacity threshold"
+        )
+        if (
+            fp.device_free_bytes is not None
+            and fp.device_total_bytes is not None
+            and fp.device_free_bytes < fp.device_total_bytes
+        ):
+            reason += (
+                f"; the device reports {fp.device_free_bytes / float(1 << 30):.1f} GiB free of "
+                f"{fp.device_total_bytes / float(1 << 30):.1f} GiB total, so another process may "
+                "hold HBM"
+            )
+    elif fraction is not None and fraction > _WEIGHT_BUDGET_FRACTION:
         reason = (
             f"estimated weight footprint {est_gib:.1f} GiB/device is {fraction * 100:.1f}% of "
             f"{avail_gib:.1f} GiB {basis_label} ({source}), above the 90% capacity threshold"
@@ -795,14 +812,14 @@ def _weight_footprint_warnings(fp: WeightFootprint) -> list[str]:
                 f"{fp.device_total_bytes / float(1 << 30):.1f} GiB total, so another process may "
                 "hold HBM"
             )
-    elif fraction > _WEIGHT_ADVISORY_THRESHOLD_FRACTION:
+    elif fraction is not None and fraction > _WEIGHT_ADVISORY_THRESHOLD_FRACTION:
         reason = (
             f"estimated weight footprint {est_gib:.1f} GiB/device is {fraction * 100:.1f}% of "
             f"{avail_gib:.1f} GiB {basis_label} ({source}), above the 81% advisory threshold "
             "(90% of available HBM)"
         )
     else:
-        return messages
+        return []
     advice = (
         "Reduce per-device weight with offload knobs (for example "
         "XENGINE_ASCEND_ENGRAM_CPU_OFFLOAD=1, XENGINE_DSV41_HOST_EXPERT_LAYERS, "
@@ -815,7 +832,18 @@ def _weight_footprint_warnings(fp: WeightFootprint) -> list[str]:
         else "Checkpoint is not detected as pre-quantized; online quantization may shrink the "
         "resident footprint."
     )
-    messages.append(f"{reason}; {advice} {quant_note}")
+    return [f"{reason}; {advice} {quant_note}"]
+
+
+def _weight_footprint_warnings(fp: WeightFootprint) -> list[str]:
+    messages: list[str] = []
+    if fp.coarse:
+        messages.append(
+            "weight footprint estimate is (coarse): shard headers were unavailable, so "
+            "metadata.total_size was divided by world_size without per-tensor sharding or "
+            "offload modelling; actual per-device usage may differ"
+        )
+    messages.extend(_weight_footprint_capacity_warnings(fp))
     return messages
 
 

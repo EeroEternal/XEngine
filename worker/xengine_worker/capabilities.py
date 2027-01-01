@@ -26,8 +26,10 @@ from xengine_worker.weight_footprint import (
     WeightFootprint as WeightFootprint,
     _detect_modelslim_precision,
     _format_weight_footprint_line,
+    _non_negative_int,
     _normalize_precision,
     _positive_int,
+    _weight_footprint_capacity_warnings,
     _weight_footprint_warnings,
     estimate_weight_bytes as estimate_weight_bytes,
     estimate_weight_footprint as estimate_weight_footprint,
@@ -488,6 +490,28 @@ class StartupDiagnostics:
             lines.append(f"[xengine-preflight] ERROR: {err}")
         return "\n".join(lines)
 
+    def format_rank_capacity_warnings(self, rank: int) -> str:
+        """Format rank-local HBM capacity warnings for non-zero ranks without repeating full preflight."""
+        if self.weight_footprint is None:
+            return ""
+        cap_warnings = _weight_footprint_capacity_warnings(self.weight_footprint)
+        if not cap_warnings:
+            return ""
+        return "\n".join(
+            f"[xengine-preflight] [rank {rank}] WARNING: {warn}" for warn in cap_warnings
+        )
+
+
+def _gib_to_bytes(value: float | None) -> int | None:
+    if value is None or isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    scaled = float(value) * float(1 << 30)
+    if not math.isfinite(scaled):
+        return None
+    return int(round(scaled))
+
 
 def run_startup_diagnostics(
     *,
@@ -603,10 +627,16 @@ def run_startup_diagnostics(
             )
         if model_dir is not None:
             total_bytes = _positive_int(device_total_bytes)
-            free_bytes = _positive_int(device_free_bytes)
+            free_bytes = _non_negative_int(device_free_bytes)
             if total_bytes is None and device_hbm_gib is not None and free_bytes is None:
-                if math.isfinite(device_hbm_gib) and device_hbm_gib > 0:
-                    total_bytes = int(round(device_hbm_gib * (1 << 30)))
+                converted = _gib_to_bytes(device_hbm_gib)
+                if converted is not None:
+                    total_bytes = converted
+                else:
+                    warnings.append(
+                        f"ignoring invalid device_hbm_gib={device_hbm_gib!r}; "
+                        "expected a finite positive number"
+                    )
             try:
                 weight_footprint = estimate_weight_footprint(
                     model_dir,
