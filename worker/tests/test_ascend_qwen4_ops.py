@@ -20,6 +20,12 @@ from xengine_worker.models._qwen4_common import (
 )
 
 
+def _read_qwen4_ascend_source() -> str:
+    models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
+    paths = [models_dir / "qwen4_ascend.py", *sorted((models_dir / "_qwen4_ascend").glob("*.py"))]
+    return "\n".join(p.read_text(encoding="utf-8") for p in paths)
+
+
 def _has_npu() -> bool:
     try:
         import torch
@@ -1085,7 +1091,7 @@ def test_qwen4_ascend_hybrid_apc_and_longctx_contract() -> None:
 
     # 2. Qwen4AscendStepRunner supports num_recurrent_checkpoints > 0 and c=16 longctx verify graphs
     models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
-    runner_src = (models_dir / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     mtp_src = (models_dir / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
     assert "does not yet support --enable-prefix-caching" not in runner_src
     assert "_build_apc_step_plan" in runner_src
@@ -1255,7 +1261,7 @@ def test_qwen4_ascend_modelslim_and_910b4_contracts(tmp_path: Path) -> None:
     assert "pipe.InitBuffer(ub, 148 * 1024);" in ascend_k_src
 
     # 3. ModelSlim index + W8A8_DYNAMIC wiring present in runner, weights module, & vision
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     weights_src = (worker_root / "models" / "_qwen4_ascend_weights.py").read_text(encoding="utf-8")
     vision_src = (worker_root / "multimodal" / "qwen4_vision.py").read_text(encoding="utf-8")
     assert "quant_model_weights.safetensors.index.json" in weights_src
@@ -1619,7 +1625,7 @@ def test_qwen4_ascend_fused_verify_mtp_policy_and_contracts() -> None:
         encoding="utf-8"
     )
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
-    runner_src = (root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
 
     # K=4 aligns with the 4-slot rollback buffer; K>4 must fall back to CPU path
     assert classify_qwen4_fused_verify_mtp_regime(
@@ -1750,12 +1756,7 @@ def test_qwen4_ascend_prefill_graph_policy_and_contracts() -> None:
         is None
     )
 
-    runner_src = (
-        Path(__file__).resolve().parents[1]
-        / "xengine_worker"
-        / "models"
-        / "qwen4_ascend.py"
-    ).read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     mtp_src = (
         Path(__file__).resolve().parents[1]
         / "xengine_worker"
@@ -1879,12 +1880,7 @@ def test_qwen4_mtp_contig_kv_cap_blocks_short_graph_truncation() -> None:
             is None
         )
 
-    runner_src = (
-        Path(__file__).resolve().parents[1]
-        / "xengine_worker"
-        / "models"
-        / "qwen4_ascend.py"
-    ).read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     mtp_src = (
         Path(__file__).resolve().parents[1]
         / "xengine_worker"
@@ -1931,7 +1927,7 @@ def test_qwen4_ascend_gdn_splitv_policy_and_contracts() -> None:
         root / "kernels_ascend" / "csrc" / "torch_bridge.cpp"
     ).read_text(encoding="utf-8")
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
-    runner_src = (root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
 
     # Ratchet: splitv kernel uses SyncAll<true>() so it must stay in the MIX TU, not AIV-only TU
     assert "qwen4_gdn_delta_recurrence_splitv_gated_norm" in mix_kernel_src
@@ -2031,7 +2027,7 @@ def test_qwen4_adaptive_mtp_dual_width_and_warm_replay_contract() -> None:
     )
 
     root = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
-    runner_src = (root / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     mtp_src = (root / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
 
     assert "self.verify_graphs_high_batch" in runner_src
@@ -2123,7 +2119,7 @@ def test_qwen4_p2p_ar_hc_fusion_policy_and_contracts() -> None:
     )
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
 
@@ -2230,7 +2226,7 @@ def test_qwen4_packed_step_io_layout_and_contracts() -> None:
     )
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
     assert "self.ops.unpack_step_inputs(" in runner_src
     assert "self.ops.stage_prefill_mtp(" in runner_src
@@ -2301,7 +2297,7 @@ def test_qwen4_ascend_prefill_hc_and_apc_gdn_graph_contract() -> None:
     bridge_src = (worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp").read_text(
         encoding="utf-8"
     )
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
     assert "qwen4_grouped_gemma_rmsnorm_prefill" in bridge_src
     assert "qwen4_hc_down_act_prefill" in bridge_src
@@ -2451,7 +2447,7 @@ def test_qwen4_ascend_short_kv_gqa_and_fused_spec_results_contract() -> None:
     assert pf_records == [(3, [301], [11], [50, 51, 52]), (7, [401], [22], [60, 61, 62])]
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
     assert "self.verify_graphs_short_kv" in runner_src
     assert "self._fia_has_prev = False" in runner_src
@@ -2488,8 +2484,6 @@ def test_qwen4_ascend_mtp_step0_pruning_and_fast_splitk_contract() -> None:
 
 def test_qwen4_ascend_longctx_prefill_tiled_sparse_contract() -> None:
     """Ratchet: Tiled-128 BSND sparse QSA in long-context prefill NPUGraphs."""
-    from pathlib import Path
-
     import pytest
 
     from xengine_worker.models._qwen4_common import (
@@ -2524,8 +2518,7 @@ def test_qwen4_ascend_longctx_prefill_tiled_sparse_contract() -> None:
     with pytest.raises(ValueError, match="out of range"):
         plan_qwen4_longctx_prefill_tiles(129, 128, list(range(2688, 2817)))
 
-    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     assert "self.longctx_prefill_fia_ws" in runner_src
     assert "def _update_tiled_sparse_fia_tasks" in runner_src
     assert "plan_qwen4_longctx_prefill_tiles" in runner_src
@@ -2578,7 +2571,7 @@ def test_qwen4_ascend_hybrid_dense_sparse_qsa_prefill_and_sync_runahead_contract
         encoding="utf-8"
     )
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     loop_src = (worker_root / "runtime_loop.py").read_text(encoding="utf-8")
 
     assert "qwen4_qsa_tile_mean_idx_q" in k_src
@@ -2696,7 +2689,7 @@ def test_qwen4_ascend_fused_parallel_scan_wy_apc_gdn_contract() -> None:
         encoding="utf-8"
     )
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
 
     assert "qwen4_gdn_wy_pack_from_conv" in k_src
     assert "qwen4_gdn_wy_neg_add_diag" in k_src
@@ -2772,7 +2765,7 @@ def test_qwen4_async_taskq_dispatch_policy_and_contracts() -> None:
     assert "def async_taskq_context(" in q4_ops_src
     assert "xengine_has_torch_npu_async_taskq" in dsv_ops_src
     assert "def _async_stream_ptr(" in dsv_ops_src
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     assert "with self.ops.async_taskq_context(self.comm._p2p_ext):" in runner_src
 
     # Ratchet: every Qwen4 and HCCS P2P/top-k C-ABI launcher that can receive stream=0 must
@@ -2864,7 +2857,7 @@ def test_qwen4_sort32_prefill_router_and_cube_idx_score_contracts() -> None:
         encoding="utf-8"
     )
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
 
     # Verify FP32 bit-mask+shift (logI32 & 0x7FFF0000) >> 7 == mag16 * 512 across all 65,536 BF16 bits.
     for bf16_u16 in range(0x10000):
@@ -2939,7 +2932,7 @@ def test_qwen4_atlas_a2_sp_hc_collective_contracts() -> None:
         encoding="utf-8"
     )
     comm_src = (worker_root / "kernels_ascend" / "hccl_collectives.py").read_text(encoding="utf-8")
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
 
     # Ratchet: Atlas A2/A3 ReduceScatter stays on FP32-accumulated MC-P2P (`None` cap outside
     # Ascend 950 CCU_SCHED), while Ascend 950 routes >128 KiB/rank SP-HC AG/RS to CCU.
@@ -2967,7 +2960,7 @@ def test_qwen4_dense_gemm_transb_nz_and_static_out_contracts() -> None:
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
     dsv_ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "dsv41_ascend_ops").glob("*.py")))
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     weights_src = (worker_root / "models" / "_qwen4_ascend_weights.py").read_text(encoding="utf-8")
     mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
 
@@ -3038,7 +3031,7 @@ def test_qwen4_p2p_rs_hc_mc_fusion_policy_and_contracts() -> None:
         encoding="utf-8"
     )
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
 
     assert "void qwen4_p2p_rs_hc_combine_rmsnorm_mc(" in q4_k_src
     assert "pipe.InitBuffer(ub, 168 * 1024);" in q4_k_src
@@ -3176,7 +3169,7 @@ def test_qwen4_prefill_gdn_conv_apc_and_qsa_prologue_contracts() -> None:
         encoding="utf-8"
     )
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
 
     assert "qwen4_qsa_qkv_norm_rope_scatter_prefill" in k_src
     assert "aclrtlaunch_qwen4_qsa_qkv_norm_rope_scatter_prefill.h" in bridge_src
@@ -3274,7 +3267,7 @@ def test_qwen4_lcp_single_apc_save_policy_and_contracts() -> None:
         encoding="utf-8"
     )
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
 
     assert "if (abs_row < 2 || cid < 0)" in k_src
     assert "qwen4_gdn_delta_recurrence_splitv_apc_gated_norm" in mix_src
@@ -3506,8 +3499,6 @@ def test_qwen4_gdn_wy128_cube_block_scan_vny_and_prep_schur_contracts() -> None:
 
 def test_qwen4_ascend_pipelined_fia_sync_and_queue_drained_ratchet() -> None:
     """Regression ratchet for #136: depth-1 pipelining must preserve FIA ordering and queue state."""
-    from pathlib import Path
-
     from xengine_worker.models._qwen4_common import Qwen4AscendPipelineSyncState
 
     class _FakeEvent:
@@ -3577,8 +3568,7 @@ def test_qwen4_ascend_pipelined_fia_sync_and_queue_drained_ratchet() -> None:
     assert sync.queue_drained is True
     assert sync.fia_has_prev is False
 
-    worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     assert "Qwen4AscendPipelineSyncState" in runner_src
     assert "self._pipeline_sync.wait_fia_prev_done(" in runner_src
     assert "self._pipeline_sync.record_fia_prev_done()" in runner_src
@@ -3598,7 +3588,7 @@ def test_qwen4_moe_unpermute_add_shared_wiring_and_ratchet() -> None:
         worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp"
     ).read_text(encoding="utf-8")
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
 
     assert 'extern "C" __global__ __aicore__ void qwen4_moe_unpermute_add_shared(' in k_src
     assert '#include "aclrtlaunch_qwen4_moe_unpermute_add_shared.h"' in bridge_src
@@ -3670,7 +3660,7 @@ def test_qwen4_batched_wy_prefill_planner_and_wiring() -> None:
         worker_root / "kernels_ascend" / "csrc" / "qwen4_ascend_kernels.cpp"
     ).read_text(encoding="utf-8")
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     assert "GM_ADDR chunk_meta_gm," in k_src
     assert "def qwen4_gdn_wy_prefill_npu(" in ops_src
     assert "wy_prefill_plan" in runner_src
@@ -3682,7 +3672,7 @@ def test_qwen4_ascend_950_explicit_nz_int8_weights_contract() -> None:
     from pathlib import Path
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     weights_src = (worker_root / "models" / "_qwen4_ascend_weights.py").read_text(encoding="utf-8")
     mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
     dsv_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "dsv41_ascend_ops").glob("*.py")))
@@ -3706,7 +3696,7 @@ def test_qwen4_qsa_gather_contig_kv_and_mtp_masked_fia_contract() -> None:
         worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp"
     ).read_text(encoding="utf-8")
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
     mtp_src = (worker_root / "models" / "qwen4_mtp_ascend.py").read_text(encoding="utf-8")
 
     assert "void qwen4_qsa_gather_contig_kv(" in k_src
@@ -3738,7 +3728,7 @@ def test_qwen4_gdn_muladddst_and_delta_rollback_contract() -> None:
         worker_root / "kernels_ascend" / "csrc" / "torch_bridge.cpp"
     ).read_text(encoding="utf-8")
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py")))
-    runner_src = (worker_root / "models" / "qwen4_ascend.py").read_text(encoding="utf-8")
+    runner_src = _read_qwen4_ascend_source()
 
     assert "AscendC::MulAddDst(" in k_src
     assert "AscendC::MulAddDst(" in mix_src

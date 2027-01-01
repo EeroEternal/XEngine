@@ -130,13 +130,18 @@ def _scan_subpackage_exports(
 
 
 def test_ascend_ops_subpackage_cross_module_imports_all_exported() -> None:
-    """Every symbol imported from modularized kernels_ascend subpackages must be actually bound in __init__.py."""
+    """Every symbol imported from modularized kernels_ascend & Ascend runner modules must be bound."""
     worker_root = Path(__file__).resolve().parents[1]
     ascend_root = worker_root / "xengine_worker" / "kernels_ascend"
+    models_root = worker_root / "xengine_worker" / "models"
     subpackages = {
         f"xengine_worker.kernels_ascend.{name}": ascend_root / name / "__init__.py"
         for name in ("aclrt_runtime", "triton_mhc", "dsv41_ascend_ops", "qwen4_ascend_ops")
     }
+    subpackages["xengine_worker.models._qwen4_ascend"] = (
+        models_root / "_qwen4_ascend" / "__init__.py"
+    )
+    subpackages["xengine_worker.models.qwen4_ascend"] = models_root / "qwen4_ascend.py"
     violations = _scan_subpackage_exports(worker_root, subpackages)
     assert not violations, "\n".join(violations)
 

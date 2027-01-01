@@ -1060,27 +1060,33 @@ _BACKEND_FORBIDDEN_IMPORTS: dict[str, frozenset[str]] = {
 
 
 def _classify_backend_owner(rel_path: str) -> str | None:
+    model_top = (
+        Path(rel_path.removeprefix("models/")).parts[0]
+        if rel_path.startswith("models/")
+        else ""
+    )
+    model_stem = Path(model_top).stem if model_top else ""
     if rel_path.startswith("kernels_sail/") or (
-        rel_path.startswith("models/") and "_sail" in Path(rel_path).stem
+        rel_path.startswith("models/") and "_sail" in model_stem
     ):
         return "sail"
     if rel_path.startswith("kernels_ascend/") or (
-        rel_path.startswith("models/") and "_ascend" in Path(rel_path).stem
+        rel_path.startswith("models/") and "_ascend" in model_stem
     ):
         return "ascend"
     if rel_path.startswith("kernels_dcu/") or (
-        rel_path.startswith("models/") and "_dcu" in Path(rel_path).stem
+        rel_path.startswith("models/") and "_dcu" in model_stem
     ):
         return "dcu"
     if rel_path.startswith("kernels_sm120/") or (
         rel_path.startswith("models/")
         and (
-            "_sm120" in Path(rel_path).stem
+            "_sm120" in model_stem
             or (
-                not Path(rel_path).stem.startswith("_")
-                and "_sail" not in Path(rel_path).stem
-                and "_ascend" not in Path(rel_path).stem
-                and "_dcu" not in Path(rel_path).stem
+                not model_stem.startswith("_")
+                and "_sail" not in model_stem
+                and "_ascend" not in model_stem
+                and "_dcu" not in model_stem
             )
         )
     ):
@@ -1179,6 +1185,12 @@ def test_cross_backend_import_guard_catches_synthetic_leak() -> None:
     )
     hits5 = scan_cross_backend_imports(bad_cross_sm120_helper, "models/qwen4_ascend.py")
     assert len(hits5) == 1 and "[XEngine-Arch-01]" in hits5[0] and "_qwen4_sm120_weights" in hits5[0]
+
+    hits6 = scan_cross_backend_imports(
+        "import xengine_worker.cuda_driver\n",
+        "models/_qwen4_ascend/backbone.py",
+    )
+    assert len(hits6) == 1 and "[XEngine-Arch-01]" in hits6[0] and "cuda_driver" in hits6[0]
 
     good_common = "from xengine_worker.models._deepseek_v41_common import _SwaPagePool\n"
     assert scan_cross_backend_imports(good_common, "models/deepseek_v41_sm120.py") == []

@@ -266,12 +266,11 @@ def test_ascend_950_dp_size_and_sparse_attn_defaults() -> None:
     assert '"build_qwen4_contig_kv_slots_i64"' in qwen4_ops_src
     assert "use_contig_kv: bool = False" in qwen4_ops_src
 
-    qwen4_runner_src = (
-        Path(__file__).resolve().parents[1]
-        / "xengine_worker"
-        / "models"
-        / "qwen4_ascend.py"
-    ).read_text(encoding="utf-8")
+    _models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
+    qwen4_runner_src = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in (_models_dir / "qwen4_ascend.py", *sorted((_models_dir / "_qwen4_ascend").glob("*.py")))
+    )
     assert "self.use_fia_contig_kv = self.has_fia_op and (not self.has_fia_paged_op)" in qwen4_runner_src
     assert "def _update_bsnd_verify_fia_tasks(" in qwen4_runner_src
 
