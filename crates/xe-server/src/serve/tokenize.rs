@@ -418,6 +418,22 @@ async fn detokenize_authorized(state: Arc<AppState>, body: Body, request_id: Str
     if let Some(response) = validate_optional_model(request.model.as_deref(), &state) {
         return with_request_id(response, &request_id);
     }
+    let vocab_size = state.tokenizer.vocab_size();
+    if let Some(&bad) = request
+        .tokens
+        .iter()
+        .find(|&&id| (id as usize) >= vocab_size)
+    {
+        return with_request_id(
+            error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                "invalid_parameter",
+                &format!("token id {bad} exceeds vocab_size={vocab_size}"),
+            ),
+            &request_id,
+        );
+    }
     let prompt = state.tokenizer.decode(&request.tokens);
     with_request_id(
         Json(json!({ "prompt": prompt })).into_response(),

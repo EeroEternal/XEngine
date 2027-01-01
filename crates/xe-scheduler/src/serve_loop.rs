@@ -502,11 +502,8 @@ fn run_loop(
                     }));
                 } else {
                     match engine.flush_prefix_cache() {
-                        Ok(evicted_pages) => {
-                            let _ = reply.send(Ok(PrefixCacheResetOutcome {
-                                success: true,
-                                evicted_pages,
-                            }));
+                        Ok(outcome) => {
+                            let _ = reply.send(Ok(outcome));
                         }
                         Err(err) => {
                             let msg = err.to_string();
@@ -548,44 +545,6 @@ fn run_loop(
                     }
                 }
             }
-            if !pending_prefix_resets.is_empty() && online.published_ahead.is_none() {
-                online.pre_staged = None;
-                while let Some(reply) = pending_prefix_resets.pop_front() {
-                    if sleeping {
-                        let _ = reply.send(Err("engine is sleeping".to_owned()));
-                    } else if !online.active.is_empty() || engine.retracted_snapshot_count() > 0 {
-                        let _ = reply.send(Ok(PrefixCacheResetOutcome {
-                            success: false,
-                            evicted_pages: 0,
-                        }));
-                    } else {
-                        match engine.flush_prefix_cache() {
-                            Ok(evicted_pages) => {
-                                let _ = reply.send(Ok(PrefixCacheResetOutcome {
-                                    success: true,
-                                    evicted_pages,
-                                }));
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                let _ = reply.send(Err(msg.clone()));
-                                fault = Some(msg);
-                                break;
-                            }
-                        }
-                    }
-                }
-                if fault.is_some() {
-                    while let Some(reply) = pending_prefix_resets.pop_front() {
-                        let _ =
-                            reply.send(Err("engine faulted during prefix cache reset".to_owned()));
-                    }
-                    break;
-                }
-                update_gauges(&engine, &online, &metrics);
-                continue;
-            }
-
             online.ep_update_pending = !pending_ep_updates.is_empty();
             if fault.is_some() {
                 while let Some(item) = pending_ep_updates.pop_front() {

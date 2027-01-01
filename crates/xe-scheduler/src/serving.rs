@@ -663,10 +663,14 @@ impl ServingEngine {
     }
 
     /// Evict all unreferenced APC prefix-cache pages and release their ledger shared refs.
-    /// Returns the number of physical KV pages evicted.
-    pub fn flush_prefix_cache(&mut self) -> Result<usize> {
+    /// Reports `success = true` only when `prefix_tree.cached_blocks() == 0` after eviction
+    /// (i.e. no pinned leases remain).
+    pub fn flush_prefix_cache(&mut self) -> Result<PrefixCacheResetOutcome> {
         let Some(tree) = self.prefix_tree.as_mut() else {
-            return Ok(0);
+            return Ok(PrefixCacheResetOutcome {
+                success: true,
+                evicted_pages: 0,
+            });
         };
         let pages_per_node = tree.pages_per_node();
         let victims = tree.evict_lru_victims(usize::MAX);
@@ -678,7 +682,11 @@ impl ServingEngine {
         }
         self.prefix_cache_evictions_pages += evicted_pages as u64;
         drop(victims);
-        Ok(evicted_pages)
+        let remaining_blocks = tree.cached_blocks();
+        Ok(PrefixCacheResetOutcome {
+            success: remaining_blocks == 0,
+            evicted_pages,
+        })
     }
 
     /// Publish and await one [`StepOpcode::ReloadForward`] micro-step across all workers

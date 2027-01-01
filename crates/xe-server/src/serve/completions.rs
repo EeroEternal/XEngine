@@ -3,6 +3,8 @@
 
 //! `POST /v1/completions`: OpenAI text completions endpoint backed directly by `ServeLoop`.
 
+use std::collections::VecDeque;
+
 use super::*;
 
 const DEFAULT_COMPLETION_MAX_TOKENS: usize = 16;
@@ -252,51 +254,130 @@ fn encode_prompts(
     }
 }
 
-struct LegacyLogprobsAccumulator {
-    tokens: Vec<String>,
-    token_logprobs: Vec<f32>,
-    top_logprobs: Vec<serde_json::Map<String, Value>>,
-    text_offset: Vec<usize>,
-    cursor_offset: usize,
+struct PendingLogprobToken {
+    token: String,
+    logprob: Option<f32>,
+    top_logprobs: Option<serde_json::Map<String, Value>>,
+    start_char: usize,
+    end_char: usize,
 }
 
-impl LegacyLogprobsAccumulator {
-    fn new(initial_offset: usize) -> Self {
+/// Legacy OpenAI `/v1/completions` logprobs tracker aligned with visible Unicode character offsets
+/// emitted by [`StreamDecoder`] (excluding stop-string truncated suffix tokens and representing
+/// absent logprobs as JSON `null` rather than fabricating `0.0`).
+pub(super) struct VisibleLogprobsTracker {
+    base_char_offset: usize,
+    generated_ids: Vec<u32>,
+    decoded_chars: usize,
+    visible_chars: usize,
+    pending: VecDeque<PendingLogprobToken>,
+    tokens: Vec<String>,
+    token_logprobs: Vec<Option<f32>>,
+    top_logprobs: Vec<Option<serde_json::Map<String, Value>>>,
+    text_offset: Vec<usize>,
+}
+
+impl VisibleLogprobsTracker {
+    pub(super) fn new(echo_text: &str) -> Self {
         Self {
+            base_char_offset: echo_text.chars().count(),
+            generated_ids: Vec::new(),
+            decoded_chars: 0,
+            visible_chars: 0,
+            pending: VecDeque::new(),
             tokens: Vec::new(),
             token_logprobs: Vec::new(),
             top_logprobs: Vec::new(),
             text_offset: Vec::new(),
-            cursor_offset: initial_offset,
         }
     }
 
-    fn push(
+    /// Record one newly generated token before stop-string visibility is finalized.
+    pub(super) fn observe_token(
         &mut self,
         tokenizer: &Tokenizer,
         token: u32,
         info: Option<&xe_scheduler::StepLogprob>,
     ) {
         let (tok_str, _) = tokenizer.decode_single_token(token);
-        let chosen_lp = info.map_or(0.0, |lp| lp.logprob);
-        let mut top_map = serde_json::Map::new();
-        if let Some(lp) = info {
-            for cand in &lp.top_logprobs {
-                let (cand_str, _) = tokenizer.decode_single_token(cand.token);
-                top_map.insert(cand_str, json!(cand.logprob));
+        let start_char = self.decoded_chars;
+        self.generated_ids.push(token);
+        let decoded_full = tokenizer.decode(&self.generated_ids);
+        let end_char = decoded_full.chars().count().max(start_char);
+        self.decoded_chars = end_char;
+
+        let (chosen_lp, top_map) = match info {
+            Some(lp) => {
+                let mut map = serde_json::Map::new();
+                for cand in &lp.top_logprobs {
+                    let (cand_str, _) = tokenizer.decode_single_token(cand.token);
+                    map.insert(cand_str, json!(cand.logprob));
+                }
+                if !map.contains_key(&tok_str) {
+                    map.insert(tok_str.clone(), json!(lp.logprob));
+                }
+                (Some(lp.logprob), Some(map))
             }
-        }
-        if !top_map.contains_key(&tok_str) {
-            top_map.insert(tok_str.clone(), json!(chosen_lp));
-        }
-        self.text_offset.push(self.cursor_offset);
-        self.cursor_offset += tok_str.len();
-        self.tokens.push(tok_str);
-        self.token_logprobs.push(chosen_lp);
-        self.top_logprobs.push(top_map);
+            None => (None, None),
+        };
+        self.pending.push_back(PendingLogprobToken {
+            token: tok_str,
+            logprob: chosen_lp,
+            top_logprobs: top_map,
+            start_char,
+            end_char,
+        });
     }
 
-    fn to_json(&self) -> Value {
+    /// Advance visible emitted text and return newly committed logprob entries (if any) for SSE.
+    pub(super) fn commit_visible_delta(&mut self, delta_text: &str) -> Option<Value> {
+        let delta_chars = delta_text.chars().count();
+        if delta_chars == 0 {
+            return None;
+        }
+        self.visible_chars += delta_chars;
+        let mut chunk_tokens = Vec::new();
+        let mut chunk_lps = Vec::new();
+        let mut chunk_tops = Vec::new();
+        let mut chunk_offsets = Vec::new();
+
+        while let Some(front) = self.pending.front() {
+            if front.end_char <= self.visible_chars {
+                if let Some(entry) = self.pending.pop_front() {
+                    let offset = self.base_char_offset + entry.start_char;
+                    chunk_tokens.push(entry.token.clone());
+                    chunk_lps.push(entry.logprob);
+                    chunk_tops.push(entry.top_logprobs.clone());
+                    chunk_offsets.push(offset);
+
+                    self.tokens.push(entry.token);
+                    self.token_logprobs.push(entry.logprob);
+                    self.top_logprobs.push(entry.top_logprobs);
+                    self.text_offset.push(offset);
+                }
+            } else {
+                break;
+            }
+        }
+
+        if chunk_tokens.is_empty() {
+            None
+        } else {
+            Some(json!({
+                "tokens": chunk_tokens,
+                "token_logprobs": chunk_lps,
+                "top_logprobs": chunk_tops,
+                "text_offset": chunk_offsets,
+            }))
+        }
+    }
+
+    /// Drop any buffered tokens truncated by a matched stop sequence.
+    pub(super) fn discard_pending(&mut self) {
+        self.pending.clear();
+    }
+
+    pub(super) fn to_json(&self) -> Value {
         json!({
             "tokens": self.tokens,
             "token_logprobs": self.token_logprobs,
@@ -347,6 +428,396 @@ fn completion_usage_chunk_json(
         "usage": usage_json(prompt_tokens, completion_tokens, None, cached_tokens),
     })
     .to_string()
+}
+
+pub(super) struct CompletionStreamParams {
+    pub(super) rx: mpsc::Receiver<LoopEvent>,
+    pub(super) overflowed: Arc<AtomicBool>,
+    pub(super) decoder: StreamDecoder,
+    pub(super) guard: CancelGuard,
+    pub(super) handle: ServeLoopHandle,
+    pub(super) tokenizer: Tokenizer,
+    pub(super) loop_id: u64,
+    pub(super) req_id: String,
+    pub(super) model: String,
+    pub(super) created: u64,
+    pub(super) include_usage: bool,
+    pub(super) prompt_tokens: usize,
+    pub(super) echo_pending: Option<String>,
+    pub(super) logprobs: Option<VisibleLogprobsTracker>,
+    pub(super) suffix: String,
+    pub(super) otlp: Option<crate::otlp::OtlpTraceExporter>,
+    pub(super) traceparent: Option<String>,
+    pub(super) received_unix_ns: u64,
+}
+
+/// Drive the SSE stream for `/v1/completions`, guaranteeing explicit terminal error reporting
+/// on backpressure overflow or premature channel closure and exactly one `data: [DONE]`.
+pub(super) fn build_completion_sse_stream(
+    params: CompletionStreamParams,
+) -> impl futures_util::Stream<Item = Result<Bytes, std::convert::Infallible>> {
+    struct StreamRuntime {
+        p: CompletionStreamParams,
+        sent_done: bool,
+        first_token_unix_ns: Option<u64>,
+    }
+
+    let initial = StreamRuntime {
+        p: params,
+        sent_done: false,
+        first_token_unix_ns: None,
+    };
+
+    stream::unfold(initial, |mut s| async move {
+        if s.sent_done {
+            return None;
+        }
+        let mut payloads: Vec<String> = Vec::new();
+        if let Some(echo_text) = s.p.echo_pending.take() {
+            payloads.push(format!(
+                "data: {}\n\n",
+                completion_chunk_json(
+                    &s.p.req_id,
+                    &s.p.model,
+                    s.p.created,
+                    0,
+                    &echo_text,
+                    None,
+                    None,
+                )
+            ));
+        }
+        match s.p.rx.recv().await {
+            Some(LoopEvent::Token {
+                token,
+                logprob,
+                cached_tokens,
+                ..
+            }) => {
+                if s.first_token_unix_ns.is_none() {
+                    s.first_token_unix_ns = Some(crate::otlp::now_unix_ns());
+                }
+                if let Some(ref mut tracker) = s.p.logprobs {
+                    tracker.observe_token(&s.p.tokenizer, token, logprob.as_ref());
+                }
+                let delta = s.p.decoder.push(token);
+                let lp_val =
+                    s.p.logprobs
+                        .as_mut()
+                        .and_then(|tracker| tracker.commit_visible_delta(&delta.text));
+                if !delta.text.is_empty() || lp_val.is_some() {
+                    payloads.push(format!(
+                        "data: {}\n\n",
+                        completion_chunk_json(
+                            &s.p.req_id,
+                            &s.p.model,
+                            s.p.created,
+                            0,
+                            &delta.text,
+                            lp_val,
+                            None,
+                        )
+                    ));
+                }
+                if delta.finished == Some(TokenizerFinishReason::StopString) {
+                    s.p.guard.disarm();
+                    s.p.handle.complete_stop(s.p.loop_id);
+                    if let Some(ref mut tracker) = s.p.logprobs {
+                        tracker.discard_pending();
+                    }
+                    payloads.push(format!(
+                        "data: {}\n\n",
+                        completion_chunk_json(
+                            &s.p.req_id,
+                            &s.p.model,
+                            s.p.created,
+                            0,
+                            &s.p.suffix,
+                            None,
+                            Some("stop"),
+                        )
+                    ));
+                    if s.p.include_usage {
+                        payloads.push(format!(
+                            "data: {}\n\n",
+                            completion_usage_chunk_json(
+                                &s.p.req_id,
+                                &s.p.model,
+                                s.p.created,
+                                s.p.prompt_tokens,
+                                s.p.decoder.token_count(),
+                                cached_tokens,
+                            )
+                        ));
+                    }
+                    payloads.push("data: [DONE]\n\n".to_owned());
+                    s.sent_done = true;
+                    if let Some(ref otlp) = s.p.otlp {
+                        otlp.record(crate::otlp::RequestTraceRecord {
+                            request_id: s.p.req_id.clone(),
+                            traceparent: s.p.traceparent.clone(),
+                            model: s.p.model.clone(),
+                            stream: true,
+                            prompt_tokens: s.p.prompt_tokens,
+                            output_tokens: s.p.decoder.token_count(),
+                            cached_tokens,
+                            finish_reason: "stop".to_owned(),
+                            received_unix_ns: s.p.received_unix_ns,
+                            first_token_unix_ns: s.first_token_unix_ns,
+                            finished_unix_ns: crate::otlp::now_unix_ns(),
+                        });
+                    }
+                }
+                Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s))
+            }
+            Some(LoopEvent::Finished {
+                reason,
+                cached_tokens,
+                ..
+            }) => {
+                s.p.guard.disarm();
+                let tail = s.p.decoder.finish(finish_reason_to_tokenizer(reason));
+                let lp_val =
+                    s.p.logprobs
+                        .as_mut()
+                        .and_then(|tracker| tracker.commit_visible_delta(&tail.text));
+                if let Some(ref mut tracker) = s.p.logprobs {
+                    tracker.discard_pending();
+                }
+                let final_reason = if tail.finished == Some(TokenizerFinishReason::StopString) {
+                    "stop"
+                } else {
+                    finish_reason_text(reason)
+                };
+                let mut final_text = tail.text;
+                final_text.push_str(&s.p.suffix);
+                payloads.push(format!(
+                    "data: {}\n\n",
+                    completion_chunk_json(
+                        &s.p.req_id,
+                        &s.p.model,
+                        s.p.created,
+                        0,
+                        &final_text,
+                        lp_val,
+                        Some(final_reason),
+                    )
+                ));
+                if s.p.include_usage {
+                    payloads.push(format!(
+                        "data: {}\n\n",
+                        completion_usage_chunk_json(
+                            &s.p.req_id,
+                            &s.p.model,
+                            s.p.created,
+                            s.p.prompt_tokens,
+                            s.p.decoder.token_count(),
+                            cached_tokens,
+                        )
+                    ));
+                }
+                payloads.push("data: [DONE]\n\n".to_owned());
+                s.sent_done = true;
+                if let Some(ref otlp) = s.p.otlp {
+                    otlp.record(crate::otlp::RequestTraceRecord {
+                        request_id: s.p.req_id.clone(),
+                        traceparent: s.p.traceparent.clone(),
+                        model: s.p.model.clone(),
+                        stream: true,
+                        prompt_tokens: s.p.prompt_tokens,
+                        output_tokens: s.p.decoder.token_count(),
+                        cached_tokens,
+                        finish_reason: final_reason.to_owned(),
+                        received_unix_ns: s.p.received_unix_ns,
+                        first_token_unix_ns: s.first_token_unix_ns,
+                        finished_unix_ns: crate::otlp::now_unix_ns(),
+                    });
+                }
+                Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s))
+            }
+            Some(LoopEvent::Failed { message, .. }) => {
+                s.p.guard.disarm();
+                payloads.push(format!(
+                    "data: {}\n\n",
+                    error_body("server_error", "engine_faulted", &message)
+                ));
+                payloads.push("data: [DONE]\n\n".to_owned());
+                s.sent_done = true;
+                if let Some(ref otlp) = s.p.otlp {
+                    otlp.record(crate::otlp::RequestTraceRecord {
+                        request_id: s.p.req_id.clone(),
+                        traceparent: s.p.traceparent.clone(),
+                        model: s.p.model.clone(),
+                        stream: true,
+                        prompt_tokens: s.p.prompt_tokens,
+                        output_tokens: s.p.decoder.token_count(),
+                        cached_tokens: 0,
+                        finish_reason: "failed".to_owned(),
+                        received_unix_ns: s.p.received_unix_ns,
+                        first_token_unix_ns: s.first_token_unix_ns,
+                        finished_unix_ns: crate::otlp::now_unix_ns(),
+                    });
+                }
+                Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s))
+            }
+            None => {
+                s.p.guard.disarm();
+                let (code, message) = if s.p.overflowed.load(Ordering::Acquire) {
+                    (
+                        "stream_overflow",
+                        "SSE consumer fell behind channel capacity; request cancelled",
+                    )
+                } else {
+                    (
+                        "engine_stream_closed",
+                        "engine closed event stream before emitting a terminal event",
+                    )
+                };
+                payloads.push(format!(
+                    "data: {}\n\n",
+                    error_body("server_error", code, message)
+                ));
+                payloads.push("data: [DONE]\n\n".to_owned());
+                s.sent_done = true;
+                if let Some(ref otlp) = s.p.otlp {
+                    otlp.record(crate::otlp::RequestTraceRecord {
+                        request_id: s.p.req_id.clone(),
+                        traceparent: s.p.traceparent.clone(),
+                        model: s.p.model.clone(),
+                        stream: true,
+                        prompt_tokens: s.p.prompt_tokens,
+                        output_tokens: s.p.decoder.token_count(),
+                        cached_tokens: 0,
+                        finish_reason: code.to_owned(),
+                        received_unix_ns: s.p.received_unix_ns,
+                        first_token_unix_ns: s.first_token_unix_ns,
+                        finished_unix_ns: crate::otlp::now_unix_ns(),
+                    });
+                }
+                Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s))
+            }
+        }
+    })
+}
+
+pub(super) struct CollectedCompletion {
+    pub(super) text: String,
+    pub(super) logprobs: Option<Value>,
+    pub(super) finish_reason: &'static str,
+    pub(super) completion_tokens: usize,
+    pub(super) cached_tokens: usize,
+    pub(super) first_token_unix_ns: Option<u64>,
+}
+
+pub(super) struct NonStreamCollectParams<'a> {
+    pub(super) tokenizer: &'a Tokenizer,
+    pub(super) stops: Vec<String>,
+    pub(super) echo_text: String,
+    pub(super) suffix: &'a str,
+    pub(super) enable_logprobs: bool,
+    pub(super) handle: &'a ServeLoopHandle,
+    pub(super) loop_request_id: u64,
+}
+
+/// Collect a non-streaming completion from `rx`, returning `Err` if the channel closes without
+/// an explicit terminal event (`Finished`, `Failed`, or caller `StopString`).
+pub(super) async fn collect_completion_non_stream(
+    rx: &mut mpsc::UnboundedReceiver<LoopEvent>,
+    params: NonStreamCollectParams<'_>,
+    guard: &mut CancelGuard,
+) -> Result<CollectedCompletion, String> {
+    let NonStreamCollectParams {
+        tokenizer,
+        stops,
+        echo_text,
+        suffix,
+        enable_logprobs,
+        handle,
+        loop_request_id,
+    } = params;
+    let mut decoder = StreamDecoder::new(tokenizer, stops);
+    let mut logprobs_tracker = enable_logprobs.then(|| VisibleLogprobsTracker::new(&echo_text));
+    let mut text = echo_text;
+    let mut finish_reason_str: Option<&'static str> = None;
+    let mut cached_tokens = 0usize;
+    let mut first_token_unix_ns: Option<u64> = None;
+    let mut failure: Option<String> = None;
+
+    while let Some(event) = rx.recv().await {
+        match event {
+            LoopEvent::Token {
+                token,
+                logprob,
+                cached_tokens: tok_cached,
+                ..
+            } => {
+                if first_token_unix_ns.is_none() {
+                    first_token_unix_ns = Some(crate::otlp::now_unix_ns());
+                }
+                cached_tokens = tok_cached;
+                if let Some(ref mut tracker) = logprobs_tracker {
+                    tracker.observe_token(tokenizer, token, logprob.as_ref());
+                }
+                let delta = decoder.push(token);
+                if let Some(ref mut tracker) = logprobs_tracker {
+                    let _ = tracker.commit_visible_delta(&delta.text);
+                }
+                text.push_str(&delta.text);
+                if delta.finished == Some(TokenizerFinishReason::StopString) {
+                    guard.armed = false;
+                    handle.complete_stop(loop_request_id);
+                    if let Some(ref mut tracker) = logprobs_tracker {
+                        tracker.discard_pending();
+                    }
+                    finish_reason_str = Some("stop");
+                    break;
+                }
+            }
+            LoopEvent::Finished {
+                reason: finished,
+                cached_tokens: fin_cached,
+                ..
+            } => {
+                guard.armed = false;
+                cached_tokens = fin_cached;
+                let tail = decoder.finish(finish_reason_to_tokenizer(finished));
+                if let Some(ref mut tracker) = logprobs_tracker {
+                    let _ = tracker.commit_visible_delta(&tail.text);
+                    tracker.discard_pending();
+                }
+                text.push_str(&tail.text);
+                finish_reason_str = Some(
+                    if tail.finished == Some(TokenizerFinishReason::StopString) {
+                        "stop"
+                    } else {
+                        finish_reason_text(finished)
+                    },
+                );
+                break;
+            }
+            LoopEvent::Failed { message, .. } => {
+                guard.armed = false;
+                failure = Some(message);
+                break;
+            }
+        }
+    }
+    guard.armed = false;
+    if let Some(message) = failure {
+        return Err(message);
+    }
+    let Some(finish_reason) = finish_reason_str else {
+        return Err("engine closed event stream before emitting a terminal event".to_owned());
+    };
+    text.push_str(suffix);
+    Ok(CollectedCompletion {
+        text,
+        logprobs: logprobs_tracker.map(|tracker| tracker.to_json()),
+        finish_reason,
+        completion_tokens: decoder.token_count(),
+        cached_tokens,
+        first_token_unix_ns,
+    })
 }
 
 pub(super) async fn completions(
@@ -595,36 +1066,11 @@ async fn completions_authorized(
             request.user
         );
 
-        struct CompletionStreamState {
-            rx: mpsc::Receiver<LoopEvent>,
-            decoder: StreamDecoder,
-            guard: CancelGuard,
-            handle: ServeLoopHandle,
-            tokenizer: Tokenizer,
-            loop_id: u64,
-            req_id: String,
-            model: String,
-            created: u64,
-            include_usage: bool,
-            prompt_tokens: usize,
-            enable_logprobs: bool,
-            echo_pending: Option<String>,
-            suffix: String,
-            text_offset: usize,
-            sent_done: bool,
-            otlp: Option<crate::otlp::OtlpTraceExporter>,
-            traceparent: Option<String>,
-            received_unix_ns: u64,
-            first_token_unix_ns: Option<u64>,
-        }
-
-        let echo_pending = if !item.echo_text.is_empty() {
-            Some(item.echo_text)
-        } else {
-            None
-        };
-        let initial = CompletionStreamState {
+        let logprobs = enable_logprobs.then(|| VisibleLogprobsTracker::new(&item.echo_text));
+        let echo_pending = (!item.echo_text.is_empty()).then_some(item.echo_text);
+        let event_stream = build_completion_sse_stream(CompletionStreamParams {
             rx,
+            overflowed,
             decoder: StreamDecoder::new(&state.tokenizer, stops),
             guard,
             handle,
@@ -635,184 +1081,12 @@ async fn completions_authorized(
             created,
             include_usage,
             prompt_tokens,
-            enable_logprobs,
-            text_offset: echo_pending.as_ref().map_or(0, String::len),
             echo_pending,
+            logprobs,
             suffix,
-            sent_done: false,
             otlp: state.otlp.clone(),
             traceparent,
             received_unix_ns,
-            first_token_unix_ns: None,
-        };
-
-        let event_stream = stream::unfold(initial, |mut s| async move {
-            if s.sent_done {
-                return None;
-            }
-            let mut payloads: Vec<String> = Vec::new();
-            if let Some(echo_text) = s.echo_pending.take() {
-                payloads.push(format!(
-                    "data: {}\n\n",
-                    completion_chunk_json(
-                        &s.req_id, &s.model, s.created, 0, &echo_text, None, None
-                    )
-                ));
-            }
-            match s.rx.recv().await {
-                Some(LoopEvent::Token {
-                    token,
-                    logprob,
-                    cached_tokens,
-                    ..
-                }) => {
-                    if s.first_token_unix_ns.is_none() {
-                        s.first_token_unix_ns = Some(crate::otlp::now_unix_ns());
-                    }
-                    let delta = s.decoder.push(token);
-                    let lp_val = if s.enable_logprobs {
-                        let mut acc = LegacyLogprobsAccumulator::new(s.text_offset);
-                        acc.push(&s.tokenizer, token, logprob.as_ref());
-                        s.text_offset = acc.cursor_offset;
-                        Some(acc.to_json())
-                    } else {
-                        None
-                    };
-                    if !delta.text.is_empty() || lp_val.is_some() {
-                        payloads.push(format!(
-                            "data: {}\n\n",
-                            completion_chunk_json(
-                                &s.req_id,
-                                &s.model,
-                                s.created,
-                                0,
-                                &delta.text,
-                                lp_val,
-                                None,
-                            )
-                        ));
-                    }
-                    if delta.finished == Some(TokenizerFinishReason::StopString) {
-                        s.guard.disarm();
-                        s.handle.complete_stop(s.loop_id);
-                        payloads.push(format!(
-                            "data: {}\n\n",
-                            completion_chunk_json(
-                                &s.req_id,
-                                &s.model,
-                                s.created,
-                                0,
-                                &s.suffix,
-                                None,
-                                Some("stop"),
-                            )
-                        ));
-                        if s.include_usage {
-                            payloads.push(format!(
-                                "data: {}\n\n",
-                                completion_usage_chunk_json(
-                                    &s.req_id,
-                                    &s.model,
-                                    s.created,
-                                    s.prompt_tokens,
-                                    s.decoder.token_count(),
-                                    cached_tokens,
-                                )
-                            ));
-                        }
-                        payloads.push("data: [DONE]\n\n".to_owned());
-                        s.sent_done = true;
-                        if let Some(ref otlp) = s.otlp {
-                            otlp.record(crate::otlp::RequestTraceRecord {
-                                request_id: s.req_id.clone(),
-                                traceparent: s.traceparent.clone(),
-                                model: s.model.clone(),
-                                stream: true,
-                                prompt_tokens: s.prompt_tokens,
-                                output_tokens: s.decoder.token_count(),
-                                cached_tokens,
-                                finish_reason: "stop".to_owned(),
-                                received_unix_ns: s.received_unix_ns,
-                                first_token_unix_ns: s.first_token_unix_ns,
-                                finished_unix_ns: crate::otlp::now_unix_ns(),
-                            });
-                        }
-                    }
-                    Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s))
-                }
-                Some(LoopEvent::Finished {
-                    reason,
-                    cached_tokens,
-                    ..
-                }) => {
-                    s.guard.disarm();
-                    let tail = s.decoder.finish(finish_reason_to_tokenizer(reason));
-                    let final_reason = if tail.finished == Some(TokenizerFinishReason::StopString) {
-                        "stop"
-                    } else {
-                        finish_reason_text(reason)
-                    };
-                    let mut final_text = tail.text;
-                    final_text.push_str(&s.suffix);
-                    payloads.push(format!(
-                        "data: {}\n\n",
-                        completion_chunk_json(
-                            &s.req_id,
-                            &s.model,
-                            s.created,
-                            0,
-                            &final_text,
-                            None,
-                            Some(final_reason),
-                        )
-                    ));
-                    if s.include_usage {
-                        payloads.push(format!(
-                            "data: {}\n\n",
-                            completion_usage_chunk_json(
-                                &s.req_id,
-                                &s.model,
-                                s.created,
-                                s.prompt_tokens,
-                                s.decoder.token_count(),
-                                cached_tokens,
-                            )
-                        ));
-                    }
-                    payloads.push("data: [DONE]\n\n".to_owned());
-                    s.sent_done = true;
-                    if let Some(ref otlp) = s.otlp {
-                        otlp.record(crate::otlp::RequestTraceRecord {
-                            request_id: s.req_id.clone(),
-                            traceparent: s.traceparent.clone(),
-                            model: s.model.clone(),
-                            stream: true,
-                            prompt_tokens: s.prompt_tokens,
-                            output_tokens: s.decoder.token_count(),
-                            cached_tokens,
-                            finish_reason: final_reason.to_owned(),
-                            received_unix_ns: s.received_unix_ns,
-                            first_token_unix_ns: s.first_token_unix_ns,
-                            finished_unix_ns: crate::otlp::now_unix_ns(),
-                        });
-                    }
-                    Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s))
-                }
-                Some(LoopEvent::Failed { message, .. }) => {
-                    s.guard.disarm();
-                    payloads.push(format!(
-                        "data: {}\n\n",
-                        error_body("server_error", "engine_faulted", &message)
-                    ));
-                    payloads.push("data: [DONE]\n\n".to_owned());
-                    s.sent_done = true;
-                    Some((Ok::<_, std::convert::Infallible>(bytes_from(payloads)), s))
-                }
-                None => {
-                    s.guard.disarm();
-                    None
-                }
-            }
         });
         let mut response = Response::new(Body::from_stream(event_stream));
         response.headers_mut().insert(
@@ -859,82 +1133,45 @@ async fn completions_authorized(
             Err(err) => return with_request_id(map_submit_error(err), &request_id),
         };
 
-        let mut decoder = StreamDecoder::new(&state.tokenizer, stops.clone());
-        let mut text = item.echo_text;
-        let mut logprobs_acc = enable_logprobs.then(|| LegacyLogprobsAccumulator::new(text.len()));
-        let mut finish_reason_str = "length";
-        let mut cached_tokens = 0usize;
-        let mut failure: Option<String> = None;
-
-        while let Some(event) = rx.recv().await {
-            match event {
-                LoopEvent::Token {
-                    token,
-                    logprob,
-                    cached_tokens: tok_cached,
-                    ..
-                } => {
-                    if first_token_unix_ns.is_none() {
-                        first_token_unix_ns = Some(crate::otlp::now_unix_ns());
-                    }
-                    cached_tokens = tok_cached;
-                    if let Some(ref mut acc) = logprobs_acc {
-                        acc.push(&state.tokenizer, token, logprob.as_ref());
-                    }
-                    let delta = decoder.push(token);
-                    text.push_str(&delta.text);
-                    if delta.finished == Some(TokenizerFinishReason::StopString) {
-                        guard.armed = false;
-                        handle.complete_stop(loop_request_id);
-                        finish_reason_str = "stop";
-                        break;
-                    }
-                }
-                LoopEvent::Finished {
-                    reason: finished,
-                    cached_tokens: fin_cached,
-                    ..
-                } => {
-                    guard.armed = false;
-                    cached_tokens = fin_cached;
-                    let tail = decoder.finish(finish_reason_to_tokenizer(finished));
-                    text.push_str(&tail.text);
-                    finish_reason_str = if tail.finished == Some(TokenizerFinishReason::StopString)
-                    {
-                        "stop"
-                    } else {
-                        finish_reason_text(finished)
-                    };
-                    break;
-                }
-                LoopEvent::Failed { message, .. } => {
-                    guard.armed = false;
-                    failure = Some(message);
-                    break;
-                }
+        let collected = match collect_completion_non_stream(
+            &mut rx,
+            NonStreamCollectParams {
+                tokenizer: &state.tokenizer,
+                stops: stops.clone(),
+                echo_text: item.echo_text,
+                suffix: &suffix,
+                enable_logprobs,
+                handle: &handle,
+                loop_request_id,
+            },
+            &mut guard,
+        )
+        .await
+        {
+            Ok(done) => done,
+            Err(message) => {
+                return with_request_id(
+                    error_response(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        "server_error",
+                        "engine_faulted",
+                        &message,
+                    ),
+                    &request_id,
+                );
             }
+        };
+        if first_token_unix_ns.is_none() {
+            first_token_unix_ns = collected.first_token_unix_ns;
         }
-        guard.armed = false;
-        if let Some(message) = failure {
-            return with_request_id(
-                error_response(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "server_error",
-                    "engine_faulted",
-                    &message,
-                ),
-                &request_id,
-            );
-        }
-        text.push_str(&suffix);
-        total_completion_tokens += decoder.token_count();
-        total_cached_tokens += cached_tokens;
-        last_finish_reason = finish_reason_str;
+        total_completion_tokens += collected.completion_tokens;
+        total_cached_tokens += collected.cached_tokens;
+        last_finish_reason = collected.finish_reason;
         choices.push(json!({
             "index": item.index,
-            "text": text,
-            "logprobs": logprobs_acc.map(|acc| acc.to_json()),
-            "finish_reason": finish_reason_str,
+            "text": collected.text,
+            "logprobs": collected.logprobs,
+            "finish_reason": collected.finish_reason,
         }));
     }
 

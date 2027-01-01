@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 
 use super::*;
+use futures_util::StreamExt;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn completions_non_streaming_text_tokens_batch_echo_suffix_and_logprobs() {
@@ -177,7 +178,278 @@ async fn completions_streaming_sse_stop_and_usage_and_done_uniqueness() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn tokenize_and_detokenize_support_prompt_chat_and_auth() {
+async fn completions_logprobs_unicode_echo_multitoken_stop_and_null_missing_lp() {
+    let tokenizer = test_tokenizer();
+    let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+
+    // 1. Chinese echo ("你好" = 2 Unicode chars, 6 UTF-8 bytes) + multi-token stop ("world !")
+    //    + missing logprob (None => null, never fabricated 0.0).
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tx.send(LoopEvent::Token {
+        request_id: 1,
+        token: 1, // "hello"
+        logprob: None,
+        cached_tokens: 0,
+    })
+    .expect("send tok1");
+    tx.send(LoopEvent::Token {
+        request_id: 1,
+        token: 2, // "world"
+        logprob: Some(xe_scheduler::StepLogprob {
+            token: 2,
+            logprob: -0.25,
+            top_logprobs: vec![],
+        }),
+        cached_tokens: 0,
+    })
+    .expect("send tok2");
+    tx.send(LoopEvent::Token {
+        request_id: 1,
+        token: 3, // "!"
+        logprob: Some(xe_scheduler::StepLogprob {
+            token: 3,
+            logprob: -0.5,
+            top_logprobs: vec![],
+        }),
+        cached_tokens: 0,
+    })
+    .expect("send tok3");
+    tx.send(LoopEvent::Finished {
+        request_id: 1,
+        reason: LoopFinishReason::Length,
+        cached_tokens: 0,
+    })
+    .expect("send fin");
+    drop(tx);
+
+    let mut guard = CancelGuard {
+        handle: Some(handle.clone()),
+        request_id: 1,
+        armed: true,
+    };
+    let collected = completions::collect_completion_non_stream(
+        &mut rx,
+        completions::NonStreamCollectParams {
+            tokenizer: &tokenizer,
+            stops: vec!["world !".to_owned()],
+            echo_text: "你好".to_owned(),
+            suffix: "",
+            enable_logprobs: true,
+            handle: &handle,
+            loop_request_id: 1,
+        },
+        &mut guard,
+    )
+    .await
+    .expect("collect non-stream");
+
+    assert_eq!(collected.finish_reason, "stop");
+    assert_eq!(collected.text, "你好hello ");
+    let lp = collected.logprobs.expect("logprobs");
+    // Only visible token "hello" must remain; stop tokens "world" and "!" must be excluded.
+    assert_eq!(lp["tokens"], json!(["hello"]));
+    // Missing logprob must serialize as null (never 0.0).
+    assert_eq!(lp["token_logprobs"], json!([null]));
+    assert_eq!(lp["top_logprobs"], json!([null]));
+    // Offset must be Unicode char count of "你好" (2), NOT UTF-8 byte length (6).
+    assert_eq!(lp["text_offset"], json!([2]));
+
+    // 2. Streaming path with identical inputs must emit identical visible logprobs and offsets.
+    let (stx, srx) = mpsc::channel(16);
+    stx.send(LoopEvent::Token {
+        request_id: 2,
+        token: 1,
+        logprob: None,
+        cached_tokens: 0,
+    })
+    .await
+    .expect("send tok1");
+    stx.send(LoopEvent::Token {
+        request_id: 2,
+        token: 2,
+        logprob: Some(xe_scheduler::StepLogprob {
+            token: 2,
+            logprob: -0.25,
+            top_logprobs: vec![],
+        }),
+        cached_tokens: 0,
+    })
+    .await
+    .expect("send tok2");
+    stx.send(LoopEvent::Token {
+        request_id: 2,
+        token: 3,
+        logprob: Some(xe_scheduler::StepLogprob {
+            token: 3,
+            logprob: -0.5,
+            top_logprobs: vec![],
+        }),
+        cached_tokens: 0,
+    })
+    .await
+    .expect("send tok3");
+    drop(stx);
+
+    let sse_stream =
+        completions::build_completion_sse_stream(completions::CompletionStreamParams {
+            rx: srx,
+            overflowed: Arc::new(AtomicBool::new(false)),
+            decoder: StreamDecoder::new(&tokenizer, vec!["world !".to_owned()]),
+            guard: CancelGuard {
+                handle: Some(handle.clone()),
+                request_id: 2,
+                armed: true,
+            },
+            handle: handle.clone(),
+            tokenizer: tokenizer.clone(),
+            loop_id: 2,
+            req_id: "cmpl-stream-align".to_owned(),
+            model: "xengine-test".to_owned(),
+            created: 1,
+            include_usage: false,
+            prompt_tokens: 1,
+            echo_pending: Some("你好".to_owned()),
+            logprobs: Some(completions::VisibleLogprobsTracker::new("你好")),
+            suffix: String::new(),
+            otlp: None,
+            traceparent: None,
+            received_unix_ns: 0,
+        });
+    let chunks: Vec<String> = sse_stream
+        .map(|item| String::from_utf8_lossy(&item.expect("infallible")).into_owned())
+        .collect()
+        .await;
+    let joined = chunks.concat();
+    assert_eq!(joined.matches("data: [DONE]").count(), 1);
+    let mut emitted_tokens = Vec::new();
+    let mut emitted_lps = Vec::new();
+    let mut emitted_offsets = Vec::new();
+    for line in joined.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let v: Value = serde_json::from_str(data).expect("chunk json");
+        if let Some(obj) = v["choices"][0]["logprobs"].as_object() {
+            emitted_tokens.extend(obj["tokens"].as_array().expect("tokens").iter().cloned());
+            emitted_lps.extend(
+                obj["token_logprobs"]
+                    .as_array()
+                    .expect("token_logprobs")
+                    .iter()
+                    .cloned(),
+            );
+            emitted_offsets.extend(
+                obj["text_offset"]
+                    .as_array()
+                    .expect("text_offset")
+                    .iter()
+                    .cloned(),
+            );
+        }
+    }
+    assert_eq!(Value::Array(emitted_tokens), lp["tokens"]);
+    assert_eq!(Value::Array(emitted_lps), lp["token_logprobs"]);
+    assert_eq!(Value::Array(emitted_offsets), lp["text_offset"]);
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completions_fault_injection_premature_close_and_sse_overflow_report_error() {
+    let tokenizer = test_tokenizer();
+    let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+
+    // 1. Non-streaming premature channel closure must fail (never report fake `length`).
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    tx.send(LoopEvent::Token {
+        request_id: 10,
+        token: 1,
+        logprob: None,
+        cached_tokens: 0,
+    })
+    .expect("send tok");
+    drop(tx);
+    let mut guard = CancelGuard {
+        handle: Some(handle.clone()),
+        request_id: 10,
+        armed: true,
+    };
+    let err = completions::collect_completion_non_stream(
+        &mut rx,
+        completions::NonStreamCollectParams {
+            tokenizer: &tokenizer,
+            stops: vec![],
+            echo_text: String::new(),
+            suffix: "",
+            enable_logprobs: false,
+            handle: &handle,
+            loop_request_id: 10,
+        },
+        &mut guard,
+    )
+    .await
+    .err()
+    .expect("premature close must return Err");
+    assert!(err.contains("terminal event"), "unexpected error: {err}");
+
+    // 2. Streaming overflow closure must emit explicit SSE error and exactly one `[DONE]`.
+    let (stx, srx) = mpsc::channel(4);
+    stx.send(LoopEvent::Token {
+        request_id: 11,
+        token: 1,
+        logprob: None,
+        cached_tokens: 0,
+    })
+    .await
+    .expect("send tok");
+    drop(stx);
+    let overflowed = Arc::new(AtomicBool::new(true));
+    let sse_stream =
+        completions::build_completion_sse_stream(completions::CompletionStreamParams {
+            rx: srx,
+            overflowed,
+            decoder: StreamDecoder::new(&tokenizer, vec![]),
+            guard: CancelGuard {
+                handle: Some(handle.clone()),
+                request_id: 11,
+                armed: true,
+            },
+            handle: handle.clone(),
+            tokenizer: tokenizer.clone(),
+            loop_id: 11,
+            req_id: "cmpl-overflow".to_owned(),
+            model: "xengine-test".to_owned(),
+            created: 1,
+            include_usage: false,
+            prompt_tokens: 1,
+            echo_pending: None,
+            logprobs: None,
+            suffix: String::new(),
+            otlp: None,
+            traceparent: None,
+            received_unix_ns: 0,
+        });
+    let body = sse_stream
+        .map(|item| String::from_utf8_lossy(&item.expect("infallible")).into_owned())
+        .collect::<Vec<_>>()
+        .await
+        .concat();
+    assert_eq!(body.matches("data: [DONE]").count(), 1, "body:\n{body}");
+    assert!(
+        body.contains("\"stream_overflow\""),
+        "expected stream_overflow error frame in SSE:\n{body}"
+    );
+
+    handle.shutdown();
+    let _ = handle.join(Duration::from_secs(2));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tokenize_and_detokenize_support_prompt_chat_bounds_and_auth() {
     let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
     let mut state = Arc::try_unwrap(test_state(EngineState::Ready, Some(handle.clone())))
         .ok()
@@ -230,33 +502,21 @@ async fn tokenize_and_detokenize_support_prompt_chat_and_auth() {
     assert!(v_chat["count"].as_u64().unwrap_or(0) >= 2);
     assert!(v_chat["token_strs"].is_null());
 
-    // 4. Reject both prompt and messages, or neither.
-    let both = json!({"prompt": "hi", "messages": [{"role": "user", "content": "hi"}]}).to_string();
-    let (st_both, _, _) =
-        tokio::task::spawn_blocking(move || http(addr, "POST", "/tokenize", Some(&both), &auth))
-            .await
-            .expect("join");
-    assert_eq!(st_both, 400);
+    // 4. Reject invalid tokenize requests.
+    for payload in [
+        json!({"prompt": "hi", "messages": [{"role": "user", "content": "hi"}]}),
+        json!({"model": "xengine-test"}),
+        json!({"messages": [{"role": "user", "content": "hi"}], "add_generation_prompt": false}),
+    ] {
+        let s = payload.to_string();
+        let (st, _, b) =
+            tokio::task::spawn_blocking(move || http(addr, "POST", "/tokenize", Some(&s), &auth))
+                .await
+                .expect("join");
+        assert_eq!(st, 400, "expected 400 for {payload}, got {st}: {b}");
+    }
 
-    let neither = json!({"model": "xengine-test"}).to_string();
-    let (st_neither, _, _) =
-        tokio::task::spawn_blocking(move || http(addr, "POST", "/tokenize", Some(&neither), &auth))
-            .await
-            .expect("join");
-    assert_eq!(st_neither, 400);
-
-    let no_gen = json!({
-        "messages": [{"role": "user", "content": "hi"}],
-        "add_generation_prompt": false
-    })
-    .to_string();
-    let (st_no_gen, _, _) =
-        tokio::task::spawn_blocking(move || http(addr, "POST", "/tokenize", Some(&no_gen), &auth))
-            .await
-            .expect("join");
-    assert_eq!(st_no_gen, 400);
-
-    // 5. Detokenize round-trip.
+    // 5. Detokenize round-trip and out-of-vocab rejection.
     let detok = json!({"model": "xengine-test", "tokens": [1, 2, 3]}).to_string();
     let (st_detok, _, b_detok) =
         tokio::task::spawn_blocking(move || http(addr, "POST", "/detokenize", Some(&detok), &auth))
@@ -267,34 +527,88 @@ async fn tokenize_and_detokenize_support_prompt_chat_and_auth() {
     let decoded = v_detok["prompt"].as_str().expect("prompt str");
     assert!(decoded.contains("hello") && decoded.contains("world"));
 
+    let bad_detok = json!({"model": "xengine-test", "tokens": [1, 99999]}).to_string();
+    let (st_bad_detok, _, b_bad_detok) = tokio::task::spawn_blocking(move || {
+        http(addr, "POST", "/detokenize", Some(&bad_detok), &auth)
+    })
+    .await
+    .expect("join");
+    assert_eq!(
+        st_bad_detok, 400,
+        "expected 400 for oob token: {b_bad_detok}"
+    );
+
     handle.shutdown();
     let _ = handle.join(Duration::from_secs(2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn admin_reset_prefix_cache_works_when_ready_and_rejects_draining() {
-    let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+async fn admin_reset_prefix_cache_reports_false_while_active_and_true_when_idle() {
+    let script = xe_scheduler::MockScript {
+        tokens: vec![1, 2, 3],
+        per_token_delay: Duration::from_millis(60),
+        ..Default::default()
+    };
+    let handle = xe_scheduler::spawn_mock(script);
     let state = test_state(EngineState::Ready, Some(handle.clone()));
     let addr = spawn_server(Arc::clone(&state)).await;
 
-    let (st1, _, b1) = tokio::task::spawn_blocking(move || {
+    // 1. Submit an in-flight request that holds an active slot for ~180ms.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let _req_id = handle
+        .submit(SubmitRequest {
+            prompt_tokens: vec![4],
+            cache_key_tokens: None,
+            multimodal: None,
+            max_new_tokens: 3,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            kv_pull_hint_tokens: 0,
+            sink: Arc::new(move |ev| {
+                let _ = tx.send(ev);
+            }),
+        })
+        .expect("submit active req");
+    // Wait until the first token arrives so the sequence is guaranteed active in the mock loop.
+    let first = tokio::time::timeout(Duration::from_secs(2), rx.recv())
+        .await
+        .expect("timeout waiting for first token");
+    assert!(matches!(first, Some(LoopEvent::Token { .. })));
+
+    let (st_busy, _, b_busy) = tokio::task::spawn_blocking(move || {
         http(addr, "POST", "/admin/reset-prefix-cache", None, &[])
     })
     .await
     .expect("join");
-    assert_eq!(st1, 200, "reset-prefix-cache failed: {b1}");
-    let v1: Value = serde_json::from_str(&b1).expect("json");
-    assert_eq!(v1["success"], true);
-    assert_eq!(v1["evicted_pages"], 0);
+    assert_eq!(st_busy, 200, "reset while busy failed: {b_busy}");
+    let v_busy: Value = serde_json::from_str(&b_busy).expect("json");
+    assert_eq!(v_busy["success"], false);
+
+    // Wait for the active sequence to finish completely.
+    while let Some(ev) = rx.recv().await {
+        if matches!(ev, LoopEvent::Finished { .. }) {
+            break;
+        }
+    }
+
+    let (st_idle, _, b_idle) = tokio::task::spawn_blocking(move || {
+        http(addr, "POST", "/admin/reset-prefix-cache", None, &[])
+    })
+    .await
+    .expect("join");
+    assert_eq!(st_idle, 200, "reset while idle failed: {b_idle}");
+    let v_idle: Value = serde_json::from_str(&b_idle).expect("json");
+    assert_eq!(v_idle["success"], true);
+    assert_eq!(v_idle["evicted_pages"], 0);
 
     // Draining must return 503.
     state.set_phase(EngineState::Draining);
-    let (st2, _, _) = tokio::task::spawn_blocking(move || {
+    let (st_drain, _, _) = tokio::task::spawn_blocking(move || {
         http(addr, "POST", "/admin/reset-prefix-cache", None, &[])
     })
     .await
     .expect("join");
-    assert_eq!(st2, 503);
+    assert_eq!(st_drain, 503);
 
     handle.shutdown();
     let _ = handle.join(Duration::from_secs(2));
