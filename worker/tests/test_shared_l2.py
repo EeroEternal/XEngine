@@ -210,3 +210,119 @@ def test_cuda_pull_stage_lifetime(tmp_path: Path, chunks: tuple[int, ...]) -> No
         client._pull_stage.fill_(0)
     expected = torch.arange(1, count + 1, dtype=torch.uint8).view(-1, 1).expand(-1, 32)
     assert torch.equal(dst.cpu(), expected)
+
+
+def test_xcache_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    torch = pytest.importorskip("torch")
+    from xengine_worker.shared_l2 import SharedL2Config, SharedL2KvClient
+
+    monkeypatch.setitem(sys.modules, "xcache", None)
+    with pytest.raises(RuntimeError, match="xcache-l2"):
+        SharedL2KvClient(
+            [torch.zeros((2, 8))],
+            total_hbm_blocks=2,
+            device=torch.device("cpu"),
+            rank=0,
+            world_size=1,
+            config=SharedL2Config(backend="xcache", segment_mb=1),
+        )
+
+
+@pytest.mark.parametrize("device_name", ["cpu", "cuda"])
+def test_xcache_local_pool_roundtrip_and_republish(device_name: str) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("xcache")
+    if device_name == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from xengine_worker.shared_l2 import SharedL2Config, SharedL2KvClient
+
+    # One MiB holds two pages, each composed of two differently typed layers.
+    device = torch.device(device_name)
+    layers = [
+        torch.zeros((3, 262144), dtype=torch.uint8, device=device),
+        torch.zeros((3, 65536), dtype=torch.float32, device=device),
+    ]
+    client = SharedL2KvClient(
+        layers,
+        total_hbm_blocks=3,
+        device=device,
+        rank=0,
+        world_size=1,
+        config=SharedL2Config(backend="xcache", segment_mb=1, local_buffer_mb=64),
+    )
+    try:
+        assert client.bytes_per_block == 524288
+        for i, layer in enumerate(layers):
+            layer[0].fill_(i + 1)
+            layer[1].fill_(i + 2)
+        if device_name == "cuda":
+            with torch.cuda.stream(client._copy_stream):
+                torch.cuda._sleep(80_000_000)
+        assert client.enqueue_put([0, 1], ["a", "b"]) == 2
+        for layer in layers:
+            layer.zero_()
+        client.flush_puts()
+        assert client.pull_prefix_into_hbm([2, 1], ["a", "absent"]) == 1
+        for i, layer in enumerate(layers):
+            assert torch.all(layer[2] == i + 1)
+            assert torch.all(layer[1] == 0)
+        assert client.enqueue_put([2], ["c"]) == 1
+        client.flush_puts()
+        assert client.pull_prefix_into_hbm([0], ["b"]) == 0
+        assert client.enqueue_put([2], ["b"]) == 1
+        client.flush_puts()
+        assert client.pull_prefix_into_hbm([0], ["b"]) == 1
+        for i, layer in enumerate(layers):
+            assert torch.all(layer[0] == i + 1)
+    finally:
+        client.close()
+
+
+@pytest.mark.parametrize("free_slots", [0, 1])
+def test_shared_l2_put_receipt_tracks_admitted_prefix(tmp_path: Path, free_slots: int) -> None:
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires SM120 runner")
+    import numpy as np
+
+    from xengine_worker.models.deepseek_v41_sm120 import DeepSeekV41Sm120StepRunner
+    from xengine_worker.shared_l2 import KV_TRANSFER_DIR_L2_PUT, SharedL2Config, SharedL2KvClient
+
+    client = SharedL2KvClient(
+        [torch.ones((2, 32), device="cuda")],
+        total_hbm_blocks=2,
+        device=torch.device("cuda"),
+        rank=0,
+        world_size=1,
+        config=SharedL2Config(backend="file_mock", master_addr=str(tmp_path)),
+    )
+    manifest = tmp_path / "put.json"
+    manifest.write_text(json.dumps({"keys": ["a", "b"]}), encoding="utf-8")
+    runner = SimpleNamespace(
+        shared_l2_client=client,
+        is_result_rank=True,
+        start_events=[torch.cuda.Event(enable_timing=True)],
+        end_events=[torch.cuda.Event(enable_timing=True)],
+    )
+    plan = SimpleNamespace(
+        token_ids=lambda n: np.arange(n),
+        positions=lambda n: np.zeros(n),
+        req_slot_ids=lambda n: np.full(n, KV_TRANSFER_DIR_L2_PUT),
+        mm_manifest_path=lambda n: str(manifest),
+    )
+    header = SimpleNamespace(num_seqs=2, encoder_graph_bucket=len(str(manifest)))
+    try:
+        while client._free_put_slots.qsize() > free_slots:
+            client._free_put_slots.get_nowait()
+        _, outputs = DeepSeekV41Sm120StepRunner.execute_kv_transfer(runner, plan, header)
+        assert len(outputs) == 1
+        assert outputs[0].accepted_token == free_slots
+        client.flush_puts()
+        assert client.put_blocks == free_slots
+        assert client.dropped_put_blocks == 2 - free_slots
+    finally:
+        client.close()

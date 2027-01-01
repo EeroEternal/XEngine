@@ -3162,14 +3162,13 @@ class DeepSeekV41Sm120StepRunner:
             self.end_events[0].record()
             self.end_events[0].synchronize()
             exec_us = max(1, int(self.start_events[0].elapsed_time(self.end_events[0]) * 1000.0))
-            if first_dir == KV_TRANSFER_DIR_L2_PULL:
-                out = (
-                    [SeqResult(req_slot=0, accepted_token=int(done_blocks), accepted_logprob_bits=0)]
-                    if self.is_result_rank
-                    else []
-                )
-                return exec_us, out
-            return exec_us
+            # PUT reports only the prefix admitted to the asynchronous staging ring.
+            out = (
+                [SeqResult(req_slot=0, accepted_token=int(done_blocks), accepted_logprob_bits=0)]
+                if self.is_result_rank
+                else []
+            )
+            return exec_us, out
 
         if self.dram_kv_tier is None:
             raise RuntimeError(

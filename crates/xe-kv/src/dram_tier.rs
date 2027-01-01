@@ -110,7 +110,7 @@ pub const DEFAULT_SHARED_L2_LOCAL_BUFFER_MB: u64 = 512;
 /// Configuration for the cross-node Shared Host DRAM L2 KV cache backend (e.g. Mooncake RDMA).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedL2Config {
-    /// Backend selector: `""` (disabled), `"mooncake"`, or `"file_mock"` (deterministic tests).
+    /// Backend selector: `""` (disabled), `"mooncake"`, `"xcache"` (local), or `"file_mock"` (deterministic tests).
     pub backend: String,
     /// Mooncake master RPC endpoint (`host:port`) or mock root directory for `"file_mock"`.
     pub master_addr: String,
@@ -161,14 +161,26 @@ impl SharedL2Config {
         !self.backend.trim().is_empty()
     }
 
+    pub fn is_xcache(&self) -> bool {
+        self.backend.trim() == "xcache"
+    }
+
     pub fn validate(&self) -> Result<(), KvError> {
         let backend = self.backend.trim();
         if backend.is_empty() {
             return Ok(());
         }
+        if self.is_xcache() {
+            if self.segment_mb == 0 || self.segment_mb > (isize::MAX as u64 >> 20) {
+                return Err(KvError::InvalidGeometry(
+                    "xcache requires a positive, addressable --shared-l2-segment-mb".to_owned(),
+                ));
+            }
+            return Ok(());
+        }
         if !matches!(backend, "mooncake" | "file_mock") {
             return Err(KvError::InvalidGeometry(format!(
-                "unsupported shared_l2 backend `{backend}` (expected `mooncake` or `file_mock`)"
+                "unsupported shared_l2 backend `{backend}` (expected `xcache`, `mooncake` or `file_mock`)"
             )));
         }
         if self.master_addr.trim().is_empty() {
@@ -904,6 +916,16 @@ mod tests {
             ..SharedL2Config::default()
         };
         assert!(bad_backend.validate().is_err());
+
+        let mut local = SharedL2Config {
+            backend: "xcache".to_owned(),
+            ..SharedL2Config::default()
+        };
+        assert!(local.validate().is_ok());
+        for capacity in [0, u64::MAX] {
+            local.segment_mb = capacity;
+            assert!(local.validate().is_err());
+        }
 
         let valid_mc = SharedL2Config {
             backend: "mooncake".to_owned(),

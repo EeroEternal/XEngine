@@ -14,6 +14,29 @@ use xe_wire::{
 use super::kv_lifecycle::*;
 use super::*;
 
+fn account_l2_put<'a>(
+    stats: &mut SharedL2Stats,
+    queued: &'a [(i32, [u8; 32])],
+    local_only: bool,
+    sink: Option<&xe_kv::KvCacheEventSink>,
+) -> &'a [(i32, [u8; 32])] {
+    stats.put_blocks += queued.len() as u64;
+    // A local enqueue neither confirms residency nor advertises a remote source.
+    if queued.is_empty() || local_only {
+        return &[];
+    }
+    if let Some(sink) = sink {
+        sink(KvCacheEvent::Stored {
+            block_hashes: queued
+                .iter()
+                .map(|(_, hash)| xe_kv::kv_hash::external_hash(hash))
+                .collect(),
+            medium: KvMedium::L2,
+        });
+    }
+    queued
+}
+
 impl ServingEngine {
     /// Enable the Exclusive Host DRAM KV tier with Victim Chain demotion and a reserved
     /// HBM Loading Area (Issue #40 Proposals 1 & 2).
@@ -207,36 +230,35 @@ impl ServingEngine {
         }
         self.ledger.mark_gpu_done(token).map_err(ledger_err)?;
         let _ = self.ledger.finish_slot(token).map_err(ledger_err)?;
-        if dir == KV_TRANSFER_DIR_L2_PULL {
-            let result = self.coordinator.result_slot(transfer_sid)?;
-            let header = result.header()?;
-            if header.status_code != 0 {
-                return Err(EngineError::Protocol(format!(
-                    "worker failed shared_l2 pull step {transfer_sid} with status {}",
-                    header.status_code
-                )));
-            }
-            let outputs = result.outputs()?;
-            let pulled = outputs
-                .first()
-                .map_or(0, |o| o.accepted_tokens[0].max(0) as usize);
-            Ok(pulled.min(hbm_page_ids.len()))
-        } else {
-            Ok(hbm_page_ids.len())
+        let result = self.coordinator.result_slot(transfer_sid)?;
+        let header = result.header()?;
+        if header.status_code != 0 || header.num_seq_results != 1 {
+            return Err(EngineError::Protocol(format!(
+                "invalid shared_l2 receipt for step {transfer_sid}: status {}, results {}",
+                header.status_code, header.num_seq_results
+            )));
         }
+        let receipt = &result.outputs()?[0];
+        let count = receipt.accepted_tokens[0] as usize;
+        if receipt.req_slot != 0 || receipt.num_accepted != 1 || count > hbm_page_ids.len() {
+            return Err(EngineError::Protocol(format!(
+                "malformed shared_l2 block count for step {transfer_sid}"
+            )));
+        }
+        Ok(count)
     }
 
     pub(super) fn publish_shared_l2_blocks(
         &mut self,
         newly_promoted: &[(i32, [u8; 32])],
     ) -> Result<()> {
-        if self.shared_l2.is_none() || newly_promoted.is_empty() {
+        let Some(local_only) = self.shared_l2.as_ref().map(SharedL2Config::is_xcache) else {
             return Ok(());
-        }
+        };
         let max_ops = (self.coordinator.config().geometry.max_step_tokens as usize).max(1);
         let mut pending: Vec<(i32, [u8; 32])> = Vec::new();
         for &(pid, hash) in newly_promoted {
-            if !self.shared_l2_published.contains(&hash) {
+            if local_only || !self.shared_l2_published.contains(&hash) {
                 pending.push((pid, hash));
             }
         }
@@ -257,18 +279,16 @@ impl ServingEngine {
             keys_json.push_str("]}");
             let manifest_path =
                 self.write_shared_l2_manifest("put", self.step_cursor + 1, &keys_json)?;
-            self.execute_shared_l2_transfer(KV_TRANSFER_DIR_L2_PUT, &hbm_ids, &manifest_path)?;
-            let mut stored_hashes = Vec::with_capacity(chunk.len());
-            for &(_, hash) in chunk {
+            let queued =
+                self.execute_shared_l2_transfer(KV_TRANSFER_DIR_L2_PUT, &hbm_ids, &manifest_path)?;
+            let published = account_l2_put(
+                &mut self.shared_l2_stats,
+                &chunk[..queued],
+                local_only,
+                self.prefix_event_sink.as_ref(),
+            );
+            for &(_, hash) in published {
                 self.record_shared_l2_published(hash);
-                stored_hashes.push(xe_kv::kv_hash::external_hash(&hash));
-            }
-            self.shared_l2_stats.put_blocks += chunk.len() as u64;
-            if let Some(sink) = self.prefix_event_sink.as_ref() {
-                sink(KvCacheEvent::Stored {
-                    block_hashes: stored_hashes,
-                    medium: KvMedium::L2,
-                });
             }
         }
         Ok(())
@@ -424,8 +444,10 @@ impl ServingEngine {
                     .map_err(ledger_err)?;
             }
         }
-        for &hash in &suffix_hashes[..pulled_blocks] {
-            self.record_shared_l2_published(hash);
+        if !cfg.is_xcache() {
+            for &hash in &suffix_hashes[..pulled_blocks] {
+                self.record_shared_l2_published(hash);
+            }
         }
         self.shared_l2_stats.pull_hits_blocks += pulled_blocks as u64;
         self.shared_l2_stats.pull_hits_tokens += (pulled_blocks * block_tokens) as u64;
@@ -862,4 +884,43 @@ pub(super) fn execute_snapshot_kv_transfers_raw(
         }
     }
     Ok(all_receipts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn partial_and_full_ring_receipts_only_account_for_enqueued_pages() {
+        let pages = [(1, [1; 32]), (2, [2; 32])];
+        for backend in ["xcache", "mooncake"] {
+            let config = SharedL2Config {
+                backend: backend.to_owned(),
+                ..Default::default()
+            };
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let output = Arc::clone(&events);
+            let sink: xe_kv::KvCacheEventSink = Arc::new(move |event| {
+                output.lock().expect("event lock").push(event);
+            });
+            let mut stats = SharedL2Stats::default();
+            for accepted in [0, 1] {
+                let queued = &pages[..accepted];
+                let published = account_l2_put(&mut stats, queued, config.is_xcache(), Some(&sink));
+                assert_eq!(stats.put_blocks, accepted as u64);
+                if backend == "xcache" || accepted == 0 {
+                    assert!(published.is_empty());
+                    assert!(events.lock().expect("event lock").is_empty());
+                } else {
+                    assert_eq!(published, queued);
+                    let events = events.lock().expect("event lock");
+                    assert!(
+                        matches!(&events[..], [KvCacheEvent::Stored { block_hashes, medium: KvMedium::L2 }]
+                        if *block_hashes == vec![xe_kv::kv_hash::external_hash(&pages[0].1)])
+                    );
+                }
+            }
+        }
+    }
 }

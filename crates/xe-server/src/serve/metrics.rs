@@ -272,23 +272,23 @@ pub(super) fn render_metrics(state: &AppState) -> String {
     if l2_put > 0 || l2_probes > 0 {
         let _ = writeln!(
             out,
-            "# HELP xengine:shared_l2_put_blocks_total Prefix KV blocks published to cross-node Shared L2\n# TYPE xengine:shared_l2_put_blocks_total counter\nxengine:shared_l2_put_blocks_total {l2_put}"
+            "# HELP xengine:shared_l2_put_blocks_total Prefix KV blocks enqueued for asynchronous Shared L2 writes\n# TYPE xengine:shared_l2_put_blocks_total counter\nxengine:shared_l2_put_blocks_total {l2_put}"
         );
         let _ = writeln!(
             out,
-            "# HELP xengine:shared_l2_pull_probes_total Cross-node Shared L2 remote pull probes\n# TYPE xengine:shared_l2_pull_probes_total counter\nxengine:shared_l2_pull_probes_total {l2_probes}"
+            "# HELP xengine:shared_l2_pull_probes_total Shared L2 pull probes\n# TYPE xengine:shared_l2_pull_probes_total counter\nxengine:shared_l2_pull_probes_total {l2_probes}"
         );
         let _ = writeln!(
             out,
-            "# HELP xengine:shared_l2_pull_hits_blocks_total Prefix KV blocks pulled from cross-node Shared L2\n# TYPE xengine:shared_l2_pull_hits_blocks_total counter\nxengine:shared_l2_pull_hits_blocks_total {l2_hits_blocks}"
+            "# HELP xengine:shared_l2_pull_hits_blocks_total Prefix KV blocks pulled from Shared L2\n# TYPE xengine:shared_l2_pull_hits_blocks_total counter\nxengine:shared_l2_pull_hits_blocks_total {l2_hits_blocks}"
         );
         let _ = writeln!(
             out,
-            "# HELP xengine:shared_l2_pull_hits_tokens_total Prompt tokens restored from cross-node Shared L2\n# TYPE xengine:shared_l2_pull_hits_tokens_total counter\nxengine:shared_l2_pull_hits_tokens_total {l2_hits_tokens}"
+            "# HELP xengine:shared_l2_pull_hits_tokens_total Prompt tokens restored from Shared L2\n# TYPE xengine:shared_l2_pull_hits_tokens_total counter\nxengine:shared_l2_pull_hits_tokens_total {l2_hits_tokens}"
         );
         let _ = writeln!(
             out,
-            "# HELP xengine:shared_l2_pull_misses_total Cross-node Shared L2 pull probes that missed\n# TYPE xengine:shared_l2_pull_misses_total counter\nxengine:shared_l2_pull_misses_total {l2_misses}"
+            "# HELP xengine:shared_l2_pull_misses_total Shared L2 pull probes that missed\n# TYPE xengine:shared_l2_pull_misses_total counter\nxengine:shared_l2_pull_misses_total {l2_misses}"
         );
     }
     if state.speculative_enabled {
