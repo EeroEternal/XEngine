@@ -1145,8 +1145,6 @@ class Qwen4AscendStepRunner(_Qwen4LaunchHelpersMixin):
                     q_start_np=q_start_np,
                     sample_rows_np=sample_rows_np,
                     pt_np=pt_np,
-                    sm_c=sm_c,
-                    tts_c=tts_c,
                 )
             else:
                 if self.exec_auditor.enabled:
