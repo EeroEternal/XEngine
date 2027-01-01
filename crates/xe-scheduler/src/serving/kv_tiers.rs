@@ -97,6 +97,11 @@ impl ServingEngine {
     }
 
     pub(super) fn record_shared_l2_published(&mut self, hash: [u8; 32]) {
+        // Local LRU evictions are invisible to the scheduler. A prior put
+        // must never suppress a newly promoted block after eviction.
+        if matches!(&self.shared_l2, Some(cfg) if cfg.is_xcache()) {
+            return;
+        }
         const MAX_PUBLISHED_TRACKED: usize = 65_536;
         if self.shared_l2_published.insert(hash) {
             self.shared_l2_published_order.push_back(hash);

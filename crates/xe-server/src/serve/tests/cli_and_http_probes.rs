@@ -151,6 +151,24 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         parse(&["--model-dir", dsv41_path, "--page-block-tokens", "64"]).is_err(),
         "deepseek_v41 APC requires 128-token pages"
     );
+    let local = ["--model-dir", dsv41_path, "--shared-l2-backend", "xcache"];
+    let parsed = parse(&local).expect("xcache needs no remote endpoint");
+    assert!(parsed.shared_l2.is_xcache());
+    assert_eq!(
+        parsed.engine_config(None).launch.shared_l2,
+        parsed.shared_l2
+    );
+    assert_eq!(parsed.shared_l2.swa_skip_replay_blocks, 1);
+    for flags in [
+        &["--no-enable-prefix-caching"][..],
+        &["--attention-dp-width", "2"],
+        &["--shared-l2-segment-mb", "0"],
+    ] {
+        assert!(parse(&[&local[..], flags].concat()).is_err());
+    }
+    assert!(parse(&["--model-dir", "/tmp/m", "--shared-l2-backend", "xcache"]).is_err());
+    let raw: Vec<_> = local.into_iter().map(str::to_owned).collect();
+    assert!(ServeArgs::parse_with_runtime_env(&raw, None, None, None, None, Some("sail")).is_err());
     let dsv41_ok =
         parse(&["--model-dir", dsv41_path, "--kv-cache-dtype", "fp8"]).expect("dsv41 fp8 ok");
     assert!(dsv41_ok.enable_prefix_caching);

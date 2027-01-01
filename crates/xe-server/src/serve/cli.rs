@@ -55,13 +55,13 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --allreduce-threads N          SHM AllReduce threads/block (default: 256)\n\
   --ep-placement-scope MODE      EP expert placement scope: group | node (default: group)\n\
   --ep-active-extra-replicas N   Active redundant expert slots per rank in node scope (default: 0)\n\
-  --shared-l2-backend BACKEND    Cross-node Shared L2 KV backend: mooncake | file_mock\n\
+  --shared-l2-backend BACKEND    KV backend: xcache (local DRAM) | mooncake | file_mock\n\
   --shared-l2-master ADDR        Mooncake master host:port or file_mock dir\n\
   --shared-l2-metadata-server URL Mooncake HTTP/etcd metadata server URL\n\
   --shared-l2-protocol PROTO     Shared L2 transport protocol: rdma | tcp | http | https (default: rdma)\n\
   --shared-l2-rdma-devices CSV   Optional comma-separated RDMA devices (default: auto-discover)\n\
   --shared-l2-local-hostname IP  Optional local advertise IP/hostname for Shared L2\n\
-  --shared-l2-segment-mb MB      Per-node Shared L2 segment contribution in MiB (default: 4096)\n\
+  --shared-l2-segment-mb MB      XCache payload or Mooncake segment in MiB (default: 4096)\n\
   --shared-l2-min-pull-tokens N  Min uncached tokens before Shared L2 pull probe (default: 512)\n\
   --speculative-method METHOD    none | ngram | mtp | dspark | dfly2 (default: none)\n\
   --num-speculative-tokens K     Draft tokens per verify step, 1..=7\n\
@@ -1350,6 +1350,14 @@ impl ServeArgs {
             swa_skip_replay_blocks: usize::from(is_dsv41),
         };
         shared_l2.validate().map_err(|err| err.to_string())?;
+        if shared_l2.is_xcache()
+            && !(is_dsv41 && is_sm120_or_cuda && enable_prefix_caching && attention_dp_width == 1)
+        {
+            return Err(
+                "xcache requires DeepSeek-V4.1 on SM120, prefix caching and --attention-dp-width 1"
+                    .to_owned(),
+            );
+        }
         let args = Self {
             model_dir,
             served_model_name,

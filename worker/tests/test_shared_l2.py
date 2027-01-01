@@ -210,3 +210,71 @@ def test_cuda_pull_stage_lifetime(tmp_path: Path, chunks: tuple[int, ...]) -> No
         client._pull_stage.fill_(0)
     expected = torch.arange(1, count + 1, dtype=torch.uint8).view(-1, 1).expand(-1, 32)
     assert torch.equal(dst.cpu(), expected)
+
+
+def test_xcache_missing_dependency(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+
+    torch = pytest.importorskip("torch")
+    from xengine_worker.shared_l2 import SharedL2Config, SharedL2KvClient
+
+    monkeypatch.setitem(sys.modules, "xcache", None)
+    with pytest.raises(RuntimeError, match="xcache-l2"):
+        SharedL2KvClient(
+            [torch.zeros((2, 8))],
+            total_hbm_blocks=2,
+            device=torch.device("cpu"),
+            rank=0,
+            world_size=1,
+            config=SharedL2Config(backend="xcache", segment_mb=1),
+        )
+
+
+@pytest.mark.parametrize("device_name", ["cpu", "cuda"])
+def test_xcache_local_pool_roundtrip_and_republish(device_name: str) -> None:
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("xcache")
+    if device_name == "cuda" and not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from xengine_worker.shared_l2 import SharedL2Config, SharedL2KvClient
+
+    # One MiB holds two pages, each composed of two differently typed layers.
+    device = torch.device(device_name)
+    layers = [
+        torch.zeros((3, 262144), dtype=torch.uint8, device=device),
+        torch.zeros((3, 65536), dtype=torch.float32, device=device),
+    ]
+    client = SharedL2KvClient(
+        layers,
+        total_hbm_blocks=3,
+        device=device,
+        rank=0,
+        world_size=1,
+        config=SharedL2Config(backend="xcache", segment_mb=1, local_buffer_mb=64),
+    )
+    try:
+        assert client.bytes_per_block == 524288
+        for i, layer in enumerate(layers):
+            layer[0].fill_(i + 1)
+            layer[1].fill_(i + 2)
+        if device_name == "cuda":
+            with torch.cuda.stream(client._copy_stream):
+                torch.cuda._sleep(80_000_000)
+        assert client.enqueue_put([0, 1], ["a", "b"]) == 2
+        for layer in layers:
+            layer.zero_()
+        client.flush_puts()
+        assert client.pull_prefix_into_hbm([2, 1], ["a", "absent"]) == 1
+        for i, layer in enumerate(layers):
+            assert torch.all(layer[2] == i + 1)
+            assert torch.all(layer[1] == 0)
+        assert client.enqueue_put([2], ["c"]) == 1
+        client.flush_puts()
+        assert client.pull_prefix_into_hbm([0], ["b"]) == 0
+        assert client.enqueue_put([2], ["b"]) == 1
+        client.flush_puts()
+        assert client.pull_prefix_into_hbm([0], ["b"]) == 1
+        for i, layer in enumerate(layers):
+            assert torch.all(layer[0] == i + 1)
+    finally:
+        client.close()

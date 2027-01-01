@@ -1,7 +1,7 @@
 # Copyright (c) 2026 xengine Contributors
 # SPDX-License-Identifier: MIT
 
-"""Cross-node Shared Host DRAM L2 KV cache client (Mooncake RDMA + deterministic mock).
+"""Host DRAM L2 KV client (local XCache, Mooncake RDMA, or deterministic mock).
 
 Executes `StepOpcode::KvTransfer` remote Shared L2 operations (`KV_TRANSFER_DIR_L2_PUT = 2`
 and `KV_TRANSFER_DIR_L2_PULL = 3`) over SWA-skipped MLA + Indexer KV pages:
@@ -318,6 +318,18 @@ class SharedL2KvClient:
         if self.is_l2_owner and self.bytes_per_block > 0:
             if backend is not None:
                 self._backend = backend
+            elif config.backend == "xcache":
+                try:
+                    from xcache import DramBackend
+                except ImportError as exc:
+                    raise RuntimeError(
+                        "Install the xcache-l2 0.2+ wheel in the worker environment "
+                        "or omit --shared-l2-backend xcache"
+                    ) from exc
+                self._backend = DramBackend(
+                    capacity_bytes=config.segment_mb * 1024 * 1024,
+                    block_bytes=self.bytes_per_block,
+                )
             elif config.backend == "mooncake":
                 self._backend = MooncakeL2Backend(config)
             elif config.backend == "file_mock":
@@ -431,6 +443,9 @@ class SharedL2KvClient:
                         )
                 copy_done_ev = torch.cuda.Event()
                 copy_done_ev.record(self._copy_stream)
+            # A later compute step may recycle the source pages before
+            # the asynchronous writer observes the D2H completion event.
+            compute_stream.wait_event(copy_done_ev)
         else:
             for pid, slot in zip(pages, slots, strict=True):
                 dst_row = self._put_ring[slot]
