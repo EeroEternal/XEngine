@@ -396,7 +396,8 @@ async fn completions_fault_injection_premature_close_and_sse_overflow_report_err
     .expect("premature close must return Err");
     assert!(err.contains("terminal event"), "unexpected error: {err}");
 
-    // 2. Streaming overflow closure must emit explicit SSE error and exactly one `[DONE]`.
+    // 2. Streaming overflow with a queued Finished event must STILL fail as stream_overflow
+    //    with exactly one `[DONE]` and NO normal finish_reason / usage chunk.
     let (stx, srx) = mpsc::channel(4);
     stx.send(LoopEvent::Token {
         request_id: 11,
@@ -406,6 +407,13 @@ async fn completions_fault_injection_premature_close_and_sse_overflow_report_err
     })
     .await
     .expect("send tok");
+    stx.send(LoopEvent::Finished {
+        request_id: 11,
+        reason: LoopFinishReason::Length,
+        cached_tokens: 0,
+    })
+    .await
+    .expect("send fin");
     drop(stx);
     let overflowed = Arc::new(AtomicBool::new(true));
     let sse_stream =
@@ -424,7 +432,7 @@ async fn completions_fault_injection_premature_close_and_sse_overflow_report_err
             req_id: "cmpl-overflow".to_owned(),
             model: "xengine-test".to_owned(),
             created: 1,
-            include_usage: false,
+            include_usage: true,
             prompt_tokens: 1,
             echo_pending: None,
             logprobs: None,
@@ -442,6 +450,14 @@ async fn completions_fault_injection_premature_close_and_sse_overflow_report_err
     assert!(
         body.contains("\"stream_overflow\""),
         "expected stream_overflow error frame in SSE:\n{body}"
+    );
+    assert!(
+        !body.contains("\"finish_reason\":\"length\""),
+        "overflow must not emit normal finish_reason:\n{body}"
+    );
+    assert!(
+        !body.contains("\"usage\":"),
+        "overflow must not emit usage chunk:\n{body}"
     );
 
     handle.shutdown();

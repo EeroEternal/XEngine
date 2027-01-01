@@ -263,11 +263,11 @@ struct PendingLogprobToken {
 }
 
 /// Legacy OpenAI `/v1/completions` logprobs tracker aligned with visible Unicode character offsets
-/// emitted by [`StreamDecoder`] (excluding stop-string truncated suffix tokens and representing
-/// absent logprobs as JSON `null` rather than fabricating `0.0`).
+/// emitted by [`StreamDecoder`] (excluding stop-string truncated suffix tokens, representing
+/// absent logprobs as JSON `null` rather than fabricating `0.0`, and running in O(1) amortized
+/// time per token by reusing `StreamDecoder::decoded_char_count()`).
 pub(super) struct VisibleLogprobsTracker {
     base_char_offset: usize,
-    generated_ids: Vec<u32>,
     decoded_chars: usize,
     visible_chars: usize,
     pending: VecDeque<PendingLogprobToken>,
@@ -281,7 +281,6 @@ impl VisibleLogprobsTracker {
     pub(super) fn new(echo_text: &str) -> Self {
         Self {
             base_char_offset: echo_text.chars().count(),
-            generated_ids: Vec::new(),
             decoded_chars: 0,
             visible_chars: 0,
             pending: VecDeque::new(),
@@ -292,18 +291,17 @@ impl VisibleLogprobsTracker {
         }
     }
 
-    /// Record one newly generated token before stop-string visibility is finalized.
+    /// Record one newly generated token using `decoder_char_count` after `StreamDecoder::push`.
     pub(super) fn observe_token(
         &mut self,
         tokenizer: &Tokenizer,
         token: u32,
         info: Option<&xe_scheduler::StepLogprob>,
+        decoder_char_count: usize,
     ) {
         let (tok_str, _) = tokenizer.decode_single_token(token);
         let start_char = self.decoded_chars;
-        self.generated_ids.push(token);
-        let decoded_full = tokenizer.decode(&self.generated_ids);
-        let end_char = decoded_full.chars().count().max(start_char);
+        let end_char = decoder_char_count.max(start_char);
         self.decoded_chars = end_char;
 
         let (chosen_lp, top_map) = match info {
@@ -473,6 +471,37 @@ pub(super) fn build_completion_sse_stream(
             return None;
         }
         let mut payloads: Vec<String> = Vec::new();
+        let emit_overflow_terminal = |s: &mut StreamRuntime, payloads: &mut Vec<String>| -> Bytes {
+            s.p.guard.disarm();
+            let code = "stream_overflow";
+            let message = "SSE consumer fell behind channel capacity; request cancelled";
+            payloads.push(format!(
+                "data: {}\n\n",
+                error_body("server_error", code, message)
+            ));
+            payloads.push("data: [DONE]\n\n".to_owned());
+            s.sent_done = true;
+            if let Some(ref otlp) = s.p.otlp {
+                otlp.record(crate::otlp::RequestTraceRecord {
+                    request_id: s.p.req_id.clone(),
+                    traceparent: s.p.traceparent.clone(),
+                    model: s.p.model.clone(),
+                    stream: true,
+                    prompt_tokens: s.p.prompt_tokens,
+                    output_tokens: s.p.decoder.token_count(),
+                    cached_tokens: 0,
+                    finish_reason: code.to_owned(),
+                    received_unix_ns: s.p.received_unix_ns,
+                    first_token_unix_ns: s.first_token_unix_ns,
+                    finished_unix_ns: crate::otlp::now_unix_ns(),
+                });
+            }
+            bytes_from(std::mem::take(payloads))
+        };
+        if s.p.overflowed.load(Ordering::Acquire) {
+            let bytes = emit_overflow_terminal(&mut s, &mut payloads);
+            return Some((Ok::<_, std::convert::Infallible>(bytes), s));
+        }
         if let Some(echo_text) = s.p.echo_pending.take() {
             payloads.push(format!(
                 "data: {}\n\n",
@@ -487,7 +516,14 @@ pub(super) fn build_completion_sse_stream(
                 )
             ));
         }
-        match s.p.rx.recv().await {
+        let next_event = s.p.rx.recv().await;
+        // Overflow is an unrecoverable terminal error: once triggered by a dropped event,
+        // never process subsequent queued events (including Finished) as a normal completion.
+        if s.p.overflowed.load(Ordering::Acquire) {
+            let bytes = emit_overflow_terminal(&mut s, &mut payloads);
+            return Some((Ok::<_, std::convert::Infallible>(bytes), s));
+        }
+        match next_event {
             Some(LoopEvent::Token {
                 token,
                 logprob,
@@ -497,10 +533,15 @@ pub(super) fn build_completion_sse_stream(
                 if s.first_token_unix_ns.is_none() {
                     s.first_token_unix_ns = Some(crate::otlp::now_unix_ns());
                 }
-                if let Some(ref mut tracker) = s.p.logprobs {
-                    tracker.observe_token(&s.p.tokenizer, token, logprob.as_ref());
-                }
                 let delta = s.p.decoder.push(token);
+                if let Some(ref mut tracker) = s.p.logprobs {
+                    tracker.observe_token(
+                        &s.p.tokenizer,
+                        token,
+                        logprob.as_ref(),
+                        s.p.decoder.decoded_char_count(),
+                    );
+                }
                 let lp_val =
                     s.p.logprobs
                         .as_mut()
@@ -755,11 +796,14 @@ pub(super) async fn collect_completion_non_stream(
                     first_token_unix_ns = Some(crate::otlp::now_unix_ns());
                 }
                 cached_tokens = tok_cached;
-                if let Some(ref mut tracker) = logprobs_tracker {
-                    tracker.observe_token(tokenizer, token, logprob.as_ref());
-                }
                 let delta = decoder.push(token);
                 if let Some(ref mut tracker) = logprobs_tracker {
+                    tracker.observe_token(
+                        tokenizer,
+                        token,
+                        logprob.as_ref(),
+                        decoder.decoded_char_count(),
+                    );
                     let _ = tracker.commit_visible_delta(&delta.text);
                 }
                 text.push_str(&delta.text);
@@ -1024,6 +1068,9 @@ async fn completions_authorized(
             let assigned_loop_id = Arc::clone(&assigned_loop_id);
             let handle_for_sink = handle.clone();
             Arc::new(move |event: LoopEvent| {
+                if overflowed.load(Ordering::Acquire) {
+                    return;
+                }
                 if tx.try_send(event).is_err() {
                     overflowed.store(true, Ordering::Release);
                     let id = assigned_loop_id.load(Ordering::Acquire);

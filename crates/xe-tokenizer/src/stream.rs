@@ -62,6 +62,8 @@ pub struct StreamDecoder {
     window_token_start: usize,
     /// Stable prefix retained in `text` when replacing the decoded window.
     committed_prefix_len: usize,
+    /// Unicode scalar count of `text[..committed_prefix_len]` for O(1) char-offset queries.
+    committed_prefix_chars: usize,
     /// Decoded length of `token_ids[window_token_start..window_anchor_end]` inside the window.
     window_anchor_bytes: usize,
     allow_window_compaction: bool,
@@ -109,6 +111,7 @@ impl StreamDecoder {
             token_ids: Vec::new(),
             window_token_start: 0,
             committed_prefix_len: 0,
+            committed_prefix_chars: 0,
             window_anchor_bytes: 0,
             allow_window_compaction: false,
             text: String::new(),
@@ -129,6 +132,12 @@ impl StreamDecoder {
 
     pub fn emitted_text(&self) -> &str {
         &self.produced
+    }
+
+    /// Cumulative Unicode scalar count of the decoded output stream (including any held-back
+    /// stop-string suffix), computed in O(1) amortized time using the compacted window prefix.
+    pub fn decoded_char_count(&self) -> usize {
+        self.committed_prefix_chars + self.text[self.committed_prefix_len..].chars().count()
     }
 
     pub fn is_finished(&self) -> bool {
@@ -173,6 +182,7 @@ impl StreamDecoder {
             // Fallback to full-prefix decode if a custom/non-monotonic decoder altered anchor bytes.
             self.window_token_start = 0;
             self.committed_prefix_len = 0;
+            self.committed_prefix_chars = 0;
             self.window_anchor_bytes = 0;
             self.text = (self.decoder)(&self.token_ids);
         }
@@ -204,6 +214,9 @@ impl StreamDecoder {
         if prefix_end > self.emitted || !self.text.is_char_boundary(prefix_end) {
             return;
         }
+        self.committed_prefix_chars += self.text[self.committed_prefix_len..prefix_end]
+            .chars()
+            .count();
         self.committed_prefix_len = prefix_end;
         self.window_token_start = new_start;
         self.window_anchor_bytes = anchor_one.len();
