@@ -98,7 +98,7 @@ class Qwen4AscendStepRunner(_Qwen4LaunchHelpersMixin):
     ) -> None:
         if use_penalty and self._penalty_state is None:
             self._penalty_state = SlotPenaltyState(
-                self.max_seqs, self.cfg.vocab_size, self.device
+                self.max_seqs, device=self.device
             )
         stage_and_sample_stochastic_logits(
             plan=plan,
