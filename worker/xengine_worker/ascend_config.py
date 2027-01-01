@@ -397,6 +397,23 @@ def select_dspark_draft_bucket(num_seqs: int, draft_buckets: Sequence[int]) -> i
     return 0
 
 
+CUBE_MOE_ROUTE_MAX_PER_EXP: int = 2048
+
+
+def cube_moe_route_ws_int32_elems(max_e_loc: int) -> int:
+    """Minimum contiguous `int32` elements required for the Cube MoE route workspace.
+
+    Layout in `dsv41_mix_kernels.cpp` / `dsv41_ascend_kernels.cpp`:
+      `[0 .. max_e_loc - 1]`                                   exp_cnt
+      `[max_e_loc .. 2*max_e_loc - 1]`                         exp_slot_base
+      `[2*max_e_loc .. 2*max_e_loc + max_e_loc*2048 - 1]`      exp_tok_k
+      `[2*max_e_loc + max_e_loc*2048 .. +max_e_loc*2048 - 1]`  exp_x_sc
+    """
+    if max_e_loc <= 0:
+        raise ValueError(f"max_e_loc must be positive, got {max_e_loc}")
+    return 2 * max_e_loc * (1 + CUBE_MOE_ROUTE_MAX_PER_EXP)
+
+
 def w4a8_route_chunk_limit(
     *, world_size: int, local_experts: int, max_e_loc: int, top_k: int, max_slots: int
 ) -> int:
@@ -408,6 +425,19 @@ def w4a8_route_chunk_limit(
     if capacity < 1:
         raise ValueError("Insufficient W4A8 route slots for one token per rank")
     return min(capacity, 12 if experts == 48 else 16)
+
+
+def w8a8_route_chunk_limit(
+    *, world_size: int, local_experts: int, max_e_loc: int, top_k: int, max_slots: int
+) -> int:
+    # Older kernels split 48 experts into two independent 24-expert passes.
+    split = local_experts == 48 and max_e_loc < 48
+    experts = 24 if split else local_experts
+    # Each expert can waste fifteen lanes in its final sixteen-token slot.
+    capacity = (16 * min(128, max_slots) - 15 * experts) // (world_size * top_k)
+    if capacity < 1:
+        raise ValueError("Insufficient W8A8 route slots for one token per rank")
+    return capacity
 
 
 def build_mega_moe_active_mask_slice(

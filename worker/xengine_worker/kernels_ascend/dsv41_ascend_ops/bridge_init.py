@@ -516,6 +516,13 @@ class _AscendCOpsBridgeInit:
             self.mix_w4a8_max_e_loc = int(_max_e_fn())
         else:
             self.mix_w4a8_max_e_loc = 32
+        _w8_max_e_fn = getattr(lib, "xengine_mix_w8a8_moe_max_e_loc", None)
+        if _w8_max_e_fn is not None:
+            _w8_max_e_fn.argtypes = []
+            _w8_max_e_fn.restype = ctypes.c_int32
+            self.mix_w8a8_max_e_loc = int(_w8_max_e_fn())
+        else:
+            self.mix_w8a8_max_e_loc = 32
         if hasattr(lib, "xengine_launch_swa_mla_kv_gather"):
             lib.xengine_launch_swa_mla_kv_gather.argtypes = [
                 ctypes.c_void_p,

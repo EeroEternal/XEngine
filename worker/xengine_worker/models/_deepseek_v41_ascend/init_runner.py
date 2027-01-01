@@ -13,7 +13,10 @@ import time
 from typing import Any
 import torch
 import torch.distributed as dist
-from xengine_worker.ascend_config import wrap_guarded_mega_moe
+from xengine_worker.ascend_config import (
+    cube_moe_route_ws_int32_elems,
+    wrap_guarded_mega_moe,
+)
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
 from xengine_worker.kernels_ascend.hccl_collectives import (
@@ -560,8 +563,15 @@ class _DeepSeekV41InitMixin:
                 (max_t_all, 8), dtype=torch.int32, device=self.device
             )
             self._cube_num_act_buf = torch.empty((8,), dtype=torch.int32, device=self.device)
+            _route_ws_cap = max(
+                64,
+                int(getattr(_cube_ext, "mix_w8a8_max_e_loc", 64)),
+                int(getattr(_cube_ext, "mix_w4a8_max_e_loc", 64)),
+            )
             self._cube_route_ws_buf = torch.empty(
-                (128 + 128 * 2048,), dtype=torch.int32, device=self.device
+                (cube_moe_route_ws_int32_elems(_route_ws_cap),),
+                dtype=torch.int32,
+                device=self.device,
             )
             self._cube_a13_zz_buf = torch.empty(
                 (max_slots, self.hidden_size // 32, 16, 32), dtype=torch.int8, device=self.device
