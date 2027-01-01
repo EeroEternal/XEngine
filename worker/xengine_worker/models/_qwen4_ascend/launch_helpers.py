@@ -647,6 +647,7 @@ class _Qwen4LaunchHelpersMixin(_Qwen4GraphsMixin):
             save_ssm_deltas=self.save_gdn_ssm_deltas,
         )
 
+    @torch.inference_mode()
     def finish(
         self, step: _Qwen4AscendLaunchedStep | None
     ) -> tuple[list[SeqResult], int]:

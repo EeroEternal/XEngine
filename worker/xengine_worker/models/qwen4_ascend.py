@@ -173,6 +173,7 @@ class Qwen4AscendStepRunner(_Qwen4LaunchHelpersMixin):
             out_logprobs_gpu=self.out_logprobs_npu,
         )
 
+    @torch.inference_mode()
     def encode_multimodal(self, plan: StepPlanView, header: StepHeader) -> int:
         """Execute `StepOpcode::EncodeMultimodal`: run Qwen4 vision tower for one request slot."""
         req_slot = int(header.num_seqs)
@@ -202,6 +203,7 @@ class Qwen4AscendStepRunner(_Qwen4LaunchHelpersMixin):
             self._slot_mrope_deltas_np[req_slot] = int(state.mrope_position_delta)
         return max(1, int(self._mm_start_event.elapsed_time(self._mm_end_event) * 1000.0))
 
+    @torch.inference_mode()
     def launch(
         self, plan: StepPlanView, header: StepHeader
     ) -> _Qwen4AscendLaunchedStep | None:

@@ -166,3 +166,92 @@ def test_ascend_ops_subpackage_guard_rejects_unbound_all_entry(tmp_path: Path) -
     )
     assert any("[Ascend-PkgExport-01]" in v and "cast_weight_nz" in v for v in violations)
     assert any("[Ascend-PkgExport-02]" in v and "cast_weight_nz" in v for v in violations)
+
+
+def _scan_runner_required_decorators(
+    files: list[Path],
+    required: dict[str, tuple[str, ...]],
+) -> list[str]:
+    """Verify required method decorators across an entry runner file and its mixin package."""
+    import ast
+
+    found: dict[str, tuple[str, list[str]]] = {}
+    for path in files:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        for node in tree.body:
+            if not isinstance(node, ast.ClassDef):
+                continue
+            for stmt in node.body:
+                if isinstance(stmt, ast.FunctionDef | ast.AsyncFunctionDef):
+                    decs = [ast.unparse(d) for d in stmt.decorator_list]
+                    if stmt.name in required:
+                        found[stmt.name] = (path.name, decs)
+
+    violations: list[str] = []
+    for method, expected_decs in sorted(required.items()):
+        if method not in found:
+            violations.append(
+                f"[Ascend-RunnerDec-01] required method `{method}` not found across runner files "
+                "| missing runner method breaks inference contract "
+                f"| Fix: define `{method}` with decorators {expected_decs}."
+            )
+            continue
+        fname, actual_decs = found[method]
+        for dec in expected_decs:
+            if dec not in actual_decs:
+                violations.append(
+                    f"[Ascend-RunnerDec-01] {fname}:{method} missing decorator `@{dec}` "
+                    f"(found {actual_decs}) | dropping inference-mode decorators enables autograd "
+                    "and breaks in-place inference tensor mutation "
+                    f"| Fix: restore `@{dec}` on `{method}` in `{fname}`."
+                )
+    return violations
+
+
+def test_ascend_runner_required_decorators_preserved_across_entry_and_mixins() -> None:
+    """Entry file + mixin submodules must preserve all `@torch.inference_mode()` decorators."""
+    models_root = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
+    qwen4_files = [
+        models_root / "qwen4_ascend.py",
+        *sorted((models_root / "_qwen4_ascend").glob("*.py")),
+    ]
+    violations = _scan_runner_required_decorators(
+        qwen4_files,
+        {
+            "encode_multimodal": ("torch.inference_mode()",),
+            "launch": ("torch.inference_mode()",),
+            "finish": ("torch.inference_mode()",),
+        },
+    )
+    assert not violations, "\n".join(violations)
+
+
+def test_ascend_runner_decorator_guard_rejects_missing_entry_or_mixin_decorator(
+    tmp_path: Path,
+) -> None:
+    """Negative control: dropping `@torch.inference_mode()` in either entry or mixin fails."""
+    entry = tmp_path / "qwen4_ascend.py"
+    mixin = tmp_path / "launch_helpers.py"
+    entry.write_text(
+        "class Qwen4AscendStepRunner:\n"
+        "    def launch(self): pass\n"
+        "    @torch.inference_mode()\n"
+        "    def encode_multimodal(self): pass\n",
+        encoding="utf-8",
+    )
+    mixin.write_text(
+        "class _Qwen4LaunchHelpersMixin:\n"
+        "    def finish(self): pass\n",
+        encoding="utf-8",
+    )
+    violations = _scan_runner_required_decorators(
+        [entry, mixin],
+        {
+            "encode_multimodal": ("torch.inference_mode()",),
+            "launch": ("torch.inference_mode()",),
+            "finish": ("torch.inference_mode()",),
+        },
+    )
+    assert any("[Ascend-RunnerDec-01]" in v and "qwen4_ascend.py:launch" in v for v in violations)
+    assert any("[Ascend-RunnerDec-01]" in v and "launch_helpers.py:finish" in v for v in violations)
+    assert not any("encode_multimodal" in v for v in violations)
