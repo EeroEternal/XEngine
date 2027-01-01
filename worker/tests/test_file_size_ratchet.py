@@ -49,8 +49,8 @@ GOVERNED_EXTENSIONS: frozenset[str] = frozenset(
 # Values MUST match exact line counts and may only shrink or be removed.
 OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "worker/tests/phase3/bench_sm120_qwen35_route_a_ops.py": 4117,
-    "worker/tests/test_ascend_dsv41_ops.py": 6214,
-    "worker/tests/test_ascend_qwen4_ops.py": 3754,
+    "worker/tests/test_ascend_dsv41_ops.py": 6213,
+    "worker/tests/test_ascend_qwen4_ops.py": 3744,
     "worker/xengine_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp": 7498,
     "worker/xengine_worker/kernels_ascend/csrc/dsv41_mix_kernels.cpp": 2920,
     "worker/xengine_worker/kernels_ascend/csrc/dsv41_mix_mla_kernels.cpp": 1838,
@@ -86,7 +86,6 @@ OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "worker/xengine_worker/models/qwen35_dense_sm120.py": 3163,
     "worker/xengine_worker/models/qwen35_moe.py": 2145,
     "worker/xengine_worker/models/qwen35_moe_dcu.py": 2520,
-    "worker/xengine_worker/models/qwen4_ascend.py": 6584,
     "worker/xengine_worker/models/qwen4_dcu.py": 3124,
     "worker/xengine_worker/models/qwen4_exp_sail.py": 4597,
     "worker/xengine_worker/models/qwen4_mtp_ascend.py": 2187,

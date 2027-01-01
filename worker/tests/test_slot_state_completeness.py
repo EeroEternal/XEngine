@@ -25,19 +25,24 @@ import pytest
     ],
 )
 def test_runner_slot_allocations(model, extent, persistent, scratch):
-    source = Path(__file__).parents[1] / "xengine_worker" / "models" / f"{model}.py"
+    models_dir = Path(__file__).parents[1] / "xengine_worker" / "models"
+    sources = [models_dir / f"{model}.py"]
+    helper_pkg = models_dir / f"_{model}"
+    if helper_pkg.is_dir():
+        sources.extend(sorted(helper_pkg.glob("*.py")))
     found = set()
-    for node in ast.walk(ast.parse(source.read_text())):
-        if not isinstance(node, ast.Assign | ast.AnnAssign):
-            continue
-        call = node.value
-        if not isinstance(call, ast.Call) or not call.args or not ast.unparse(call.func).startswith("torch."):
-            continue
-        if not any(isinstance(dim, ast.Name) and dim.id == extent for dim in ast.walk(call.args[0])):
-            continue
-        target = node.targets[0] if isinstance(node, ast.Assign) else node.target
-        if isinstance(target, ast.Attribute) and ast.unparse(target.value) == "self":
-            found.add(target.attr)
+    for source in sources:
+        for node in ast.walk(ast.parse(source.read_text())):
+            if not isinstance(node, ast.Assign | ast.AnnAssign):
+                continue
+            call = node.value
+            if not isinstance(call, ast.Call) or not call.args or not ast.unparse(call.func).startswith("torch."):
+                continue
+            if not any(isinstance(dim, ast.Name) and dim.id == extent for dim in ast.walk(call.args[0])):
+                continue
+            target = node.targets[0] if isinstance(node, ast.Assign) else node.target
+            if isinstance(target, ast.Attribute) and ast.unparse(target.value) == "self":
+                found.add(target.attr)
     assert found == persistent | scratch and not persistent & scratch, (
         f"[XEngine-SLOT-01] {model} changed slot fields {found ^ (persistent | scratch)} "
         "| partial snapshots corrupt migrated requests "
