@@ -18,7 +18,7 @@
     - **No-MTP**: `cudagraph_capture_sizes=[1,2,4,8,16,32,64]` (`decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32,64]`, 7 full decode graphs captured in `95 s`, `0.25–0.26 GiB`, zero `EE1023`, zero `EZ1001`).
     - **MTP-3**: `cudagraph_capture_sizes=[1,2,4,8,16,32,64,128]` (`decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32]`, covering up to `32 × (1+3) = 128` decode tokens; target + speculator full graphs captured in `117 s`, `0.28–0.29 GiB`, zero `EE1023`, zero `EZ1001`).
     - *Tested `EE1023` & capture-bucket scope (`#175`)*: In the 2026-12-23 CANN `9.3.0-beta.1` run, the default 61-bucket ACLGraph configuration exhausted hardware Notify resources (`EE1023`) on bucket #48. In the 2027-01-01 `vllm-ascend:v0.34.0rc1-a3` (CANN `9.3.0.P257`) runs, bounding capture sizes to the workload buckets above captured `FULL_DECODE_ONLY` cleanly with zero `EE1023`. Note that under MTP-3, capping `cudagraph_capture_sizes` at `32` limits `decode_cudagraph_capture_request_sizes` to `[1,2,4,8]` (`32 / 4 = 8` requests) and forces `c=32` (`128` tokens) onto eager (`277.0 tok/s`, `89.74 ms` TPOT); setting the upper capture size to `128` keeps `c=32` inside `FULL_DECODE_ONLY` (`653.3 tok/s`, `31.10 ms` TPOT).
-    - *Checkpoint alignment-pad shim (`vllm-ascend:v0.34.0rc1-a3`)*: `Qwen4Exp`'s `MergedColumnParallelLinear` pads `input_mix_weight_down_block_inject` (`[320, 4]`) with 12 unused alignment rows (`.weight.2`) that are absent from the BF16 checkpoint and sliced out during forward (`hc_fused.py`). Loading the checkpoint in `vllm-ascend:v0.34.0rc1-a3` uses the read-only `PYTHONPATH` `sitecustomize.py` shim reproduced in Section 8, which zero-fills the 12 unused tail rows and marks `.weight.2` initialized in `DefaultModelLoader.track_weights_loading`. (No `gbsa_union` fallback shim was needed on CANN `9.3.0.P257`.)
+    - *Checkpoint alignment-pad shim (`vllm-ascend:v0.34.0rc1-a3`)*: `Qwen4Exp`'s `MergedColumnParallelLinear` pads `input_mix_weight_down_block_inject` (`[320, 4]`) with 12 unused alignment rows (`.weight.2`) that are absent from the BF16 checkpoint and sliced out during forward (`hc_fused.py`). Loading the checkpoint in `vllm-ascend:v0.34.0rc1-a3` uses a read-only `PYTHONPATH` `sitecustomize.py` shim (detailed with a hardened reusable example in Section 8) that zero-fills the 12 unused tail rows and marks `.weight.2` initialized in `DefaultModelLoader.track_weights_loading`. (No `gbsa_union` fallback shim was needed on CANN `9.3.0.P257`.)
     - *Historical 2026-12-23 `PIECEWISE` runs*: Preserved in Section 2 for reference (`CANN 9.3.0-beta.1`, dies `0..7`, 9-bucket `PIECEWISE` `[1,2,4,8,16,32,64,128,256]`, plus a read-only `PYTHONPATH` fallback from experimental `gbsa_union` `blockShapeX=8` (`EZ1001`) to stock `qsa_gbsa_attention` `blockShapeX=1`).
     - *W8A8 note*: `vllm-ascend 0.34.0` supports ModelSlim pre-quantized checkpoints (`--quantization ascend`), not online BF16→W8A8 MoE quantization from a BF16 checkpoint.
   - **`xengine` Pure `BF16` (`bf16_gmm`)**: `xengine` `main` (`XENGINE_ASCEND_MOE_BACKEND=grouped_matmul`, `npu_moe_init_routing_v2` + BF16 `npu_grouped_matmul`, `NPUGraph=1`, `fia_dec=1`, AOT Ascend C ops).
@@ -207,31 +207,50 @@ Same commands with `XENGINE_ASCEND_MOE_BACKEND=mix_w8a8` (No-MTP: `--max-model-l
 
 ### `vllm-ascend 0.34.0` Pure BF16 (`FULL_DECODE_ONLY` Primary + Historical `PIECEWISE`)
 
-On `vllm-ascend:v0.34.0rc1-a3` (CANN `9.3.0.P257`), place the following reusable `sitecustomize.py` in a read-only directory `<SHIM_DIR>` (mounted read-only into the container if running via Docker, e.g. `-v <SHIM_DIR>:/shim:ro -e PYTHONPATH=/shim`) so Python loads it automatically on startup and zero-fills the 12 unused alignment-pad rows of `input_mix_weight_down_block_inject.weight.2`:
+On `vllm-ascend:v0.34.0rc1-a3` (CANN `9.3.0.P257`), `Qwen4Exp`'s `MergedColumnParallelLinear` pads `input_mix_weight_down_block_inject` (`output_sizes=(320, 4, 12)`, `disable_tp=True`, `shape=(336, 10240)`) with 12 unused alignment rows (`.weight.2`) that are absent from the BF16 checkpoint. Place the hardened reusable `sitecustomize.py` example below in a read-only directory `<SHIM_DIR>` (mounted read-only into the container, e.g. `-v <SHIM_DIR>:/shim:ro -e PYTHONPATH=/shim`) so Python loads it automatically on startup, zeroes only those 12 verified pad rows (`324:336`), and leaves vLLM's original loader check intact if shapes or loaded shards do not match. *(Note: the 2027-01-01 measurement script used a minimal version of this hook without the extra `(336, 10240)` / `output_sizes` / `.weight.{0,1}` guards; the snippet below is hardened for safe reuse.)*
 
 ```python
-# <SHIM_DIR>/sitecustomize.py
+# <SHIM_DIR>/sitecustomize.py (hardened reusable example for Qwen3.8-Flash-Next
+# on vllm-ascend:v0.34.0rc1-a3)
 try:
     from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+except ImportError:
+    DefaultModelLoader = None
 
+if DefaultModelLoader is not None:
     _orig_track = DefaultModelLoader.track_weights_loading
 
     def _patched_track(self, model, loaded_weights, quantized=False):
         if loaded_weights is not None:
             for name, module in model.named_modules():
-                if name.endswith("input_mix_weight_down_block_inject"):
-                    w = getattr(module, "weight", None)
-                    if w is not None and w.ndim == 2 and w.shape[0] > 324:
-                        w.data[324:].zero_()
-                    loaded_weights.add(f"{name}.weight.2")
+                if not name.endswith("input_mix_weight_down_block_inject"):
+                    continue
+                w = getattr(module, "weight", None)
+                output_sizes = tuple(getattr(module, "output_sizes", ()))
+                pad_key = f"{name}.weight.2"
+                if (
+                    w is not None
+                    and w.ndim == 2
+                    and tuple(w.shape) == (336, 10240)
+                    and output_sizes == (320, 4, 12)
+                    and f"{name}.weight.0" in loaded_weights
+                    and f"{name}.weight.1" in loaded_weights
+                    and pad_key not in loaded_weights
+                ):
+                    w.data[324:336].zero_()
+                    loaded_weights.add(pad_key)
         return _orig_track(self, model, loaded_weights, quantized=quantized)
 
     DefaultModelLoader.track_weights_loading = _patched_track
-except Exception:
-    pass
 ```
 
 ```bash
+# Container device mapping note (2027-01-01 run):
+# The 2027-01-01 FULL_DECODE_ONLY benchmark ran inside a Docker container passed
+# host devices `/dev/davinci8`..`/dev/davinci15` (so container-local indices
+# `0,1,2,3,4,5,6,7` mapped to host dies `8..15`). On a bare-metal host without
+# container device isolation, set `ASCEND_RT_VISIBLE_DEVICES=8,9,10,11,12,13,14,15`
+# (or `0,1,2,3,4,5,6,7` on an idle 8-die slice).
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export HCCL_BUFFSIZE=512 TASK_QUEUE_ENABLE=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
