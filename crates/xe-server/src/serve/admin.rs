@@ -7,7 +7,14 @@ pub(super) async fn admin_drain(
     if let Some(response) = authorize_ops_request(&req, &state, false) {
         return response;
     }
-    request_drain(&state);
+    if request_drain(&state) == EngineState::Faulted {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "engine_faulted",
+            "xengine replica has faulted",
+        );
+    }
     (StatusCode::OK, Json(json!({"status": "draining"}))).into_response()
 }
 

@@ -182,6 +182,10 @@ impl AppState {
         self.phase.store(state as u8, Ordering::Release);
     }
 
+    fn transition_to_draining(&self) -> EngineState {
+        transition_phase_to_draining_with(&self.phase, |_| {})
+    }
+
     fn handle(&self) -> Option<ServeLoopHandle> {
         self.handle
             .lock()
@@ -338,17 +342,46 @@ fn publish_launched_handle(state: &AppState, handle: ServeLoopHandle) {
     }
 }
 
-fn request_drain(state: &AppState) {
+/// Atomically transition any non-faulted phase (`Starting` / `Ready` / `Sleeping`) into
+/// `Draining` via a CAS loop while preserving `Faulted` as a terminal state.
+fn transition_phase_to_draining_with<F: FnMut(EngineState)>(
+    phase: &AtomicU8,
+    mut before_cas: F,
+) -> EngineState {
+    let mut cur = phase.load(Ordering::Acquire);
+    loop {
+        let observed = EngineState::from_u8(cur);
+        match observed {
+            EngineState::Faulted => return EngineState::Faulted,
+            EngineState::Draining => return EngineState::Draining,
+            EngineState::Starting | EngineState::Ready | EngineState::Sleeping => {
+                before_cas(observed);
+                match phase.compare_exchange_weak(
+                    cur,
+                    EngineState::Draining as u8,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return EngineState::Draining,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+    }
+}
+
+fn request_drain(state: &AppState) -> EngineState {
     let guard = state
         .handle
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if state.phase() != EngineState::Faulted {
-        state.set_phase(EngineState::Draining);
-    }
-    if let Some(handle) = guard.as_ref() {
+    let resulting = state.transition_to_draining();
+    if resulting != EngineState::Faulted
+        && let Some(handle) = guard.as_ref()
+    {
         handle.drain();
     }
+    resulting
 }
 
 async fn livez() -> StatusCode {
