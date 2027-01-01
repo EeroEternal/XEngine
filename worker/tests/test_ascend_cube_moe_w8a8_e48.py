@@ -25,7 +25,11 @@ from typing import Any
 
 import pytest
 
-from xengine_worker.ascend_config import w8a8_route_chunk_limit
+from xengine_worker.ascend_config import (
+    CUBE_MOE_ROUTE_MAX_PER_EXP,
+    cube_moe_route_ws_int32_elems,
+    w8a8_route_chunk_limit,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CSRC_DIR = REPO_ROOT / "worker" / "xengine_worker" / "kernels_ascend" / "csrc"
@@ -154,6 +158,18 @@ def test_backbone_moe_tail_enforces_w8a8_route_chunk_limit_on_both_paths() -> No
         "[XEngine-AscendMoE-03] backbone_moe_tail.py must apply `w8a8_route_chunk_limit` "
         "on both P2P (`mix_w8a8_moe`) and non-P2P (`cube_moe_route_plan`) Cube W8A8 paths (#166)"
     )
+    init_src = (
+        REPO_ROOT
+        / "worker"
+        / "xengine_worker"
+        / "models"
+        / "_deepseek_v41_ascend"
+        / "init_runner.py"
+    ).read_text(encoding="utf-8")
+    assert "cube_moe_route_ws_int32_elems(" in init_src
+    assert CUBE_MOE_ROUTE_MAX_PER_EXP == 2048
+    assert cube_moe_route_ws_int32_elems(32) == 64 + 64 * 2048
+    assert cube_moe_route_ws_int32_elems(64) == 128 + 128 * 2048
 
 
 def test_bridge_mix_w8a8_legacy_split_and_bounds_guard(
@@ -164,24 +180,48 @@ def test_bridge_mix_w8a8_legacy_split_and_bounds_guard(
     import types
 
     class _FakeTensor:
-        def __init__(self, ptr: int, shape: tuple[int, ...] = (4, 5120)) -> None:
+        def __init__(
+            self,
+            ptr: int,
+            shape: tuple[int, ...] = (4, 5120),
+            *,
+            dtype: Any = "int32",
+            contiguous: bool = True,
+        ) -> None:
             self._ptr = ptr
             self.shape = shape
+            self.dtype = dtype
+            self._contiguous = contiguous
             self.device = "npu:0"
             self.added: list[Any] = []
 
         def data_ptr(self) -> int:
             return self._ptr
 
+        def is_contiguous(self) -> bool:
+            return self._contiguous
+
+        def numel(self) -> int:
+            n = 1
+            for d in self.shape:
+                n *= d
+            return n
+
         def __getitem__(self, s: slice) -> _FakeTensor:
             start = 0 if s.start is None else s.start
-            return _FakeTensor(self._ptr + start * 1000, self.shape)
+            return _FakeTensor(
+                self._ptr + start * 1000,
+                self.shape,
+                dtype=self.dtype,
+                contiguous=self._contiguous,
+            )
 
         def add_(self, other: Any) -> _FakeTensor:
             self.added.append(other)
             return self
 
     calls: list[tuple[int, int, int, int]] = []
+    route_plan_calls: list[tuple[int, int]] = []
 
     def _fake_launch(*args: Any) -> int:
         # args: 25 ptrs, M, H, I, rank, world_size, e_lo, e_loc, top_k, max_slots, limit, stream
@@ -192,11 +232,14 @@ def test_bridge_mix_w8a8_legacy_split_and_bounds_guard(
         calls.append((w13_ptr, out_ptr, e_lo, e_loc))
         return 0
 
-    def _fake_route_plan(*_args: Any) -> int:
+    def _fake_route_plan(*args: Any) -> int:
+        route_plan_calls.append((int(args[10]), int(args[11])))
         return 0
 
     fake_torch: Any = types.ModuleType("torch")
-    fake_torch.empty_like = lambda t: _FakeTensor(999_000, t.shape)
+    fake_torch.int32 = "int32"
+    fake_torch.float32 = "float32"
+    fake_torch.empty_like = lambda t: _FakeTensor(999_000, t.shape, dtype=t.dtype)
     fake_torch.Tensor = _FakeTensor
 
     fake_pkg: Any = types.ModuleType("xengine_worker.kernels_ascend.dsv41_ascend_ops")
@@ -237,10 +280,18 @@ def test_bridge_mix_w8a8_legacy_split_and_bounds_guard(
     )
     bridge._stream_ptr = lambda _dev: 77
 
+    ws_v32 = _FakeTensor(1700, (cube_moe_route_ws_int32_elems(32),), dtype="int32")
+    ws_v64 = _FakeTensor(1700, (cube_moe_route_ws_int32_elems(64),), dtype="int32")
+    ws_bad_dtype = _FakeTensor(1700, (cube_moe_route_ws_int32_elems(64),), dtype="float32")
+    ws_noncontig = _FakeTensor(
+        1700, (cube_moe_route_ws_int32_elems(64),), dtype="int32", contiguous=False
+    )
+
     ptrs = [_FakeTensor(i * 100) for i in range(25)]
+    ptrs[17] = ws_v32
     out_t = ptrs[24]
 
-    # 1. Legacy .so (max_e_loc=32) splits e_loc=48 into two 24-expert passes and adds them.
+    # 1. Legacy .so (max_e_loc=32) accepts legacy ws_v32 and splits e_loc=48 into 24+24 passes.
     bridge.mix_w8a8_max_e_loc = 32
     calls.clear()
     ret = bridge.mix_w8a8_moe(
@@ -261,9 +312,67 @@ def test_bridge_mix_w8a8_legacy_split_and_bounds_guard(
     assert calls[0][0] != calls[1][0]
     assert len(out_t.added) == 1
 
-    # 2. Updated .so (max_e_loc=64) runs e_loc=48 in a single pass.
+    # 2. Updated .so (max_e_loc=64) REJECTS legacy ws_v32 (even for e_loc=24!) with 0 C calls.
     bridge.mix_w8a8_max_e_loc = 64
     calls.clear()
+    route_plan_calls.clear()
+    with pytest.raises(ValueError, match="route_ws too small for library max_e_loc=64"):
+        bridge.mix_w8a8_moe(
+            *ptrs,
+            hidden_size=5120,
+            inter_dim=2304,
+            rank=1,
+            world_size=16,
+            e_lo=0,
+            e_loc=24,
+            top_k=6,
+            max_slots=128,
+        )
+    assert not calls
+
+    with pytest.raises(ValueError, match="route_ws too small for library max_e_loc=64"):
+        bridge.cube_moe_route_plan(
+            *ptrs[:7],
+            ws_v32,
+            hidden_size=5120,
+            e_lo=0,
+            e_loc=24,
+            top_k=6,
+            max_slots=128,
+        )
+    assert not route_plan_calls
+
+    # 3. Non-int32 / non-contiguous route_ws rejected with 0 C calls.
+    ptrs[17] = ws_bad_dtype
+    with pytest.raises(ValueError, match="requires int32 route_ws"):
+        bridge.mix_w8a8_moe(
+            *ptrs,
+            hidden_size=5120,
+            inter_dim=2304,
+            rank=0,
+            world_size=8,
+            e_lo=0,
+            e_loc=48,
+            top_k=6,
+            max_slots=128,
+        )
+    assert not calls
+
+    ptrs[17] = ws_noncontig
+    with pytest.raises(ValueError, match="requires contiguous route_ws"):
+        bridge.cube_moe_route_plan(
+            *ptrs[:7],
+            ws_noncontig,
+            hidden_size=5120,
+            e_lo=0,
+            e_loc=48,
+            top_k=6,
+            max_slots=128,
+        )
+    assert not route_plan_calls
+
+    # 4. Updated .so (max_e_loc=64) with ws_v64 succeeds in single pass for both entrypoints.
+    ptrs[17] = ws_v64
     out_t.added.clear()
     bridge.mix_w8a8_moe(
         *ptrs,
@@ -280,7 +389,18 @@ def test_bridge_mix_w8a8_legacy_split_and_bounds_guard(
     assert calls[0][2:] == (48, 48)
     assert not out_t.added
 
-    # 3. Out-of-range e_loc rejected cleanly on both mix_w8a8_moe and cube_moe_route_plan.
+    bridge.cube_moe_route_plan(
+        *ptrs[:7],
+        ws_v64,
+        hidden_size=5120,
+        e_lo=48,
+        e_loc=48,
+        top_k=6,
+        max_slots=128,
+    )
+    assert route_plan_calls == [(48, 48)]
+
+    # 5. Out-of-range e_loc rejected cleanly (and non-P2P legacy e_loc=48 explains rebuild).
     with pytest.raises(ValueError, match="mix_w8a8_moe requires e_loc <= 64"):
         bridge.mix_w8a8_moe(
             *ptrs,
@@ -295,12 +415,17 @@ def test_bridge_mix_w8a8_legacy_split_and_bounds_guard(
         )
 
     bridge.mix_w8a8_max_e_loc = 32
-    with pytest.raises(ValueError, match="cube_moe_route_plan requires e_loc <= 32"):
+    route_plan_calls.clear()
+    with pytest.raises(
+        ValueError, match="non-P2P route_plan does not implement legacy 24\\+24 split"
+    ):
         bridge.cube_moe_route_plan(
-            *ptrs[:8],
+            *ptrs[:7],
+            ws_v32,
             hidden_size=5120,
             e_lo=0,
             e_loc=48,
             top_k=6,
             max_slots=128,
         )
+    assert not route_plan_calls

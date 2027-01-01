@@ -397,6 +397,23 @@ def select_dspark_draft_bucket(num_seqs: int, draft_buckets: Sequence[int]) -> i
     return 0
 
 
+CUBE_MOE_ROUTE_MAX_PER_EXP: int = 2048
+
+
+def cube_moe_route_ws_int32_elems(max_e_loc: int) -> int:
+    """Minimum contiguous `int32` elements required for the Cube MoE route workspace.
+
+    Layout in `dsv41_mix_kernels.cpp` / `dsv41_ascend_kernels.cpp`:
+      `[0 .. max_e_loc - 1]`                                   exp_cnt
+      `[max_e_loc .. 2*max_e_loc - 1]`                         exp_slot_base
+      `[2*max_e_loc .. 2*max_e_loc + max_e_loc*2048 - 1]`      exp_tok_k
+      `[2*max_e_loc + max_e_loc*2048 .. +max_e_loc*2048 - 1]`  exp_x_sc
+    """
+    if max_e_loc <= 0:
+        raise ValueError(f"max_e_loc must be positive, got {max_e_loc}")
+    return 2 * max_e_loc * (1 + CUBE_MOE_ROUTE_MAX_PER_EXP)
+
+
 def w4a8_route_chunk_limit(
     *, world_size: int, local_experts: int, max_e_loc: int, top_k: int, max_slots: int
 ) -> int:

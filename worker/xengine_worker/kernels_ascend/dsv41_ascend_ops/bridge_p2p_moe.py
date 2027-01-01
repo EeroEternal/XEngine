@@ -19,7 +19,23 @@ from typing import Any
 import torch
 
 
+from xengine_worker.ascend_config import cube_moe_route_ws_int32_elems
 from xengine_worker.kernels_ascend.dsv41_ascend_ops.bridge_mla_mhc import _AscendCOpsBridgeMlaMixin
+
+
+def _validate_cube_moe_route_ws(
+    route_ws: torch.Tensor, *, max_e_loc: int, caller: str
+) -> None:
+    req = cube_moe_route_ws_int32_elems(max_e_loc)
+    if route_ws.dtype != torch.int32:
+        raise ValueError(f"{caller} requires int32 route_ws, got {route_ws.dtype}")
+    if not route_ws.is_contiguous():
+        raise ValueError(f"{caller} requires contiguous route_ws")
+    if int(route_ws.numel()) < req:
+        raise ValueError(
+            f"{caller} route_ws too small for library max_e_loc={max_e_loc}: "
+            f"need >= {req} int32 elements, got {int(route_ws.numel())}"
+        )
 
 
 class _AscendCOpsBridge(_AscendCOpsBridgeMlaMixin):
@@ -237,6 +253,9 @@ class _AscendCOpsBridge(_AscendCOpsBridgeMlaMixin):
         max_slots: int,
         swiglu_limit: float = 10.0,
     ) -> torch.Tensor:
+        _validate_cube_moe_route_ws(
+            route_ws, max_e_loc=self.mix_w4a8_max_e_loc, caller="mix_w4a8_moe"
+        )
         if e_loc == 48 and self.mix_w4a8_max_e_loc < 48:
             tmp = torch.empty_like(moe_out)
             for lo in (0, 24):
@@ -366,6 +385,9 @@ class _AscendCOpsBridge(_AscendCOpsBridgeMlaMixin):
         max_slots: int,
         swiglu_limit: float = 10.0,
     ) -> torch.Tensor:
+        _validate_cube_moe_route_ws(
+            route_ws, max_e_loc=self.mix_w8a8_max_e_loc, caller="mix_w8a8_moe"
+        )
         if e_loc == 48 and self.mix_w8a8_max_e_loc < 48:
             tmp = torch.empty_like(moe_out)
             for lo in (0, 24):
@@ -511,8 +533,13 @@ class _AscendCOpsBridge(_AscendCOpsBridgeMlaMixin):
     ) -> None:
         if e_loc > self.mix_w8a8_max_e_loc:
             raise ValueError(
-                f"cube_moe_route_plan requires e_loc <= {self.mix_w8a8_max_e_loc}, got {e_loc}"
+                f"cube_moe_route_plan requires e_loc <= {self.mix_w8a8_max_e_loc}, got {e_loc} "
+                "(non-P2P route_plan does not implement legacy 24+24 split; rebuild/upgrade "
+                "libxengine_ascend_ops.so)"
             )
+        _validate_cube_moe_route_ws(
+            route_ws, max_e_loc=self.mix_w8a8_max_e_loc, caller="cube_moe_route_plan"
+        )
         self._lib.xengine_launch_cube_moe_route_plan(
             x_ag_packed_i8.data_ptr(),
             slot_eid.data_ptr(),
