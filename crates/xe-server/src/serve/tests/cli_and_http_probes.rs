@@ -1454,6 +1454,12 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
     let metrics = handle.metrics();
     metrics.sequence_slots_capacity.store(4, Ordering::Relaxed);
     metrics.kv_allocatable_tokens.store(176, Ordering::Relaxed);
+    metrics
+        .restore
+        .shared_l2
+        .elapsed_ns
+        .store(1_000_000_042, Ordering::Relaxed);
+    metrics.restore.dram.errors.store(2, Ordering::Relaxed);
     metrics.prefix_cache_queries.store(1024, Ordering::Relaxed);
     metrics.prefix_cache_hits.store(768, Ordering::Relaxed);
     metrics.prefix_cache_evictions.store(16, Ordering::Relaxed);
@@ -1516,6 +1522,9 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
         prom.contains("xengine:prefix_cache_evictions_total 16\n"),
         "{prom}"
     );
+    assert!(prom.contains("xengine:kv_restore_seconds_total{tier=\"shared_l2\"} 1.000000042\n"));
+    assert!(prom.contains("xengine:kv_restore_errors_total{tier=\"dram\"} 2\n"));
+    assert!(prom.contains("xengine:kv_restore_errors_total{tier=\"shared_l2\"} 0\n"));
     assert!(prom.contains("xengine:apc_recurrent_checkpoints_free 213\n"));
     assert!(prom.contains("xengine:kv_allocatable_tokens 176\n"));
     assert!(prom.contains("xengine:sequence_slots_capacity 4\n"));

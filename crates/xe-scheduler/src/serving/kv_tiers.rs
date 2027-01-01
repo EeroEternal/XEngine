@@ -14,6 +14,35 @@ use xe_wire::{
 use super::kv_lifecycle::*;
 use super::*;
 
+#[derive(Debug, Default)]
+pub struct RestoreMetrics {
+    pub dram: RestoreCounters,
+    pub shared_l2: RestoreCounters,
+}
+
+#[derive(Debug, Default)]
+pub struct RestoreCounters {
+    pub calls: AtomicU64,
+    pub errors: AtomicU64,
+    pub requested_blocks: AtomicU64,
+    pub confirmed_blocks: AtomicU64,
+    pub elapsed_ns: AtomicU64,
+}
+
+impl RestoreCounters {
+    fn record(&self, elapsed: Duration, requested: usize, confirmed: Option<usize>) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.calls.fetch_add(1, Relaxed);
+        self.elapsed_ns
+            .fetch_add(elapsed.as_nanos() as u64, Relaxed);
+        self.requested_blocks.fetch_add(requested as u64, Relaxed);
+        match confirmed {
+            Some(count) => self.confirmed_blocks.fetch_add(count as u64, Relaxed),
+            None => self.errors.fetch_add(1, Relaxed),
+        };
+    }
+}
+
 fn account_l2_put<'a>(
     stats: &mut SharedL2Stats,
     queued: &'a [(i32, [u8; 32])],
@@ -131,23 +160,27 @@ impl ServingEngine {
         }
     }
 
+    pub(super) fn shared_l2_manifest_path(tag: &str, step_id: u64) -> std::path::PathBuf {
+        let base_dir = if std::path::Path::new("/dev/shm").is_dir() {
+            std::path::PathBuf::from("/dev/shm")
+        } else {
+            std::env::temp_dir()
+        };
+        base_dir.join(format!(
+            "xengine_l2_{}_{}_{}.json",
+            std::process::id(),
+            tag,
+            step_id & 1
+        ))
+    }
+
     pub(super) fn write_shared_l2_manifest(
         &self,
         tag: &str,
         step_id: u64,
         payload: &str,
     ) -> Result<String> {
-        let base_dir = if std::path::Path::new("/dev/shm").is_dir() {
-            std::path::PathBuf::from("/dev/shm")
-        } else {
-            std::env::temp_dir()
-        };
-        let path = base_dir.join(format!(
-            "xengine_l2_{}_{}_{}.json",
-            std::process::id(),
-            tag,
-            step_id & 1
-        ));
+        let path = Self::shared_l2_manifest_path(tag, step_id);
         std::fs::write(&path, payload.as_bytes()).map_err(EngineError::Io)?;
         let path_str = path.to_string_lossy().into_owned();
         if path_str.len() > MM_MANIFEST_PATH_BYTES {
@@ -398,8 +431,15 @@ impl ServingEngine {
         payload.push_str("]}");
         let manifest_path =
             self.write_shared_l2_manifest("pull", self.step_cursor + 1, &payload)?;
-        let pulled_blocks =
-            self.execute_shared_l2_transfer(KV_TRANSFER_DIR_L2_PULL, &hbm_ids, &manifest_path)?;
+        let start = Instant::now();
+        let transfer =
+            self.execute_shared_l2_transfer(KV_TRANSFER_DIR_L2_PULL, &hbm_ids, &manifest_path);
+        self.restore_metrics.shared_l2.record(
+            start.elapsed(),
+            hbm_ids.len(),
+            transfer.as_ref().ok().copied(),
+        );
+        let pulled_blocks = transfer?;
         hbm_leases.truncate(pulled_blocks);
         if hbm_leases.is_empty() {
             self.shared_l2_stats.pull_misses += 1;
@@ -679,7 +719,13 @@ impl ServingEngine {
                 is_h2d: true,
             })
             .collect();
+        let start = Instant::now();
         let transfer_res = self.execute_kv_transfer(&h2d_ops);
+        self.restore_metrics.dram.record(
+            start.elapsed(),
+            h2d_ops.len(),
+            transfer_res.is_ok().then_some(h2d_ops.len()),
+        );
         if let Some(dram) = self.dram_cache.as_mut() {
             dram.release_dram_slots(&dram_slots);
         }
@@ -890,6 +936,18 @@ pub(super) fn execute_snapshot_kv_transfers_raw(
 mod tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn restore_time_counts_partial_misses_and_errors() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let stats = super::RestoreCounters::default();
+        stats.record(std::time::Duration::from_nanos(100), 4, Some(2));
+        stats.record(std::time::Duration::from_nanos(20), 2, Some(0));
+        stats.record(std::time::Duration::from_nanos(3), 2, None);
+        assert_eq!(stats.elapsed_ns.load(Relaxed), 123);
+        assert_eq!(stats.confirmed_blocks.load(Relaxed), 2);
+        assert_eq!(stats.errors.load(Relaxed), 1);
+    }
 
     #[test]
     fn partial_and_full_ring_receipts_only_account_for_enqueued_pages() {

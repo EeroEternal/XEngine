@@ -437,6 +437,7 @@ pub struct RequestShape {
 /// Lock-free runtime metrics scraped by `GET /metrics`.
 #[derive(Debug, Default)]
 pub struct OnlineMetrics {
+    pub restore: std::sync::Arc<crate::RestoreMetrics>,
     pub waiting: AtomicU64,
     pub running: AtomicU64,
     pub kv_pages_used: AtomicU64,

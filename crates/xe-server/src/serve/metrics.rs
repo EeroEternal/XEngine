@@ -39,6 +39,60 @@ fn append_prefix_cache_counters(out: &mut String, queries: u64, hits: u64, evict
     );
 }
 
+fn append_restore_metrics(out: &mut String, metrics: &OnlineMetrics) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let dram = &metrics.restore.dram;
+    let l2 = &metrics.restore.shared_l2;
+    for (suffix, help, local, shared) in [
+        (
+            "calls",
+            "Prefix restore transfer calls including misses and errors",
+            &dram.calls,
+            &l2.calls,
+        ),
+        (
+            "errors",
+            "Failed prefix restore transfer calls",
+            &dram.errors,
+            &l2.errors,
+        ),
+        (
+            "requested_blocks",
+            "Blocks requested by prefix restore transfer calls",
+            &dram.requested_blocks,
+            &l2.requested_blocks,
+        ),
+        (
+            "confirmed_blocks",
+            "Blocks confirmed by successful prefix restore transfer calls before APC promotion",
+            &dram.confirmed_blocks,
+            &l2.confirmed_blocks,
+        ),
+    ] {
+        let name = format!("xengine:kv_restore_{suffix}_total");
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} counter\n{name}{{tier=\"dram\"}} {}\n{name}{{tier=\"shared_l2\"}} {}",
+            local.load(Relaxed),
+            shared.load(Relaxed)
+        );
+    }
+    let name = "xengine:kv_restore_seconds_total";
+    let _ = writeln!(
+        out,
+        "# HELP {name} Scheduler wall time inside prefix restore transfer calls including misses and errors\n# TYPE {name} counter"
+    );
+    for (tier, counters) in [("dram", dram), ("shared_l2", l2)] {
+        let elapsed = counters.elapsed_ns.load(Relaxed);
+        let _ = writeln!(
+            out,
+            "{name}{{tier=\"{tier}\"}} {}.{:09}",
+            elapsed / 1_000_000_000,
+            elapsed % 1_000_000_000
+        );
+    }
+}
+
 fn append_capacity_metrics(out: &mut String, metrics: &OnlineMetrics) {
     if metrics.sequence_slots_capacity.load(Ordering::Relaxed) == 0 {
         return;
@@ -281,6 +335,7 @@ pub(super) fn render_metrics(state: &AppState) -> String {
         metrics.preemptions.load(Ordering::Relaxed)
     );
     append_capacity_metrics(&mut out, &metrics);
+    append_restore_metrics(&mut out, &metrics);
     let ledger_states = [
         ("free", metrics.kv_ledger_free.load(Ordering::Relaxed)),
         ("private", metrics.kv_ledger_private.load(Ordering::Relaxed)),
