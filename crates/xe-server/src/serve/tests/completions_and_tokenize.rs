@@ -575,6 +575,7 @@ async fn admin_reset_prefix_cache_reports_false_while_active_and_true_when_idle(
         .submit(SubmitRequest {
             prompt_tokens: vec![4],
             cache_key_tokens: None,
+            cache_scope: xe_kv::CacheScope::default(),
             multimodal: None,
             max_new_tokens: 3,
             sampling: SamplingParams::default(),

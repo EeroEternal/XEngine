@@ -6,7 +6,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use xe_kv::{BlockPool, PrefixTree, XeLedger};
+use xe_kv::{BlockPool, CacheScope, PrefixTree, XeLedger};
 use xe_wire::{
     KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_H2D, KV_TRANSFER_DIR_SLOT_D2H, KV_TRANSFER_DIR_SLOT_H2D,
     KV_TRANSFER_STATUS_OK, SeqStepOutput,
@@ -158,7 +158,12 @@ pub(super) fn peek_request_admission(
     )
 }
 
-pub(super) fn peek_request_admission_with_snapshot(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "evolith#60 AN-5a: bundle context handle"
+)]
+pub(super) fn peek_request_admission_with_snapshot_scoped(
+    cache_scope: CacheScope,
     prompt_tokens: &[i32],
     target_output_len: usize,
     page_block_tokens: usize,
@@ -177,7 +182,7 @@ pub(super) fn peek_request_admission_with_snapshot(
         let node_tokens = tree.block_tokens() as usize;
         let max_reusable_nodes = prompt_tokens.len().saturating_sub(1) / node_tokens;
         let (matched_nodes, unpinned_matched_nodes) =
-            tree.peek_prefix_bounded(prompt_tokens, max_reusable_nodes);
+            tree.peek_prefix_bounded_scoped(cache_scope, prompt_tokens, max_reusable_nodes);
         let pages_per_node = tree.pages_per_node();
         let matched_pages = matched_nodes * pages_per_node;
         let newly_pinned_pages = unpinned_matched_nodes * pages_per_node;
@@ -195,7 +200,28 @@ pub(super) fn peek_request_admission_with_snapshot(
     }
 }
 
+#[cfg(test)]
 pub(super) fn peek_request_admission_with_mode(
+    prompt_tokens: &[i32],
+    target_output_len: usize,
+    page_block_tokens: usize,
+    kv_pool: &BlockPool,
+    prefix_tree: Option<&PrefixTree>,
+    optimistic_kv_admission: bool,
+) -> (usize, usize, usize, usize) {
+    peek_request_admission_with_mode_scoped(
+        CacheScope::default(),
+        prompt_tokens,
+        target_output_len,
+        page_block_tokens,
+        kv_pool,
+        prefix_tree,
+        optimistic_kv_admission,
+    )
+}
+
+pub(super) fn peek_request_admission_with_mode_scoped(
+    cache_scope: CacheScope,
     prompt_tokens: &[i32],
     target_output_len: usize,
     page_block_tokens: usize,
@@ -205,7 +231,8 @@ pub(super) fn peek_request_admission_with_mode(
 ) -> (usize, usize, usize, usize) {
     let free_kv_pages = kv_pool.available();
     let evictable_kv_pages = prefix_tree.map_or(0, PrefixTree::evictable_kv_pages);
-    peek_request_admission_with_snapshot(
+    peek_request_admission_with_snapshot_scoped(
+        cache_scope,
         prompt_tokens,
         target_output_len,
         page_block_tokens,
@@ -245,7 +272,11 @@ pub(super) fn admit_request_into_sequence(
         *queries_tokens += req.prompt_tokens.len() as u64;
         let node_tokens = tree.block_tokens() as usize;
         let max_reusable_nodes = req.prompt_tokens.len().saturating_sub(1) / node_tokens;
-        let lease = tree.match_prefix_bounded(req.apc_key_tokens(), max_reusable_nodes);
+        let lease = tree.match_prefix_bounded_scoped(
+            req.cache_scope,
+            req.apc_key_tokens(),
+            max_reusable_nodes,
+        );
         cached_tokens = lease.matched_tokens() as usize;
         *hits_tokens += cached_tokens as u64;
         if cached_tokens > 0 {
@@ -294,6 +325,7 @@ pub(super) fn admit_request_into_sequence(
         page_ids,
         prompt_tokens: req.prompt_tokens,
         cache_key_tokens: req.cache_key_tokens,
+        cache_scope: req.cache_scope,
         multimodal: req.multimodal,
         prefilled_tokens: cached_tokens,
         computed_prompt_tokens: cached_tokens,
@@ -473,6 +505,7 @@ pub(super) fn preempt_active_sequence_for_recompute(
         request_id: victim.request_id,
         prompt_tokens: resumed_prompt,
         cache_key_tokens: resumed_cache_keys,
+        cache_scope: victim.cache_scope,
         multimodal: victim.multimodal.take(),
         target_output_len: remaining_target,
         sampling: victim.sampling,
@@ -648,6 +681,7 @@ pub(super) struct RetractedSequenceSnapshot {
     pub(super) admission_id: i64,
     pub(super) prompt_tokens: Vec<i32>,
     pub(super) cache_key_tokens: Option<Vec<i32>>,
+    pub(super) cache_scope: CacheScope,
     pub(super) multimodal: Option<crate::multimodal::MultimodalRequestPayload>,
     pub(super) generated_tokens: Vec<i32>,
     pub(super) generated_top2: Vec<super::StepTop2Logits>,
@@ -753,6 +787,7 @@ where
         admission_id,
         prompt_tokens: std::mem::take(&mut victim.prompt_tokens),
         cache_key_tokens: victim.cache_key_tokens.take(),
+        cache_scope: victim.cache_scope,
         multimodal: victim.multimodal.take(),
         generated_tokens: std::mem::take(&mut victim.generated_tokens),
         generated_top2: std::mem::take(&mut victim.generated_top2),
@@ -791,6 +826,7 @@ pub(super) fn fallback_retracted_snapshot_to_recompute(
         request_id: snapshot.request_id,
         prompt_tokens: resumed_prompt,
         cache_key_tokens: resumed_cache_keys,
+        cache_scope: snapshot.cache_scope,
         multimodal: snapshot.multimodal.take(),
         target_output_len: remaining_target,
         sampling: snapshot.sampling,
@@ -881,6 +917,7 @@ where
         page_ids,
         prompt_tokens: snapshot.prompt_tokens,
         cache_key_tokens: snapshot.cache_key_tokens,
+        cache_scope: snapshot.cache_scope,
         multimodal: snapshot.multimodal,
         prefilled_tokens: prompt_len,
         computed_prompt_tokens: prompt_len,
@@ -989,7 +1026,8 @@ pub(super) fn estimate_prefill_backlog_tokens(
         }
     }
     for req in waiting_permitted {
-        let (_, cached_tokens, _, _) = peek_request_admission_with_mode(
+        let (_, cached_tokens, _, _) = peek_request_admission_with_mode_scoped(
+            req.cache_scope,
             req.apc_key_tokens(),
             req.target_output_len,
             page_block_tokens,
@@ -1080,7 +1118,8 @@ pub(super) fn select_next_waiting_candidate(
     if !policy.srpt_enabled {
         let front = waiting_permitted.front()?;
         let (demand_pages, cached_tokens, extra_demand, reclaimable_after_pin) =
-            peek_request_admission_with_mode(
+            peek_request_admission_with_mode_scoped(
+                front.cache_scope,
                 front.apc_key_tokens(),
                 front.target_output_len,
                 page_block_tokens,
@@ -1111,7 +1150,8 @@ pub(super) fn select_next_waiting_candidate(
             .min_by_key(|&(idx, req)| (req.submit_time, req.request_id, idx));
         if let Some((idx, req)) = oldest_starved {
             let (demand_pages, cached_tokens, extra_demand, reclaimable_after_pin) =
-                peek_request_admission_with_mode(
+                peek_request_admission_with_mode_scoped(
+                    req.cache_scope,
                     req.apc_key_tokens(),
                     req.target_output_len,
                     page_block_tokens,
@@ -1140,7 +1180,8 @@ pub(super) fn select_next_waiting_candidate(
     let mut best: Option<((usize, Instant, usize), WaitingSelection)> = None;
     for (idx, req) in waiting_permitted.iter().enumerate() {
         let (demand_pages, cached_tokens, extra_demand, reclaimable_after_pin) =
-            peek_request_admission_with_snapshot(
+            peek_request_admission_with_snapshot_scoped(
+                req.cache_scope,
                 req.apc_key_tokens(),
                 req.target_output_len,
                 page_block_tokens,

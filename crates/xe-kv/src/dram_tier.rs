@@ -9,7 +9,8 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use crate::retention::{SharedKvRetentionTable, hash_key_u64, now_unix_ms};
 use crate::{
-    DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS, KvCacheEvent, KvCacheEventSink, KvError, KvMedium, kv_hash,
+    CacheScope, DEFAULT_SOFT_PIN_MAX_DEPTH_TOKENS, KvCacheEvent, KvCacheEventSink, KvError,
+    KvMedium, kv_hash,
 };
 
 /// Default fraction of total HBM KV pages reserved as the DRAM → HBM Loading Area.
@@ -134,6 +135,9 @@ pub struct SharedL2Config {
     pub probe_on_miss: bool,
     /// Trailing `block_tokens` pages replayed after remote SWA-skipped L2 pulls (`1` for SWA models).
     pub swa_skip_replay_blocks: usize,
+    /// Fail closed in multi-tenant mode: require non-zero per-block namespace IDs and disallow
+    /// fallback to default namespace `0`.
+    pub multi_tenant: bool,
 }
 
 impl Default for SharedL2Config {
@@ -151,6 +155,7 @@ impl Default for SharedL2Config {
             min_pull_tokens: DEFAULT_SHARED_L2_MIN_PULL_TOKENS,
             probe_on_miss: true,
             swa_skip_replay_blocks: 0,
+            multi_tenant: false,
         }
     }
 }
@@ -215,12 +220,22 @@ pub struct SharedL2Stats {
 
 /// Compute chained 256-bit `sha256_cbor` hashes for every complete `block_tokens` chunk in `tokens`.
 pub fn chained_block_hashes(seed: &str, tokens: &[i32], block_tokens: usize) -> Vec<[u8; 32]> {
+    chained_block_hashes_scoped(seed, CacheScope::default(), tokens, block_tokens)
+}
+
+/// Compute domain-separated chained 256-bit block hashes for `scope`.
+pub fn chained_block_hashes_scoped(
+    seed: &str,
+    scope: CacheScope,
+    tokens: &[i32],
+    block_tokens: usize,
+) -> Vec<[u8; 32]> {
     if block_tokens == 0 || tokens.len() < block_tokens {
         return Vec::new();
     }
     let full_blocks = tokens.len() / block_tokens;
     let mut out = Vec::with_capacity(full_blocks);
-    let mut parent = kv_hash::none_hash_for_seed(seed);
+    let mut parent = scope.root_hash(seed);
     for chunk in tokens[..full_blocks * block_tokens].chunks_exact(block_tokens) {
         parent = kv_hash::block_hash(&parent, chunk);
         out.push(parent);
@@ -272,7 +287,7 @@ pub struct DramPrefixCache {
     loading_area_pages: usize,
     soft_pin_max_depth_tokens: usize,
     swa_skip_replay_blocks: usize,
-    root_hash: [u8; 32],
+    hash_seed: String,
     entries: HashMap<[u8; 32], DramEntry>,
     unpinned_lru: BTreeSet<(u64, [u8; 32])>,
     pinned_lru: BTreeSet<(u64, [u8; 32])>,
@@ -327,7 +342,7 @@ impl DramPrefixCache {
             loading_area_pages,
             soft_pin_max_depth_tokens: config.soft_pin_max_depth_tokens,
             swa_skip_replay_blocks: config.swa_skip_replay_blocks,
-            root_hash: kv_hash::none_hash_for_seed(hash_seed),
+            hash_seed: hash_seed.to_owned(),
             entries: HashMap::with_capacity(validated.num_dram_blocks),
             unpinned_lru: BTreeSet::new(),
             pinned_lru: BTreeSet::new(),
@@ -465,8 +480,8 @@ impl DramPrefixCache {
         self.access_clock
     }
 
-    fn chain_hash_prefix(&self, tokens: &[i32]) -> [u8; 32] {
-        let mut h = self.root_hash;
+    fn chain_hash_prefix_scoped(&self, scope: CacheScope, tokens: &[i32]) -> [u8; 32] {
+        let mut h = scope.root_hash(&self.hash_seed);
         for chunk in tokens.chunks_exact(self.block_tokens) {
             h = kv_hash::block_hash(&h, chunk);
         }
@@ -525,11 +540,25 @@ impl DramPrefixCache {
         prompt_tokens: &[i32],
         hbm_matched_tokens: usize,
     ) -> usize {
+        self.peek_continuation_blocks_scoped(
+            CacheScope::default(),
+            prompt_tokens,
+            hbm_matched_tokens,
+        )
+    }
+
+    /// Scoped variant of [`Self::peek_continuation_blocks`].
+    pub fn peek_continuation_blocks_scoped(
+        &self,
+        scope: CacheScope,
+        prompt_tokens: &[i32],
+        hbm_matched_tokens: usize,
+    ) -> usize {
         if prompt_tokens.len() <= hbm_matched_tokens + 1 {
             return 0;
         }
         let max_prefix_len = prompt_tokens.len() - 1;
-        let mut h = self.chain_hash_prefix(&prompt_tokens[..hbm_matched_tokens]);
+        let mut h = self.chain_hash_prefix_scoped(scope, &prompt_tokens[..hbm_matched_tokens]);
         let mut blocks = 0usize;
         let mut start = hbm_matched_tokens;
         while start + self.block_tokens <= max_prefix_len {
@@ -624,8 +653,18 @@ impl DramPrefixCache {
 
     /// Demote an HBM victim block into Exclusive Host DRAM by token path (computes chained hash).
     pub fn admit_victim(&mut self, token_path: Vec<i32>, hbm_page_id: i32) -> Option<KvTransferOp> {
+        self.admit_victim_scoped(CacheScope::default(), token_path, hbm_page_id)
+    }
+
+    /// Scoped variant of [`Self::admit_victim`].
+    pub fn admit_victim_scoped(
+        &mut self,
+        scope: CacheScope,
+        token_path: Vec<i32>,
+        hbm_page_id: i32,
+    ) -> Option<KvTransferOp> {
         let depth_tokens = token_path.len();
-        let hash = self.chain_hash_prefix(&token_path);
+        let hash = self.chain_hash_prefix_scoped(scope, &token_path);
         self.admit_victim_meta(hash, depth_tokens, false, hbm_page_id)
     }
 
@@ -646,7 +685,7 @@ impl DramPrefixCache {
 
     /// Roll back a DRAM admission by token path if the worker's D2H `KvTransfer` fails.
     pub fn rollback_failed_offload(&mut self, token_path: &[i32]) {
-        let hash = self.chain_hash_prefix(token_path);
+        let hash = self.chain_hash_prefix_scoped(CacheScope::default(), token_path);
         self.rollback_failed_offload_hash(hash);
     }
 
@@ -661,11 +700,27 @@ impl DramPrefixCache {
         hbm_matched_tokens: usize,
         max_blocks: usize,
     ) -> Vec<([u8; 32], i32)> {
+        self.take_continuation_for_reload_scoped(
+            CacheScope::default(),
+            prompt_tokens,
+            hbm_matched_tokens,
+            max_blocks,
+        )
+    }
+
+    /// Scoped variant of [`Self::take_continuation_for_reload`].
+    pub fn take_continuation_for_reload_scoped(
+        &mut self,
+        scope: CacheScope,
+        prompt_tokens: &[i32],
+        hbm_matched_tokens: usize,
+        max_blocks: usize,
+    ) -> Vec<([u8; 32], i32)> {
         if max_blocks == 0 || prompt_tokens.len() <= hbm_matched_tokens + 1 {
             return Vec::new();
         }
         let max_prefix_len = prompt_tokens.len() - 1;
-        let mut h = self.chain_hash_prefix(&prompt_tokens[..hbm_matched_tokens]);
+        let mut h = self.chain_hash_prefix_scoped(scope, &prompt_tokens[..hbm_matched_tokens]);
         let mut taken = Vec::new();
         let mut removed_ext_hashes = Vec::new();
         let mut start = hbm_matched_tokens;
@@ -1031,5 +1086,82 @@ mod tests {
                 .admit_victim_meta([9u8; 32], 16, false, 0)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn scoped_prefix_tree_and_dram_isolate_identical_prompts_across_tenants() {
+        use crate::{BlockPool, CacheGroupKind, PrefixTree};
+
+        let scope_a =
+            CacheScope::for_tenant("tenant-a", "model-1", "", "bf16:p4", "tp1").expect("scope a");
+        let scope_b =
+            CacheScope::for_tenant("tenant-b", "model-1", "", "bf16:p4", "tp1").expect("scope b");
+        let pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
+        let tree = PrefixTree::with_pages_per_node_and_seed(4, 1, "42").expect("tree");
+        let mut dram = DramPrefixCache::with_seed(
+            4,
+            16,
+            DramTierConfig::enabled(8, 0.25)
+                .expect("cfg")
+                .with_soft_pin_max_depth_tokens(0),
+            "42",
+        )
+        .expect("dram");
+
+        let prompt: Vec<i32> = (1..=13).collect();
+        let base_a = tree.match_prefix_bounded_scoped(scope_a, &prompt, 3);
+        let pages_a = pool.allocate(3).expect("a").split_individual();
+        let lease_a = tree
+            .extend_prefix(base_a, &prompt[..12], pages_a)
+            .expect("extend a");
+        assert_eq!(lease_a.matched_nodes(), 3);
+
+        // Tenant B and default scope must miss completely on the identical token sequence.
+        assert_eq!(tree.peek_prefix_bounded_scoped(scope_b, &prompt, 3), (0, 0));
+        assert_eq!(tree.peek_prefix_bounded(&prompt, 3), (0, 0));
+        assert_eq!(tree.peek_prefix_bounded_scoped(scope_a, &prompt, 3), (3, 0));
+
+        // Tenant B inserts its own pages under the identical prompt without aliasing Tenant A.
+        let base_b = tree.match_prefix_bounded_scoped(scope_b, &prompt, 3);
+        let pages_b = pool.allocate(3).expect("b").split_individual();
+        let lease_b = tree
+            .extend_prefix(base_b, &prompt[..12], pages_b)
+            .expect("extend b");
+        assert_ne!(lease_a.block_ids(), lease_b.block_ids());
+        assert_eq!(tree.cached_blocks(), 6);
+
+        // Unpin and evict Tenant A's leaf block into DRAM via its scoped `block_hash`.
+        drop(lease_a);
+        let victims = tree.evict_lru_victims(3);
+        assert_eq!(victims.len(), 3);
+        for v in &victims {
+            assert!(
+                dram.admit_victim_meta(
+                    v.block_hash,
+                    v.depth_tokens,
+                    v.soft_pinned,
+                    v.lease.ids()[0]
+                )
+                .is_some()
+            );
+        }
+        drop(victims);
+
+        // Tenant A sees all 3 evicted blocks in DRAM; Tenant B and default scope see 0.
+        assert_eq!(dram.peek_continuation_blocks_scoped(scope_a, &prompt, 0), 3);
+        assert_eq!(dram.peek_continuation_blocks_scoped(scope_b, &prompt, 0), 0);
+        assert_eq!(dram.peek_continuation_blocks(&prompt, 0), 0);
+
+        // Reloading Tenant A's DRAM blocks returns 3 slots and empties DRAM.
+        let taken = dram.take_continuation_for_reload_scoped(scope_a, &prompt, 0, 3);
+        assert_eq!(taken.len(), 3);
+        let expected = chained_block_hashes_scoped("42", scope_a, &prompt, 4);
+        assert_eq!(taken.iter().map(|(h, _)| *h).collect::<Vec<_>>(), expected);
+
+        // Evict Tenant B too and verify empty scope roots are pruned cleanly.
+        drop(lease_b);
+        assert_eq!(tree.evict_lru(3), 3);
+        assert_eq!(tree.cached_blocks(), 0);
+        assert_eq!(pool.available(), 16);
     }
 }

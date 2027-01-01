@@ -74,6 +74,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
         page_block_tokens: script.page_block_tokens.max(1),
         max_pages_per_seq: script.max_pages_per_seq.max(1),
         kv_capacity: script.kv_capacity.max(1),
+        multi_tenant_isolation: false,
     };
     let mock_pending = Arc::clone(&pending);
     let mock_state = Arc::clone(&state);
@@ -112,6 +113,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                 loop {
                     match rx.try_recv() {
                         Ok(LoopCommand::Submit(request, reply)) => {
+                            let request = *request;
                             let cur_state =
                                 EngineState::from_u8(mock_state.load(Ordering::Acquire));
                             let sleep_pending =

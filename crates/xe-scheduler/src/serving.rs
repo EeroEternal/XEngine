@@ -90,6 +90,7 @@ pub struct ServingEngine {
     prefix_tree: Option<PrefixTree>,
     dram_cache: Option<DramPrefixCache>,
     shared_l2: Option<SharedL2Config>,
+    multi_tenant_isolation: bool,
     restore_metrics: std::sync::Arc<RestoreMetrics>,
     shared_l2_stats: SharedL2Stats,
     shared_l2_hash_seed: String,
@@ -97,6 +98,7 @@ pub struct ServingEngine {
     shared_l2_published_order: VecDeque<[u8; 32]>,
     shared_l2_probed_reqs: HashSet<usize>,
     shared_l2_pull_hints: HashMap<usize, usize>,
+    shared_l2_manifest_id: u64,
     prefix_event_sink: Option<xe_kv::KvCacheEventSink>,
     retention_table: Option<xe_kv::SharedKvRetentionTable>,
     recurrent_pool: Option<BlockPool>,
@@ -244,6 +246,7 @@ impl ServingEngine {
             prefix_tree: None,
             dram_cache: None,
             shared_l2: None,
+            multi_tenant_isolation: false,
             restore_metrics: Default::default(),
             shared_l2_stats: SharedL2Stats::default(),
             shared_l2_hash_seed: xe_kv::kv_hash::env_kv_hash_seed(),
@@ -251,6 +254,7 @@ impl ServingEngine {
             shared_l2_published_order: VecDeque::new(),
             shared_l2_probed_reqs: HashSet::new(),
             shared_l2_pull_hints: HashMap::new(),
+            shared_l2_manifest_id: kv_tiers::next_shared_l2_manifest_id(),
             prefix_event_sink: None,
             retention_table: None,
             recurrent_pool: None,
@@ -335,6 +339,7 @@ impl ServingEngine {
             prefix_tree: None,
             dram_cache: None,
             shared_l2: None,
+            multi_tenant_isolation: false,
             restore_metrics: Default::default(),
             shared_l2_stats: SharedL2Stats::default(),
             shared_l2_hash_seed: String::new(),
@@ -342,6 +347,7 @@ impl ServingEngine {
             shared_l2_published_order: VecDeque::new(),
             shared_l2_probed_reqs: HashSet::new(),
             shared_l2_pull_hints: HashMap::new(),
+            shared_l2_manifest_id: kv_tiers::next_shared_l2_manifest_id(),
             prefix_event_sink: None,
             retention_table: None,
             recurrent_pool: None,
@@ -416,6 +422,7 @@ impl ServingEngine {
             prefix_tree: None,
             dram_cache: None,
             shared_l2: None,
+            multi_tenant_isolation: false,
             restore_metrics: Default::default(),
             shared_l2_stats: SharedL2Stats::default(),
             shared_l2_hash_seed: String::new(),
@@ -423,6 +430,7 @@ impl ServingEngine {
             shared_l2_published_order: VecDeque::new(),
             shared_l2_probed_reqs: HashSet::new(),
             shared_l2_pull_hints: HashMap::new(),
+            shared_l2_manifest_id: kv_tiers::next_shared_l2_manifest_id(),
             prefix_event_sink: None,
             retention_table: None,
             recurrent_pool: None,
@@ -665,6 +673,17 @@ impl ServingEngine {
             let _drained = self.ledger.finish_slot(token).map_err(ledger_err)?;
         }
         Ok(())
+    }
+
+    /// Enable fail-closed multi-tenant KV cache isolation (rejecting default scope `0`).
+    pub fn set_multi_tenant_isolation(&mut self, enabled: bool) {
+        self.multi_tenant_isolation = enabled;
+    }
+
+    /// Whether fail-closed multi-tenant KV cache isolation is enabled.
+    #[inline]
+    pub fn multi_tenant_isolation(&self) -> bool {
+        self.multi_tenant_isolation
     }
 
     /// Evict all unreferenced APC prefix-cache pages and release their ledger shared refs.

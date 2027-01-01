@@ -30,6 +30,7 @@ pub mod kv_hash;
 pub mod ledger;
 mod prefix_cache;
 pub mod retention;
+mod scope;
 
 use std::sync::{Arc, Mutex};
 
@@ -37,7 +38,7 @@ pub use dram_tier::{
     DEFAULT_LOADING_AREA_RATIO, DEFAULT_SHARED_L2_LOCAL_BUFFER_MB,
     DEFAULT_SHARED_L2_MIN_PULL_TOKENS, DEFAULT_SHARED_L2_SEGMENT_MB, DramPrefixCache,
     DramTierConfig, DramTierStats, KvTransferOp, SharedL2Config, SharedL2Stats,
-    chained_block_hashes, shared_l2_key_hex,
+    chained_block_hashes, chained_block_hashes_scoped, shared_l2_key_hex,
 };
 pub use hybrid_alias::{
     GDN_FINE_GRAINED_TOKENS, HybridBlockAliasEntry, HybridBlockAliasTable, SubPageAllocator,
@@ -57,6 +58,7 @@ pub use retention::{
     KvRetentionTable, ReturnGapEstimator, SharedKvRetentionTable, hash_key_u64, now_unix_ms,
     parse_external_hash_hex,
 };
+pub use scope::CacheScope;
 
 /// Physical cache groups managed by `xe-kv`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

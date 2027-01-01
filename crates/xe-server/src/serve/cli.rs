@@ -1348,6 +1348,7 @@ impl ServeArgs {
                 "0" | "false" | "no" | "off"
             ),
             swa_skip_replay_blocks: usize::from(is_dsv41),
+            multi_tenant: false,
         };
         shared_l2.validate().map_err(|err| err.to_string())?;
         if shared_l2.is_xcache()

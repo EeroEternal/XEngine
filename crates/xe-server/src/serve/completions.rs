@@ -1085,6 +1085,7 @@ async fn completions_authorized(
             SubmitRequest {
                 prompt_tokens: item.token_ids,
                 cache_key_tokens: None,
+                cache_scope: xe_kv::CacheScope::default(),
                 multimodal: None,
                 max_new_tokens,
                 sampling,
@@ -1166,6 +1167,7 @@ async fn completions_authorized(
             SubmitRequest {
                 prompt_tokens: item.token_ids,
                 cache_key_tokens: None,
+                cache_scope: xe_kv::CacheScope::default(),
                 multimodal: None,
                 max_new_tokens,
                 sampling,

@@ -1017,6 +1017,7 @@ async fn async_submit_disconnect_before_admission_auto_cancels_request() {
     let req1 = xe_scheduler::SubmitRequest {
         prompt_tokens: vec![10, 11],
         cache_key_tokens: None,
+        cache_scope: xe_kv::CacheScope::default(),
         multimodal: None,
         max_new_tokens: 2,
         sampling: xe_scheduler::SamplingParams::default(),
@@ -1052,6 +1053,7 @@ async fn async_submit_disconnect_before_admission_auto_cancels_request() {
     let req2 = xe_scheduler::SubmitRequest {
         prompt_tokens: vec![20, 21],
         cache_key_tokens: None,
+        cache_scope: xe_kv::CacheScope::default(),
         multimodal: None,
         max_new_tokens: 4,
         sampling: xe_scheduler::SamplingParams::default(),

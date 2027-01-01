@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 
 use xe_kv::{
     BlockLease, BlockPool, CacheGroupKind, LedgerCounts, PrefixLease, PrefixTree, XeLedger,
-    chained_block_hashes,
+    chained_block_hashes_scoped,
 };
 use xe_wire::KV_TRANSFER_DIR_D2H;
 
@@ -135,8 +135,8 @@ pub(super) fn promote_completed_prefixes_in_batch_with_l2(
     shadow_page_table: &mut [i32],
     dirty_pt_slots: &mut DirtyPtSlots,
     shared_l2_seed: Option<&str>,
-) -> Result<Vec<(i32, [u8; 32])>> {
-    let mut newly_promoted_blocks: Vec<(i32, [u8; 32])> = Vec::new();
+) -> Result<Vec<(i32, [u8; 32], u64)>> {
+    let mut newly_promoted_blocks: Vec<(i32, [u8; 32], u64)> = Vec::new();
     for seq in active.iter_mut() {
         if seq.computed_prompt_tokens >= seq.prefilled_tokens {
             continue;
@@ -215,7 +215,7 @@ pub(super) fn promote_completed_prefixes_in_batch_with_l2(
         let existing_lease = seq
             .prefix_lease
             .take()
-            .unwrap_or_else(|| tree.match_prefix_bounded(&[], 0));
+            .unwrap_or_else(|| tree.match_prefix_bounded_scoped(seq.cache_scope, &[], 0));
         let new_aux = if has_recurrent_pool {
             Some(aux_leases)
         } else {
@@ -260,13 +260,18 @@ pub(super) fn promote_completed_prefixes_in_batch_with_l2(
         if let Some(seed) = shared_l2_seed
             && pages_per_node == 1
         {
-            let hashes =
-                chained_block_hashes(seed, &seq.apc_key_tokens()[..target_tokens], node_tokens);
+            let hashes = chained_block_hashes_scoped(
+                seed,
+                seq.cache_scope,
+                &seq.apc_key_tokens()[..target_tokens],
+                node_tokens,
+            );
+            let ns_id = seq.cache_scope.namespace_id();
             for node_idx in already_promoted_nodes..already_promoted_nodes + promotable_nodes {
                 if let (Some(&pid), Some(&h)) =
                     (canonical_pages.get(node_idx), hashes.get(node_idx))
                 {
-                    newly_promoted_blocks.push((pid, h));
+                    newly_promoted_blocks.push((pid, h, ns_id));
                 }
             }
         }

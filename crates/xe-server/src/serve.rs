@@ -465,6 +465,7 @@ async fn health_generate(State(state): State<Arc<AppState>>) -> Response {
         SubmitRequest {
             prompt_tokens: vec![probe_token],
             cache_key_tokens: None,
+            cache_scope: xe_kv::CacheScope::default(),
             multimodal: None,
             max_new_tokens: 1,
             sampling: SamplingParams::default(),
