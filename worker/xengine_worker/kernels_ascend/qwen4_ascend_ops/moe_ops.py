@@ -23,6 +23,7 @@ import torch
 from xengine_worker.kernels_ascend.dsv41_ascend_ops import (
     cast_weight_nz,
     get_ascend_ops_extension,
+    last_ascendc_error,
 )
 
 
@@ -138,8 +139,10 @@ def get_qwen4_ascend_ops(
             return _QWEN4_OPS_BRIDGE
     ext = get_ascend_ops_extension(force_rebuild=force_rebuild, aot_ops_lib=aot_ops_lib)
     if ext is None:
+        detail = last_ascendc_error()
+        suffix = f": {detail}" if detail else ""
         raise RuntimeError(
-            "Failed to build/load libxengine_ascend_ops.so for Qwen4AscendStepRunner"
+            f"Failed to build/load libxengine_ascend_ops.so for Qwen4AscendStepRunner{suffix}"
         )
     if not aot_ops_lib and not hasattr(ext._lib, "xengine_launch_qwen4_gdn_conv1d_prefill"):
         ext = get_ascend_ops_extension(force_rebuild=True)

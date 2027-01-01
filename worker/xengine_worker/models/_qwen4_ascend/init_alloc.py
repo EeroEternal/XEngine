@@ -248,10 +248,15 @@ class _Qwen4InitAllocMixin:
 
         # Build/resolve AOT Ascend C extension on rank 0 before distributed init barrier
         if self.rank == 0:
-            _ = get_ascend_ops_extension(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
+            _ = get_ascend_ops_extension(
+                aot_ops_lib=self.ascend_cfg.aot_ops_lib,
+                allow_build=self.ascend_cfg.enable_ascendc_ops,
+            )
             _ = get_qwen4_ascend_ops(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
             self._op_dispatch = get_ascend_op_dispatch(
-                refresh=True, aot_ops_lib=self.ascend_cfg.aot_ops_lib
+                refresh=True,
+                aot_ops_lib=self.ascend_cfg.aot_ops_lib,
+                allow_build=self.ascend_cfg.enable_ascendc_ops,
             )
             from xengine_worker.kernels_ascend.aclrt_runtime import probe_ascend_capabilities
 
@@ -273,7 +278,9 @@ class _Qwen4InitAllocMixin:
             dist.barrier()
         self.ops = get_qwen4_ascend_ops(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
         self._op_dispatch = get_ascend_op_dispatch(
-            refresh=True, aot_ops_lib=self.ascend_cfg.aot_ops_lib
+            refresh=True,
+            aot_ops_lib=self.ascend_cfg.aot_ops_lib,
+            allow_build=self.ascend_cfg.enable_ascendc_ops,
         )
         self.has_chunk_gdn = self._op_dispatch.chunk_gdn and self._chunk_gdn_allowed
         self.use_wy_gdn_prefill = bool(
