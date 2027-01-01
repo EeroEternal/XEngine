@@ -64,7 +64,7 @@ mod metrics;
 mod tokenize;
 mod version;
 
-use self::auth::{authorize_bearer, authorize_ops_request};
+use self::auth::*;
 use self::cli::is_deepseek_v41_dir;
 pub use self::cli::{SERVE_USAGE, SecretToken, ServeArgs};
 use self::kv_events::KvEventPublisher;
@@ -151,6 +151,8 @@ struct AppState {
     handle: Mutex<Option<ServeLoopHandle>>,
     shutdown_requested: Arc<AtomicBool>,
     api_key: Option<SecretToken>,
+    tenant_auth: TenantAuthConfig,
+    scope_binding: CacheScopeBinding,
     enable_hot_reload: bool,
     enable_sleep_mode: bool,
     allow_remote_metrics: bool,
@@ -217,6 +219,22 @@ impl AppState {
             "qwen4" => ChatTemplateFormat::Qwen4,
             "hy_v4_flash" | "hy4_flash" => ChatTemplateFormat::HyV4Flash,
             _ => self.tokenizer.default_template_format(),
+        }
+    }
+
+    fn internal_probe_scope(&self) -> xe_kv::CacheScope {
+        if self.tenant_auth.multi_tenant {
+            // Leading NUL byte is rejected by `is_valid_tenant_id` (and HTTP headers), so no
+            // external tenant can ever collide with the internal readiness probe scope.
+            const INTERNAL_PROBE_TENANT: &str = "\x00xengine-internal-probe";
+            self.scope_binding
+                .derive_for_tenant(INTERNAL_PROBE_TENANT)
+                .unwrap_or_else(|_| {
+                    xe_kv::CacheScope::for_tenant(INTERNAL_PROBE_TENANT, "", "", "", "")
+                        .expect("non-empty internal probe tenant")
+                })
+        } else {
+            xe_kv::CacheScope::default()
         }
     }
 }
@@ -465,7 +483,7 @@ async fn health_generate(State(state): State<Arc<AppState>>) -> Response {
         SubmitRequest {
             prompt_tokens: vec![probe_token],
             cache_key_tokens: None,
-            cache_scope: xe_kv::CacheScope::default(),
+            cache_scope: state.internal_probe_scope(),
             multimodal: None,
             max_new_tokens: 1,
             sampling: SamplingParams::default(),
@@ -685,11 +703,14 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         None => None,
     };
 
+    let scope_binding = CacheScopeBinding::from_serve_args(&args);
     let state = Arc::new(AppState {
         phase: Arc::new(AtomicU8::new(EngineState::Starting as u8)),
         handle: Mutex::new(None),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: args.api_key.clone(),
+        tenant_auth: args.tenant_auth.clone(),
+        scope_binding,
         enable_hot_reload: args.enable_hot_reload,
         enable_sleep_mode: args.enable_sleep_mode,
         allow_remote_metrics: args.allow_remote_metrics,
@@ -906,6 +927,7 @@ fn launch_engine(
             let (pages, swa_pages) = engine.kv_page_counts();
             state.num_kv_pages.store(pages, Ordering::Release);
             eprintln!("xengine_serve num_kv_pages={pages} swa_kv_pages={swa_pages}");
+            engine.set_multi_tenant_isolation(args.tenant_auth.multi_tenant);
             engine.set_retention_table(Some(Arc::clone(&state.retention)));
             if apc_pages_per_node > 0 {
                 if let Err(error) = engine

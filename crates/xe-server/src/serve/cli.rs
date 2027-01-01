@@ -10,6 +10,9 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --host IP                      Bind address (default: 127.0.0.1)\n\
   --port PORT                    Bind port (default: 43537)\n\
   --api-key TOKEN                Optional Bearer token for /v1/*, /admin/* & /metrics (or XENGINE_API_KEY)\n\
+  --multi-tenant                 Enforce fail-closed multi-tenant KV isolation across HBM/DRAM/Shared L2 (or XENGINE_MULTI_TENANT=1)\n\
+  --trusted-proxy-secret SECRET  HMAC-SHA256 secret verifying Nebula x-nebula-tenant-id/sig headers (or XENGINE_TRUSTED_PROXY_SECRET)\n\
+  --tenant-api-keys SPEC         Comma-separated `token=tenant_id` Bearer bindings (or XENGINE_TENANT_API_KEYS)\n\
   --admin-port PORT              Optional loopback-only port (127.0.0.1:PORT) for /admin/* & /metrics\n\
   --enable-hot-reload            Enable POST /admin/hot-reload weight-resident worker code reload (default: disabled)\n\
   --enable-sleep-mode            Enable POST /admin/sleep and /admin/wake VMM memory saver endpoints (default: disabled)\n\
@@ -106,6 +109,7 @@ pub struct ServeArgs {
     pub host: String,
     pub port: u16,
     pub api_key: Option<SecretToken>,
+    pub tenant_auth: super::auth::TenantAuthConfig,
     pub admin_port: Option<u16>,
     pub enable_hot_reload: bool,
     pub enable_sleep_mode: bool,
@@ -189,6 +193,8 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--host",
         "--port",
         "--api-key",
+        "--trusted-proxy-secret",
+        "--tenant-api-keys",
         "--admin-port",
         "--world-size",
         "--attention-dp-width",
@@ -262,6 +268,8 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--no-enable-hot-reload",
         "--enable-sleep-mode",
         "--no-enable-sleep-mode",
+        "--multi-tenant",
+        "--no-multi-tenant",
     ];
     let mut values = BTreeMap::new();
     let mut index = 0;
@@ -332,6 +340,19 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
             index += 1;
             continue;
         }
+        if matches!(flag, "--multi-tenant" | "--no-multi-tenant") {
+            values.insert(
+                "--multi-tenant".to_owned(),
+                if flag == "--multi-tenant" {
+                    "true"
+                } else {
+                    "false"
+                }
+                .to_owned(),
+            );
+            index += 1;
+            continue;
+        }
         if !flag.starts_with("--") {
             return Err(format!("unexpected positional argument `{flag}`"));
         }
@@ -344,7 +365,11 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         let is_known_flag = VALUE_FLAGS.contains(&value.as_str())
             || BOOL_FLAGS.contains(&value.as_str())
             || matches!(value.as_str(), "--help" | "-h");
-        if is_known_flag || (flag != "--api-key" && value.starts_with("--")) {
+        let allows_dash_value = matches!(
+            flag,
+            "--api-key" | "--trusted-proxy-secret" | "--tenant-api-keys"
+        );
+        if is_known_flag || (!allows_dash_value && value.starts_with("--")) {
             return Err(format!("missing value for `{flag}` (got `{value}`)"));
         }
         values.insert(flag.to_owned(), value.clone());
@@ -1328,6 +1353,7 @@ impl ServeArgs {
                     if is_dsv41 { "mla_noswa" } else { "full" }
                 )
             });
+        let tenant_auth = super::auth::parse_tenant_auth_config(&values)?;
         let shared_l2 = xe_scheduler::SharedL2Config {
             backend: shared_l2_backend,
             master_addr: shared_l2_master,
@@ -1348,7 +1374,7 @@ impl ServeArgs {
                 "0" | "false" | "no" | "off"
             ),
             swa_skip_replay_blocks: usize::from(is_dsv41),
-            multi_tenant: false,
+            multi_tenant: tenant_auth.multi_tenant,
         };
         shared_l2.validate().map_err(|err| err.to_string())?;
         if shared_l2.is_xcache()
@@ -1372,6 +1398,7 @@ impl ServeArgs {
                 .unwrap_or_else(|| "127.0.0.1".to_owned()),
             port,
             api_key,
+            tenant_auth,
             admin_port,
             enable_hot_reload,
             enable_sleep_mode,

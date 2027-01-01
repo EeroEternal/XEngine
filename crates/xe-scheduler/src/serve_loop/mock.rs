@@ -33,6 +33,7 @@ pub struct MockScript {
     pub kv_capacity: usize,
     pub fail_after: Option<usize>,
     pub cached_tokens: usize,
+    pub multi_tenant_isolation: bool,
 }
 
 impl Default for MockScript {
@@ -48,6 +49,7 @@ impl Default for MockScript {
             kv_capacity: 49_152,
             fail_after: None,
             cached_tokens: 0,
+            multi_tenant_isolation: false,
         }
     }
 }
@@ -74,7 +76,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
         page_block_tokens: script.page_block_tokens.max(1),
         max_pages_per_seq: script.max_pages_per_seq.max(1),
         kv_capacity: script.kv_capacity.max(1),
-        multi_tenant_isolation: false,
+        multi_tenant_isolation: script.multi_tenant_isolation,
     };
     let mock_pending = Arc::clone(&pending);
     let mock_state = Arc::clone(&state);

@@ -63,6 +63,8 @@ fn test_state(phase: EngineState, handle: Option<ServeLoopHandle>) -> Arc<AppSta
         handle: Mutex::new(handle),
         shutdown_requested: Arc::new(AtomicBool::new(false)),
         api_key: None,
+        tenant_auth: TenantAuthConfig::default(),
+        scope_binding: CacheScopeBinding::default(),
         enable_hot_reload: false,
         enable_sleep_mode: false,
         allow_remote_metrics: true,
@@ -143,4 +145,5 @@ mod auth_sampling_and_tools;
 mod cli_and_http_probes;
 mod completions_and_tokenize;
 mod identity_and_adaptive_cli;
+mod multi_tenant_auth;
 mod structured_and_vision;
