@@ -142,6 +142,12 @@ def test_ascend_ops_subpackage_cross_module_imports_all_exported() -> None:
         models_root / "_qwen4_ascend" / "__init__.py"
     )
     subpackages["xengine_worker.models.qwen4_ascend"] = models_root / "qwen4_ascend.py"
+    subpackages["xengine_worker.models._deepseek_v41_ascend"] = (
+        models_root / "_deepseek_v41_ascend" / "__init__.py"
+    )
+    subpackages["xengine_worker.models.deepseek_v41_ascend"] = (
+        models_root / "deepseek_v41_ascend.py"
+    )
     violations = _scan_subpackage_exports(worker_root, subpackages)
     assert not violations, "\n".join(violations)
 
@@ -222,6 +228,19 @@ def test_ascend_runner_required_decorators_preserved_across_entry_and_mixins() -
             "launch": ("torch.inference_mode()",),
             "finish": ("torch.inference_mode()",),
         },
+    )
+    dsv41_files = [
+        models_root / "deepseek_v41_ascend.py",
+        *sorted((models_root / "_deepseek_v41_ascend").glob("*.py")),
+    ]
+    violations.extend(
+        _scan_runner_required_decorators(
+            dsv41_files,
+            {
+                "encode_multimodal": ("torch.inference_mode()",),
+                "execute_kv_transfer": ("torch.inference_mode()",),
+            },
+        )
     )
     assert not violations, "\n".join(violations)
 

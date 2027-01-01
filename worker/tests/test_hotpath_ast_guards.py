@@ -1192,6 +1192,12 @@ def test_cross_backend_import_guard_catches_synthetic_leak() -> None:
     )
     assert len(hits6) == 1 and "[XEngine-Arch-01]" in hits6[0] and "cuda_driver" in hits6[0]
 
+    hits7 = scan_cross_backend_imports(
+        "import xengine_worker.cuda_driver\n",
+        "models/_deepseek_v41_ascend/backbone.py",
+    )
+    assert len(hits7) == 1 and "[XEngine-Arch-01]" in hits7[0] and "cuda_driver" in hits7[0]
+
     good_common = "from xengine_worker.models._deepseek_v41_common import _SwaPagePool\n"
     assert scan_cross_backend_imports(good_common, "models/deepseek_v41_sm120.py") == []
 

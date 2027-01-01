@@ -49,7 +49,7 @@ GOVERNED_EXTENSIONS: frozenset[str] = frozenset(
 # Values MUST match exact line counts and may only shrink or be removed.
 OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "worker/tests/phase3/bench_sm120_qwen35_route_a_ops.py": 4117,
-    "worker/tests/test_ascend_dsv41_ops.py": 6213,
+    "worker/tests/test_ascend_dsv41_ops.py": 6207,
     "worker/tests/test_ascend_qwen4_ops.py": 3744,
     "worker/xengine_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp": 7498,
     "worker/xengine_worker/kernels_ascend/csrc/dsv41_mix_kernels.cpp": 2920,
@@ -77,7 +77,6 @@ OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "worker/xengine_worker/kernels_sm120/qwen35_ops.py": 4168,
     "worker/xengine_worker/kernels_sm120/qwen4_ops.py": 3972,
     "worker/xengine_worker/models/_deepseek_v41_ascend_weights.py": 2486,
-    "worker/xengine_worker/models/deepseek_v41_ascend.py": 9681,
     "worker/xengine_worker/models/deepseek_v41_ascend_dspark.py": 1979,
     "worker/xengine_worker/models/deepseek_v41_sail.py": 3991,
     "worker/xengine_worker/models/deepseek_v41_sm120.py": 3348,
