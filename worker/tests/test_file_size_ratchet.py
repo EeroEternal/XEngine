@@ -90,7 +90,7 @@ OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "worker/xengine_worker/models/qwen4_mtp_ascend.py": 2187,
     "worker/xengine_worker/models/qwen4_mtp_sail.py": 1518,
     "worker/xengine_worker/models/qwen4_sm120.py": 3640,
-    "worker/xengine_worker/warmup_regime.py": 1835,
+    "worker/xengine_worker/warmup_regime.py": 1815,
 }
 
 
