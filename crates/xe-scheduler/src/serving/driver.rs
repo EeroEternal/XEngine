@@ -234,6 +234,16 @@ impl ServingEngine {
                 "serving engine is poisoned after a failed in-flight step".to_owned(),
             ));
         }
+        if self.multi_tenant_isolation
+            && (waiting_permitted
+                .iter()
+                .any(|req| req.cache_scope.is_default())
+                || !unpermitted_pool.is_empty())
+        {
+            return Err(EngineError::Protocol(
+                "multi-tenant mode requires a non-default cache scope".to_owned(),
+            ));
+        }
         let geometry = self.coordinator.config().geometry;
         let max_seqs = geometry.max_seqs as usize;
         let max_step_tokens = geometry.max_step_tokens as usize;

@@ -24,7 +24,7 @@ from pathlib import Path
 import queue
 import socket
 import threading
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol, cast
 
 import numpy as np
 
@@ -357,20 +357,18 @@ class SharedL2KvClient:
                         "Install the xcache-l2 0.2+ wheel in the worker environment "
                         "or omit --shared-l2-backend xcache"
                     ) from exc
-                pool_cls = getattr(xcache, "DramPool", None)
-                if pool_cls is not None and hasattr(pool_cls, "scoped_backend"):
+                if config.multi_tenant:
+                    pool_cls = getattr(xcache, "DramPool", None)
+                    if pool_cls is None or not hasattr(pool_cls, "scoped_backend"):
+                        raise RuntimeError(
+                            "multi-tenant xcache requires xcache-l2 with DramPool.scoped_backend"
+                        )
                     pool = pool_cls(
                         capacity_bytes=config.segment_mb * 1024 * 1024,
                         block_bytes=self.bytes_per_block,
                     )
-                    self._backend = pool.scoped_backend(
-                        allow_default_namespace=not config.multi_tenant
-                    )
+                    self._backend = pool.scoped_backend(allow_default_namespace=False)
                     self._is_scoped_backend = True
-                elif config.multi_tenant:
-                    raise RuntimeError(
-                        "multi-tenant xcache requires xcache-l2 with DramPool.scoped_backend"
-                    )
                 else:
                     self._backend = xcache.DramBackend(
                         capacity_bytes=config.segment_mb * 1024 * 1024,
@@ -422,7 +420,7 @@ class SharedL2KvClient:
         )
 
     def _resolve_namespaces(
-        self, count: int, namespaces: Sequence[int] | None
+        self, count: int, namespaces: Sequence[Any] | None
     ) -> list[int]:
         if namespaces is None:
             if self.config.multi_tenant:
@@ -430,16 +428,24 @@ class SharedL2KvClient:
                     "multi-tenant SharedL2 transfer requires explicit non-zero namespaces"
                 )
             return [0] * count
+        if isinstance(namespaces, str | bytes) or not isinstance(namespaces, Sequence):
+            raise ValueError("SharedL2 namespaces must be a sequence of integers")
         if len(namespaces) < count:
             raise ValueError(
                 f"SharedL2 namespaces length {len(namespaces)} < batch count {count}"
             )
-        out = [int(namespaces[i]) for i in range(count)]
-        for ns in out:
-            if ns < 0 or ns >= (1 << 64):
-                raise ValueError(f"SharedL2 namespace_id={ns} out of u64 range")
-            if self.config.multi_tenant and ns == 0:
+        out: list[int] = []
+        for i in range(count):
+            raw = namespaces[i]
+            if isinstance(raw, bool) or not isinstance(raw, int):
+                raise ValueError(
+                    f"SharedL2 namespace_id must be an int, got {type(raw).__name__}"
+                )
+            if raw < 0 or raw >= (1 << 64):
+                raise ValueError(f"SharedL2 namespace_id={raw} out of u64 range")
+            if self.config.multi_tenant and raw == 0:
                 raise ValueError("default namespace 0 is disallowed in multi-tenant mode")
+            out.append(raw)
         return out
 
     def _full_key(self, hex_key: str, namespace_id: int = 0) -> str:
@@ -480,9 +486,11 @@ class SharedL2KvClient:
                 ptrs = [base_ptr + s * bpb for s in slots]
                 sizes = [bpb] * len(slots)
                 if self._is_scoped_backend:
-                    ok_flags = self._backend.put_batch_from_ptrs(namespaces, keys, ptrs, sizes)  # type: ignore[call-arg]
+                    scoped = cast(ScopedSharedL2Backend, self._backend)
+                    ok_flags = scoped.put_batch_from_ptrs(namespaces, keys, ptrs, sizes)
                 else:
-                    ok_flags = self._backend.put_batch_from_ptrs(keys, ptrs, sizes)  # type: ignore[call-arg]
+                    plain = cast(SharedL2Backend, self._backend)
+                    ok_flags = plain.put_batch_from_ptrs(keys, ptrs, sizes)
                 self.put_blocks += sum(1 for ok in ok_flags if ok)
             except Exception:
                 _LOG.warning("SharedL2 async put batch failed (len=%d)", len(keys), exc_info=True)
@@ -508,14 +516,14 @@ class SharedL2KvClient:
         self,
         hbm_page_ids: Sequence[int],
         hex_keys: Sequence[str],
-        namespaces: Sequence[int] | None,
+        namespaces: Sequence[Any] | None,
     ) -> int:
-        if not self.is_l2_owner or self._backend is None or self._put_ring is None:
-            return 0
         if not hbm_page_ids or not hex_keys or not self._layers:
             return 0
         count = min(len(hbm_page_ids), len(hex_keys))
         ns_list = self._resolve_namespaces(count, namespaces)
+        if not self.is_l2_owner or self._backend is None or self._put_ring is None:
+            return 0
         slots: list[int] = []
         pages: list[int] = []
         keys: list[str] = []
@@ -599,21 +607,23 @@ class SharedL2KvClient:
         hex_keys: Sequence[str],
         hbm_matched_blocks: int,
         swa_skip_replay_blocks: int,
-        namespaces: Sequence[int] | None,
+        namespaces: Sequence[Any] | None,
     ) -> int:
         count = min(len(hbm_page_ids), len(hex_keys))
         if count <= 0 or not self._layers:
             return 0
+        ns_list = self._resolve_namespaces(count, namespaces)
         self.pull_probes += 1
         pulled = 0
 
         if self.is_l2_owner and self._backend is not None and self._pull_stage is not None:
-            ns_list = self._resolve_namespaces(count, namespaces)
             full_keys = [self._full_key(hex_keys[i], ns_list[i]) for i in range(count)]
             if self._is_scoped_backend:
-                exists = self._backend.is_exist_batch(ns_list, full_keys)  # type: ignore[call-arg]
+                scoped = cast(ScopedSharedL2Backend, self._backend)
+                exists = scoped.is_exist_batch(ns_list, full_keys)
             else:
-                exists = self._backend.is_exist_batch(full_keys)  # type: ignore[call-arg]
+                plain = cast(SharedL2Backend, self._backend)
+                exists = plain.is_exist_batch(full_keys)
             avail = 0
             for flag in exists:
                 if flag:
@@ -637,9 +647,11 @@ class SharedL2KvClient:
                     sizes = [bpb] * chunk_len
                     self._wait_for_pull_stage()
                     if self._is_scoped_backend:
-                        ok_flags = self._backend.get_batch_into_ptrs(chunk_ns, chunk_keys, ptrs, sizes)  # type: ignore[call-arg]
+                        scoped = cast(ScopedSharedL2Backend, self._backend)
+                        ok_flags = scoped.get_batch_into_ptrs(chunk_ns, chunk_keys, ptrs, sizes)
                     else:
-                        ok_flags = self._backend.get_batch_into_ptrs(chunk_keys, ptrs, sizes)  # type: ignore[call-arg]
+                        plain = cast(SharedL2Backend, self._backend)
+                        ok_flags = plain.get_batch_into_ptrs(chunk_keys, ptrs, sizes)
                     contig = 0
                     for ok in ok_flags:
                         if ok:
@@ -730,7 +742,7 @@ class SharedL2KvClient:
         keys = payload.get("keys", [])
         raw_namespaces = payload.get("namespaces")
         if raw_namespaces is None and "namespace_id" in payload:
-            raw_namespaces = [int(payload["namespace_id"])] * len(keys)
+            raw_namespaces = [payload["namespace_id"]] * len(keys)
         pages = [int(hbm_page_ids[i]) for i in range(count)]
         if direction == KV_TRANSFER_DIR_L2_PUT:
             return self.enqueue_put(pages, keys, namespaces=raw_namespaces)

@@ -1181,3 +1181,41 @@ fn multi_tenant_cache_scope_isolates_apc_and_shared_l2_and_fails_closed() {
     handle.shutdown();
     assert!(handle.join(Duration::from_secs(5)));
 }
+
+#[test]
+fn multi_tenant_isolation_rejects_unscoped_offline_driver_and_dram_without_shared_l2() {
+    let cfg = make_in_memory_engine_config("mt-nol2", SpeculativeConfig::default(), 16, 0);
+    let mut engine = ServingEngine::new_for_in_memory_test(cfg).expect("engine");
+    engine.enable_prefix_caching(1, 0).expect("apc");
+    engine.set_multi_tenant_isolation(true);
+
+    // Offline generate_greedy and benchmark paths build default-scoped PendingRequests and
+    // must fail closed even when Shared L2 is disabled.
+    let err = engine
+        .generate_greedy(&[vec![1, 2, 3, 4]], 1)
+        .expect_err("generate_greedy must reject default scope in multi-tenant mode");
+    assert!(
+        err.to_string().contains("non-default cache scope"),
+        "unexpected error: {err}"
+    );
+    let bench_err = engine
+        .run_benchmark_tier(&BenchmarkTierSpec {
+            label: "mt-nol2".to_owned(),
+            concurrency: 1,
+            num_prompts: 1,
+            input_len: 4,
+            output_len: 1,
+        })
+        .expect_err("run_benchmark_tier must reject default scope in multi-tenant mode");
+    assert!(
+        bench_err.to_string().contains("non-default cache scope"),
+        "unexpected error: {bench_err}"
+    );
+    let dram_err = engine
+        .reload_dram_prefix_into_hbm_scoped(xe_kv::CacheScope::default(), &[1, 2, 3, 4])
+        .expect_err("dram reload must reject default scope in multi-tenant mode");
+    assert!(
+        dram_err.to_string().contains("default namespace 0"),
+        "unexpected error: {dram_err}"
+    );
+}

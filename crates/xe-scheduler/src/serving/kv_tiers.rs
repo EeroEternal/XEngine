@@ -696,6 +696,11 @@ impl ServingEngine {
         cache_scope: CacheScope,
         prompt_tokens: &[i32],
     ) -> Result<usize> {
+        if self.multi_tenant_isolation && cache_scope.is_default() {
+            return Err(EngineError::Protocol(
+                "multi-tenant DRAM reload forbids default namespace 0".to_owned(),
+            ));
+        }
         if self.dram_cache.is_none() || self.prefix_tree.is_none() || prompt_tokens.len() <= 1 {
             return Ok(0);
         }
