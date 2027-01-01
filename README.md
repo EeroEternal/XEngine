@@ -66,6 +66,23 @@ without verification. Greedy batches can still use drafts. A sampled request can
 also suppress verification for greedy requests in the same batch. The flag
 preserves the client's sampling settings. Omitting it keeps the backend default.
 
+#### KV capacity in Prometheus
+
+Use `xengine:kv_pages_free` for immediately available main-pool pages.
+`xengine:kv_pages_evictable` counts additional unpinned APC pages.
+The existing `xengine:kv_cache_usage_perc` excludes both groups.
+
+For a cold request, `xengine:kv_allocatable_tokens` reports the sum of free
+and evictable pages less outstanding sequence commitments and the DRAM
+reload reserve, floored at zero and multiplied by tokens per page. Check
+`xengine:sequence_slots_free` separately. Request-specific prefix pins,
+DP placement, checkpoint slots and sequence limits can further constrain
+admission. Gauges update independently on the scheduler loop.
+
+`xengine:swa_pages_capacity` reports the configured separate sliding-window
+pool. The `xengine:dram_kv_blocks_*` gauges describe the local DRAM tier
+only and exclude shared L2 storage such as XCache.
+
 #### Optional local XCache for DeepSeek-V4.1 on SM120
 
 Install the trusted `xcache-l2` 0.2 wheel in the worker Python environment.

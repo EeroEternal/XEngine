@@ -107,10 +107,6 @@ fn run_loop(
     metrics: Arc<OnlineMetrics>,
     pending: Arc<AtomicU64>,
 ) {
-    let capacity = engine.kv_pool.capacity();
-    metrics
-        .kv_pages_capacity
-        .store(capacity as u64, Ordering::Relaxed);
     let max_seqs = engine.coordinator.config().geometry.max_seqs as usize;
     let mut online = OnlineState {
         waiting: VecDeque::new(),
@@ -134,6 +130,7 @@ fn run_loop(
         pending,
         harvest_scratch: Vec::with_capacity(max_seqs),
     };
+    update_gauges(&engine, &online, &metrics);
     let single_dp_gap = std::env::var("XENGINE_IDLE_BURST_GAP_US")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())

@@ -39,6 +39,85 @@ fn append_prefix_cache_counters(out: &mut String, queries: u64, hits: u64, evict
     );
 }
 
+fn append_capacity_metrics(out: &mut String, metrics: &OnlineMetrics) {
+    if metrics.sequence_slots_capacity.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    for (name, gauge, help) in [
+        (
+            "xengine:kv_pages_capacity",
+            &metrics.kv_pages_capacity,
+            "Total main KV pool pages",
+        ),
+        (
+            "xengine:kv_pages_free",
+            &metrics.kv_pages_free,
+            "Immediately free main KV pages",
+        ),
+        (
+            "xengine:kv_pages_evictable",
+            &metrics.kv_pages_evictable,
+            "Unpinned APC pages eligible for eviction, excluding free pages",
+        ),
+        (
+            "xengine:kv_pages_reserved",
+            &metrics.kv_pages_reserved,
+            "Outstanding main KV page commitments for active sequences, excluding allocated pages",
+        ),
+        (
+            "xengine:kv_loading_area_pages",
+            &metrics.kv_loading_area_pages,
+            "HBM pages reserved for DRAM reloads",
+        ),
+        (
+            "xengine:kv_allocatable_tokens",
+            &metrics.kv_allocatable_tokens,
+            "Cold token budget from main KV pages after eviction and reserves, before other admission limits",
+        ),
+        (
+            "xengine:swa_pages_capacity",
+            &metrics.swa_pages_capacity,
+            "Configured separate sliding-window KV pages",
+        ),
+        (
+            "xengine:sequence_slots_capacity",
+            &metrics.sequence_slots_capacity,
+            "Total sequence slots",
+        ),
+        (
+            "xengine:sequence_slots_free",
+            &metrics.sequence_slots_free,
+            "Currently unleased sequence slots",
+        ),
+        (
+            "xengine:dram_kv_blocks_capacity",
+            &metrics.dram_kv_blocks_capacity,
+            "Total local DRAM tier blocks",
+        ),
+        (
+            "xengine:dram_kv_blocks_free",
+            &metrics.dram_kv_blocks_free,
+            "Immediately free local DRAM tier blocks",
+        ),
+        (
+            "xengine:dram_kv_blocks_occupied",
+            &metrics.dram_kv_blocks_occupied,
+            "Indexed local DRAM prefix blocks",
+        ),
+        (
+            "xengine:dram_kv_blocks_reserved",
+            &metrics.dram_kv_blocks_reserved,
+            "Local DRAM blocks reserved for external users including snapshots",
+        ),
+    ] {
+        let _ = writeln!(
+            out,
+            "# HELP {name} {help}\n# TYPE {name} gauge\n{name} {}",
+            gauge.load(Ordering::Relaxed)
+        );
+    }
+}
+
 fn append_spec_decode_metrics(out: &mut String, metrics: &OnlineMetrics) {
     let drafts = metrics.spec_decode_num_drafts.load(Ordering::Relaxed);
     let draft_tokens = metrics.spec_decode_num_draft_tokens.load(Ordering::Relaxed);
@@ -148,7 +227,7 @@ pub(super) fn render_metrics(state: &AppState) -> String {
             "# HELP xengine:num_requests_running Active sequences holding a slot lease (prefill + decode)\n# TYPE xengine:num_requests_running gauge\nxengine:num_requests_running 0\n",
         );
         out.push_str(
-            "# HELP xengine:kv_cache_usage_perc Physical KV page occupancy in [0,1]\n# TYPE xengine:kv_cache_usage_perc gauge\nxengine:kv_cache_usage_perc 0\n",
+            "# HELP xengine:kv_cache_usage_perc Fraction of main KV pages neither free nor APC-evictable in [0,1]\n# TYPE xengine:kv_cache_usage_perc gauge\nxengine:kv_cache_usage_perc 0\n",
         );
         out.push_str(
             "# HELP xengine:num_preemptions_total Sequence preemptions\n# TYPE xengine:num_preemptions_total counter\nxengine:num_preemptions_total 0\n",
@@ -187,7 +266,7 @@ pub(super) fn render_metrics(state: &AppState) -> String {
         (
             "xengine:kv_cache_usage_perc",
             metrics.kv_cache_usage(),
-            "Physical KV page occupancy in [0,1]",
+            "Fraction of main KV pages neither free nor APC-evictable in [0,1]",
         ),
     ];
     for (name, value, help) in gauges {
@@ -201,6 +280,7 @@ pub(super) fn render_metrics(state: &AppState) -> String {
         "# HELP xengine:num_preemptions_total Sequence preemptions\n# TYPE xengine:num_preemptions_total counter\nxengine:num_preemptions_total {}",
         metrics.preemptions.load(Ordering::Relaxed)
     );
+    append_capacity_metrics(&mut out, &metrics);
     let ledger_states = [
         ("free", metrics.kv_ledger_free.load(Ordering::Relaxed)),
         ("private", metrics.kv_ledger_private.load(Ordering::Relaxed)),
@@ -232,6 +312,11 @@ pub(super) fn render_metrics(state: &AppState) -> String {
             let ckpt_used = metrics
                 .apc_recurrent_checkpoints_used
                 .load(Ordering::Relaxed);
+            let _ = writeln!(
+                out,
+                "# HELP xengine:apc_recurrent_checkpoints_free Unallocated recurrent checkpoint slots\n# TYPE xengine:apc_recurrent_checkpoints_free gauge\nxengine:apc_recurrent_checkpoints_free {}",
+                ckpt_cap.saturating_sub(ckpt_used)
+            );
             let ckpt_reclaims = metrics
                 .apc_recurrent_internal_reclaims
                 .load(Ordering::Relaxed);
