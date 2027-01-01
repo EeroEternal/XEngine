@@ -18,6 +18,14 @@ import json
 from pathlib import Path
 from typing import Any, NamedTuple, Protocol, runtime_checkable
 
+from xengine_worker.kv_storage import kv_storage_bytes
+from xengine_worker.warmup_metadata import (
+    normalize_warmup_backend,
+    normalize_warmup_model_family,
+    read_kv_storage_bytes,
+    resolve_warmup_manifest_output_path,
+)
+
 WARMUP_MANIFEST_SCHEMA_VERSION: str = "xengine.warmup_manifest.v1"
 OBSERVATION_SOURCE_DIRECT: str = "direct_kernel_dispatch"
 OBSERVATION_SOURCE_STEP_HEADER: str = "step_header_inferred"
@@ -418,6 +426,7 @@ class WarmupCoverageManifest:
         self.backend: str = backend
         self.model_family: str = model_family
         self.runner_present: bool = bool(runner_present)
+        self.kv_storage_bytes: dict[str, int] | None = None
         self._declared_specs: dict[str, KernelSpecializationSpec] = {}
         self._invoked_specs: dict[str, KernelSpecializationSpec] = {}
         self._invoked_counts: dict[str, int] = {}
@@ -628,6 +637,7 @@ class WarmupCoverageManifest:
             "backend": self.backend,
             "model_family": self.model_family,
             "runner_present": self.runner_present,
+            **({"kv_storage_bytes": dict(self.kv_storage_bytes)} if self.kv_storage_bytes is not None else {}),
             "evidence_status": self.evidence_status,
             "declared_specs": [
                 self._declared_specs[k].to_dict() for k in sorted(self._declared_specs)
@@ -704,6 +714,7 @@ class WarmupCoverageManifest:
             model_family=str(data.get("model_family", "")),
             runner_present=inferred_runner,
         )
+        manifest.kv_storage_bytes = read_kv_storage_bytes(data)
         for item in data.get("declared_specs") or ():
             manifest.record_declared(KernelSpecializationSpec.from_dict(item))
         for item in data.get("invoked_specs") or ():
@@ -1474,28 +1485,6 @@ def preserve_serving_state(
             report.null_blocks_zeroed = (int(null_block_id),)
 
 
-def normalize_warmup_backend(raw_backend: str | None) -> str:
-    """Normalize runtime backend labels to canonical `KernelWarmupRegistry` backend names."""
-    norm = str(raw_backend or "").strip().lower()
-    if norm in ("", "auto", "cuda", "sm120"):
-        return "sm120"
-    if norm in ("sail", "ppu"):
-        return "sail"
-    if norm in ("ascend", "npu"):
-        return "ascend"
-    if norm in ("dcu", "hip", "rocm"):
-        return "dcu"
-    return norm
-
-
-def normalize_warmup_model_family(model_type: str | None) -> str:
-    """Normalize HF `model_type` strings to `KernelWarmupRegistry` model families."""
-    norm = str(model_type or "").strip().lower()
-    if norm.startswith(("qwen4", "qwen3_8", "qwen3_5")):
-        return "qwen4"
-    return norm
-
-
 def collect_runner_capture_descriptors(
     runner: Any,
     *,
@@ -1566,16 +1555,6 @@ def collect_runner_capture_descriptors(
     return descs
 
 
-def resolve_warmup_manifest_output_path(manifest_path: str | Path, *, rank: int = 0) -> Path | None:
-    """Resolve rank-safe warmup manifest path (rank 0 writes exact path; peers write `.rank<N>.json`)."""
-    raw = str(manifest_path or "").strip()
-    if not raw:
-        return None
-    if int(rank) == 0:
-        return Path(raw)
-    return Path(f"{raw}.rank{int(rank)}.json")
-
-
 def run_and_export_warmup_manifest(
     *,
     runner: Any = None,
@@ -1611,6 +1590,7 @@ def run_and_export_warmup_manifest(
         manifest=manifest,
     )
 
+    manifest.kv_storage_bytes = kv_storage_bytes(runner, norm_backend)
     all_descs = collect_runner_capture_descriptors(runner, backend=norm_backend)
     if all_descs:
         max_reqs = max((d.num_reqs or d.num_tokens for d in all_descs), default=1)

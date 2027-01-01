@@ -83,6 +83,27 @@ admission. Gauges update independently on the scheduler loop.
 pool. The `xengine:dram_kv_blocks_*` gauges describe the local DRAM tier
 only and exclude shared L2 storage such as XCache.
 
+#### KV storage by rank
+
+Set `XENGINE_WARMUP_MANIFEST_PATH` in the worker environment to export the
+warmup JSON. Rank 0 writes this path and peers append `.rank<N>.json`.
+For DeepSeek V4.1 and Qwen4 on SM120 the optional `kv_storage_bytes` object
+maps each category to allocated tensor storage bytes on that rank. Sum its
+values for the tracked total, including dummy pages. An absent object means
+the layout was not measured. The snapshot is refreshed on graph recapture.
+
+- DeepSeek splits the common arena into backbone sliding windows, compressed
+  MLA history and speculative storage (MTP windows plus DSpark scratch).
+  Index keys and scales, and compressor state are counted separately.
+- Qwen4 reports full-history KV, index, active GDN and PLE state. Cached
+  tensors are split along their slot axis into checkpoints and speculative
+  scratch. MTP KV and index tails count toward speculative storage.
+
+Each backing allocation counts once. Conflicting aliases appear under
+`shared` and allocations that cannot be partitioned under `unclassified`.
+This snapshot excludes weights, general workspaces, host tiers and allocator
+overhead. Use the page gauges above to monitor changing occupancy.
+
 #### Prefix restore cost
 
 `xengine:kv_restore_seconds_total` measures scheduler wall time inside prefix
