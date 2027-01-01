@@ -141,5 +141,6 @@ fn chat_body(content: &str, stream: bool, extra: &str) -> String {
 mod admin_and_lifecycle;
 mod auth_sampling_and_tools;
 mod cli_and_http_probes;
+mod completions_and_tokenize;
 mod identity_and_adaptive_cli;
 mod structured_and_vision;

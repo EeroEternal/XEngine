@@ -662,6 +662,25 @@ impl ServingEngine {
         Ok(())
     }
 
+    /// Evict all unreferenced APC prefix-cache pages and release their ledger shared refs.
+    /// Returns the number of physical KV pages evicted.
+    pub fn flush_prefix_cache(&mut self) -> Result<usize> {
+        let Some(tree) = self.prefix_tree.as_mut() else {
+            return Ok(0);
+        };
+        let pages_per_node = tree.pages_per_node();
+        let victims = tree.evict_lru_victims(usize::MAX);
+        let evicted_pages = victims.len() * pages_per_node;
+        for victim in &victims {
+            for &pid in victim.lease.ids() {
+                self.ledger.release_shared_ref(pid).map_err(ledger_err)?;
+            }
+        }
+        self.prefix_cache_evictions_pages += evicted_pages as u64;
+        drop(victims);
+        Ok(evicted_pages)
+    }
+
     /// Publish and await one [`StepOpcode::ReloadForward`] micro-step across all workers
     /// to execute a weight-resident Python hot-reload / counter / rollback manifest.
     ///
@@ -679,16 +698,8 @@ impl ServingEngine {
                 MM_MANIFEST_PATH_BYTES
             )));
         }
-        if flush_prefix_cache && let Some(tree) = self.prefix_tree.as_mut() {
-            let pages_per_node = tree.pages_per_node();
-            let victims = tree.evict_lru_victims(usize::MAX);
-            for victim in &victims {
-                for &pid in victim.lease.ids() {
-                    self.ledger.release_shared_ref(pid).map_err(ledger_err)?;
-                }
-            }
-            self.prefix_cache_evictions_pages += (victims.len() * pages_per_node) as u64;
-            drop(victims);
+        if flush_prefix_cache {
+            let _ = self.flush_prefix_cache()?;
         }
         self.step_cursor += 1;
         let reload_sid = self.step_cursor;
@@ -772,17 +783,7 @@ impl ServingEngine {
                 "unsupported sleep level {level}: only level 1 (CPU-backed suspend/resume) is supported"
             )));
         }
-        if let Some(tree) = self.prefix_tree.as_mut() {
-            let pages_per_node = tree.pages_per_node();
-            let victims = tree.evict_lru_victims(usize::MAX);
-            for victim in &victims {
-                for &pid in victim.lease.ids() {
-                    self.ledger.release_shared_ref(pid).map_err(ledger_err)?;
-                }
-            }
-            self.prefix_cache_evictions_pages += (victims.len() * pages_per_node) as u64;
-            drop(victims);
-        }
+        let _ = self.flush_prefix_cache()?;
         self.step_cursor += 1;
         let sleep_sid = self.step_cursor;
         {
@@ -1102,8 +1103,8 @@ pub mod serve_loop;
 pub use serve_loop::{
     EngineActivitySnapshot, EngineActivityState, EngineState, EventSink, LoopEvent,
     LoopFinishReason, MAX_SPEC_POSITION_DEPTH, MockScript, OnlineConfig, OnlineMetrics,
-    QueuedWorkload, QueuedWorkloadTally, RequestShape, ServeLoopHandle, StepLogprob,
-    StepRooflineSample, StepTopLogprob, StepWorkload, SubmitError, SubmitRequest,
+    PrefixCacheResetOutcome, QueuedWorkload, QueuedWorkloadTally, RequestShape, ServeLoopHandle,
+    StepLogprob, StepRooflineSample, StepTopLogprob, StepWorkload, SubmitError, SubmitRequest,
     TPOT_BUCKET_BOUNDS_SECS, TTFT_BUCKET_BOUNDS_SECS, compute_step_logprob,
     population_variance_u128, spawn as spawn_serve_loop, spawn_mock,
     spawn_with_state as spawn_serve_loop_with_state,

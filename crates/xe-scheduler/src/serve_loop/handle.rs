@@ -185,6 +185,15 @@ impl Drop for SubmitReplySlot {
     }
 }
 
+/// Outcome of an explicit prefix-cache reset request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrefixCacheResetOutcome {
+    /// `true` when no active/retracted sequences held KV blocks and all cached pages were flushed.
+    pub success: bool,
+    /// Number of physical KV pages evicted during this reset.
+    pub evicted_pages: usize,
+}
+
 pub(super) enum LoopCommand {
     Submit(SubmitRequest, SubmitReplySlot),
     Cancel(u64),
@@ -194,6 +203,9 @@ pub(super) enum LoopCommand {
         manifest_path: String,
         flush_prefix_cache: bool,
         reply: SyncSender<std::result::Result<(), String>>,
+    },
+    ResetPrefixCache {
+        reply: SyncSender<std::result::Result<PrefixCacheResetOutcome, String>>,
     },
     UpdateEpReplicas {
         active_extra_replicas: u32,
@@ -438,6 +450,31 @@ impl ServeLoopHandle {
         reply_rx
             .recv()
             .unwrap_or_else(|_| Err("serve loop exited before completing hot reload".to_owned()))
+    }
+
+    /// Flush all unreferenced APC prefix-cache pages once no step is in flight.
+    /// Returns `PrefixCacheResetOutcome { success: false, evicted_pages: 0 }` while active or
+    /// retracted sequences still hold KV blocks so callers can retry safely.
+    pub fn reset_prefix_cache(&self) -> std::result::Result<PrefixCacheResetOutcome, String> {
+        let cur_state = self.state();
+        if cur_state != EngineState::Ready {
+            return Err(format!(
+                "engine is not ready to reset prefix cache ({cur_state:?})"
+            ));
+        }
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        {
+            let guard = self
+                .tx
+                .lock()
+                .map_err(|_| "serve loop command channel poisoned".to_owned())?;
+            guard
+                .try_send(LoopCommand::ResetPrefixCache { reply: reply_tx })
+                .map_err(|err| format!("failed to enqueue prefix cache reset: {err}"))?;
+        }
+        reply_rx.recv().unwrap_or_else(|_| {
+            Err("serve loop exited before completing prefix cache reset".to_owned())
+        })
     }
 
     /// Update active Node-Scoped EP dispatch LUT replicas across all workers in-place at the next
