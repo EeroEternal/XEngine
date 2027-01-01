@@ -1380,10 +1380,8 @@ uint32_t xengine_launch_mix_w4a8_moe_v2(
         swiglu_limit));
 }
 
-int32_t xengine_mix_w4a8_moe_max_e_loc()
-{
-    return 64;
-}
+int32_t xengine_mix_w4a8_moe_max_e_loc() { return 64; }
+int32_t xengine_mix_w8a8_moe_max_e_loc() { return 64; }
 
 uint32_t xengine_launch_swa_mla_kv_gather(
     void* kv_arena,

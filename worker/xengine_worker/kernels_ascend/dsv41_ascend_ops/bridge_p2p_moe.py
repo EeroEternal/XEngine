@@ -366,6 +366,51 @@ class _AscendCOpsBridge(_AscendCOpsBridgeMlaMixin):
         max_slots: int,
         swiglu_limit: float = 10.0,
     ) -> torch.Tensor:
+        if e_loc == 48 and self.mix_w8a8_max_e_loc < 48:
+            tmp = torch.empty_like(moe_out)
+            for lo in (0, 24):
+                s = slice(lo, lo + 24)
+                self.mix_w8a8_moe(
+                    x_slice,
+                    topk_ids,
+                    topk_w,
+                    w13_nz[s],
+                    w13_sc[s],
+                    w2_nz[s],
+                    w2_sc[s],
+                    peer_ptrs,
+                    epoch,
+                    x_pack,
+                    x_ag,
+                    slot_eid,
+                    slot_cnt,
+                    slot_tok,
+                    slot_xsc,
+                    tok_map,
+                    num_act,
+                    route_ws,
+                    a13_zz,
+                    c13_i32,
+                    a2_zz,
+                    a2_sc,
+                    c2_i32,
+                    y_all,
+                    tmp if lo else moe_out,
+                    hidden_size=hidden_size,
+                    inter_dim=inter_dim,
+                    rank=rank,
+                    world_size=world_size,
+                    e_lo=e_lo + lo,
+                    e_loc=24,
+                    top_k=top_k,
+                    max_slots=max_slots,
+                    swiglu_limit=swiglu_limit,
+                )
+            return moe_out.add_(tmp)
+        if e_loc > self.mix_w8a8_max_e_loc:
+            raise ValueError(
+                f"mix_w8a8_moe requires e_loc <= {self.mix_w8a8_max_e_loc}, got {e_loc}"
+            )
         self._lib.xengine_launch_mix_w8a8_moe(
             x_slice.data_ptr(),
             topk_ids.data_ptr(),
@@ -464,6 +509,10 @@ class _AscendCOpsBridge(_AscendCOpsBridgeMlaMixin):
         top_k: int,
         max_slots: int,
     ) -> None:
+        if e_loc > self.mix_w8a8_max_e_loc:
+            raise ValueError(
+                f"cube_moe_route_plan requires e_loc <= {self.mix_w8a8_max_e_loc}, got {e_loc}"
+            )
         self._lib.xengine_launch_cube_moe_route_plan(
             x_ag_packed_i8.data_ptr(),
             slot_eid.data_ptr(),

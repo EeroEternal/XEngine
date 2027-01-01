@@ -8,7 +8,7 @@ from __future__ import annotations
 from typing import Any
 import torch
 import torch.distributed as dist
-from xengine_worker.ascend_config import w4a8_route_chunk_limit
+from xengine_worker.ascend_config import w4a8_route_chunk_limit, w8a8_route_chunk_limit
 from xengine_worker.kernels_ascend import dsv41_ascend_ops as ascend_ops
 from xengine_worker.models._deepseek_v41_ascend_weights import _AscendLayerWeights as _AscendLayerWeights
 
@@ -227,7 +227,6 @@ class _DeepSeekV41BackboneMoeTailMixin(_DeepSeekV41BackboneMlaPrefillMixin):
                     and self._cube_moe_out_buf is not None
                     and self.hccl_group is not None
                 )
-                t_all = m_chunk * self.world_size
                 moe_slice = self._cube_moe_out_buf[:m_chunk]
 
                 if (
@@ -256,6 +255,17 @@ class _DeepSeekV41BackboneMoeTailMixin(_DeepSeekV41BackboneMlaPrefillMixin):
                                 world_size=self.world_size,
                                 local_experts=self.local_num_experts,
                                 max_e_loc=cube_ext.mix_w4a8_max_e_loc,
+                                top_k=lw.top_k,
+                                max_slots=self._cube_moe_max_slots,
+                            ),
+                        )
+                    else:
+                        max_m_p2p = min(
+                            max_m_p2p,
+                            w8a8_route_chunk_limit(
+                                world_size=self.world_size,
+                                local_experts=self.local_num_experts,
+                                max_e_loc=cube_ext.mix_w8a8_max_e_loc,
                                 top_k=lw.top_k,
                                 max_slots=self._cube_moe_max_slots,
                             ),
@@ -301,82 +311,97 @@ class _DeepSeekV41BackboneMoeTailMixin(_DeepSeekV41BackboneMlaPrefillMixin):
                             swiglu_limit=self.swiglu_limit,
                         )
                 else:
-                    x_pack = self._cube_x_pack_buf[:m_chunk]
-                    x_ag = self._cube_x_ag_buf[:t_all]
-                    tok_map = self._cube_tok_map_buf[:t_all]
-                    y_all = self._cube_y_all_buf[:t_all]
-                    cube_ext.cube_moe_quant_pack_meta(x_slice, topk_ids_s, topk_w_s, x_pack)
-                    if self._cube_ep_comm is not None:
-                        self._cube_ep_comm.all_gather_bytes(x_pack, output=x_ag)
-                    else:
-                        dist.all_gather_into_tensor(x_ag, x_pack, group=self.hccl_group)
-                    cube_ext.cube_moe_route_plan(
-                        x_ag,
-                        self._cube_slot_eid_buf,
-                        self._cube_slot_cnt_buf,
-                        self._cube_slot_tok_buf,
-                        self._cube_slot_xsc_buf,
-                        tok_map,
-                        self._cube_num_act_buf,
-                        self._cube_route_ws_buf,
-                        hidden_size=self.hidden_size,
-                        e_lo=self.expert_start_id,
-                        e_loc=self.local_num_experts,
+                    max_m_route = w8a8_route_chunk_limit(
+                        world_size=self.world_size,
+                        local_experts=self.local_num_experts,
+                        max_e_loc=cube_ext.mix_w8a8_max_e_loc,
                         top_k=lw.top_k,
                         max_slots=self._cube_moe_max_slots,
                     )
-                    cube_ext.cube_moe_gather_a_zz(
-                        x_ag,
-                        self._cube_slot_cnt_buf,
-                        self._cube_slot_tok_buf,
-                        self._cube_num_act_buf,
-                        self._cube_a13_zz_buf,
-                        hidden_size=self.hidden_size,
-                    )
-                    cube_ext.cube_w8a8_gmm(
-                        self._cube_a13_zz_buf,
-                        lw.cube_moe_w13_nz,
-                        self._cube_slot_eid_buf,
-                        self._cube_num_act_buf,
-                        self._cube_c13_i32_buf,
-                        N=2 * self.moe_inter_size,
-                        K=self.hidden_size,
-                    )
-                    cube_ext.cube_moe_swiglu_quant_a2_zz(
-                        self._cube_c13_i32_buf,
-                        lw.cube_moe_w13_sc_f32,
-                        self._cube_slot_eid_buf,
-                        self._cube_slot_cnt_buf,
-                        self._cube_slot_xsc_buf,
-                        self._cube_num_act_buf,
-                        self._cube_a2_zz_buf,
-                        self._cube_a2_sc_buf,
-                        inter_dim=self.moe_inter_size,
-                        swiglu_limit=self.swiglu_limit,
-                    )
-                    cube_ext.cube_w8a8_gmm(
-                        self._cube_a2_zz_buf,
-                        lw.cube_moe_w2_nz,
-                        self._cube_slot_eid_buf,
-                        self._cube_num_act_buf,
-                        self._cube_c2_i32_buf,
-                        N=self.hidden_size,
-                        K=self.moe_inter_size,
-                    )
-                    cube_ext.cube_moe_dequant_reduce(
-                        self._cube_c2_i32_buf,
-                        lw.cube_moe_w2_sc_f32,
-                        self._cube_a2_sc_buf,
-                        self._cube_slot_eid_buf,
-                        tok_map,
-                        x_ag,
-                        y_all,
-                        top_k=lw.top_k,
-                    )
-                    if self._cube_ep_comm is not None:
-                        self._cube_ep_comm.reduce_scatter_bf16(y_all, output=moe_slice)
-                    else:
-                        dist.reduce_scatter_tensor(moe_slice, y_all, group=self.hccl_group)
+                    for m0 in range(0, m_chunk, max_m_route):
+                        m1 = min(m_chunk, m0 + max_m_route)
+                        mc = m1 - m0
+                        t_sub = mc * self.world_size
+                        x_pack = self._cube_x_pack_buf[:mc]
+                        x_ag = self._cube_x_ag_buf[:t_sub]
+                        tok_map = self._cube_tok_map_buf[:t_sub]
+                        y_all = self._cube_y_all_buf[:t_sub]
+                        cube_ext.cube_moe_quant_pack_meta(
+                            x_slice[m0:m1], topk_ids_s[m0:m1], topk_w_s[m0:m1], x_pack
+                        )
+                        if self._cube_ep_comm is not None:
+                            self._cube_ep_comm.all_gather_bytes(x_pack, output=x_ag)
+                        else:
+                            dist.all_gather_into_tensor(x_ag, x_pack, group=self.hccl_group)
+                        cube_ext.cube_moe_route_plan(
+                            x_ag,
+                            self._cube_slot_eid_buf,
+                            self._cube_slot_cnt_buf,
+                            self._cube_slot_tok_buf,
+                            self._cube_slot_xsc_buf,
+                            tok_map,
+                            self._cube_num_act_buf,
+                            self._cube_route_ws_buf,
+                            hidden_size=self.hidden_size,
+                            e_lo=self.expert_start_id,
+                            e_loc=self.local_num_experts,
+                            top_k=lw.top_k,
+                            max_slots=self._cube_moe_max_slots,
+                        )
+                        cube_ext.cube_moe_gather_a_zz(
+                            x_ag,
+                            self._cube_slot_cnt_buf,
+                            self._cube_slot_tok_buf,
+                            self._cube_num_act_buf,
+                            self._cube_a13_zz_buf,
+                            hidden_size=self.hidden_size,
+                        )
+                        cube_ext.cube_w8a8_gmm(
+                            self._cube_a13_zz_buf,
+                            lw.cube_moe_w13_nz,
+                            self._cube_slot_eid_buf,
+                            self._cube_num_act_buf,
+                            self._cube_c13_i32_buf,
+                            N=2 * self.moe_inter_size,
+                            K=self.hidden_size,
+                        )
+                        cube_ext.cube_moe_swiglu_quant_a2_zz(
+                            self._cube_c13_i32_buf,
+                            lw.cube_moe_w13_sc_f32,
+                            self._cube_slot_eid_buf,
+                            self._cube_slot_cnt_buf,
+                            self._cube_slot_xsc_buf,
+                            self._cube_num_act_buf,
+                            self._cube_a2_zz_buf,
+                            self._cube_a2_sc_buf,
+                            inter_dim=self.moe_inter_size,
+                            swiglu_limit=self.swiglu_limit,
+                        )
+                        cube_ext.cube_w8a8_gmm(
+                            self._cube_a2_zz_buf,
+                            lw.cube_moe_w2_nz,
+                            self._cube_slot_eid_buf,
+                            self._cube_num_act_buf,
+                            self._cube_c2_i32_buf,
+                            N=self.hidden_size,
+                            K=self.moe_inter_size,
+                        )
+                        cube_ext.cube_moe_dequant_reduce(
+                            self._cube_c2_i32_buf,
+                            lw.cube_moe_w2_sc_f32,
+                            self._cube_a2_sc_buf,
+                            self._cube_slot_eid_buf,
+                            tok_map,
+                            x_ag,
+                            y_all,
+                            top_k=lw.top_k,
+                        )
+                        if self._cube_ep_comm is not None:
+                            self._cube_ep_comm.reduce_scatter_bf16(y_all, output=moe_slice[m0:m1])
+                        else:
+                            dist.reduce_scatter_tensor(
+                                moe_slice[m0:m1], y_all, group=self.hccl_group
+                            )
             else:
                 assert (
                     self._mega_moe_op is not None

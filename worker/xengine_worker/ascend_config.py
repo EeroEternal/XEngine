@@ -410,6 +410,19 @@ def w4a8_route_chunk_limit(
     return min(capacity, 12 if experts == 48 else 16)
 
 
+def w8a8_route_chunk_limit(
+    *, world_size: int, local_experts: int, max_e_loc: int, top_k: int, max_slots: int
+) -> int:
+    # Older kernels split 48 experts into two independent 24-expert passes.
+    split = local_experts == 48 and max_e_loc < 48
+    experts = 24 if split else local_experts
+    # Each expert can waste fifteen lanes in its final sixteen-token slot.
+    capacity = (16 * min(128, max_slots) - 15 * experts) // (world_size * top_k)
+    if capacity < 1:
+        raise ValueError("Insufficient W8A8 route slots for one token per rank")
+    return capacity
+
+
 def build_mega_moe_active_mask_slice(
     pad_rows: int,
     tp_size: int,
