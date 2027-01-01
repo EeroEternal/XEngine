@@ -287,8 +287,6 @@ class _Qwen4LaunchHelpersMixin(_Qwen4GraphsMixin):
         q_start_np: np.ndarray,
         sample_rows_np: np.ndarray,
         pt_np: np.ndarray,
-        sm_c: np.ndarray,
-        tts_c: np.ndarray,
     ) -> tuple[list[int], int, int, int, int, bool, np.ndarray | None]:
         fused_verify_mtp_num_seqs = 0
         fused_verify_mtp_k = 0
@@ -452,8 +450,8 @@ class _Qwen4LaunchHelpersMixin(_Qwen4GraphsMixin):
                 ].numpy()
 
                 mtp_pos_c[:total_tokens] = pos_np
-                mtp_sm_c[:total_tokens] = sm_c[:total_tokens]
-                mtp_rseq_c[:total_tokens] = tts_c[:total_tokens]
+                mtp_sm_c[:total_tokens] = self.slot_mapping_cpu[:total_tokens].numpy()
+                mtp_rseq_c[:total_tokens] = self.tok_to_seq_cpu[:total_tokens].numpy()
                 mtp_rs_c[:num_seqs] = seq_slots_np
                 mtp_rs_t[:num_seqs] = seq_slots_np
                 mtp_qsl_c[: num_seqs + 1] = q_start_np

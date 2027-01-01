@@ -3604,7 +3604,7 @@ def test_ascend950_wo_a_mxfp8_groups_guard() -> None:
     from pathlib import Path
 
     models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
-    model_src = (models_dir / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    model_src = "\n".join(p.read_text(encoding="utf-8") for p in (models_dir / "deepseek_v41_ascend.py", *sorted((models_dir / "_deepseek_v41_ascend").glob("*.py"))))
     weights_src = (models_dir / "_deepseek_v41_ascend_weights.py").read_text(encoding="utf-8")
     combined_src = model_src + "\n" + weights_src
     assert "wo_a_mxfp8_groups" in combined_src
@@ -3620,9 +3620,8 @@ def test_ascend950_moe_dp2_rs_then_tp4_ar_order_guard() -> None:
 
     import numpy as np
 
-    model_src = (
-        Path(__file__).resolve().parents[1] / "xengine_worker" / "models" / "deepseek_v41_ascend.py"
-    ).read_text(encoding="utf-8")
+    _m = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
+    model_src = "\n".join(p.read_text(encoding="utf-8") for p in (_m / "deepseek_v41_ascend.py", *sorted((_m / "_deepseek_v41_ascend").glob("*.py"))))
     assert "self.dp_size == 2 and self.dp_comm is not None and rows >= 1" in model_src
     assert "self.dp_comm.reduce_scatter_bf16(moe_local_all, output=moe_red)" in model_src
     assert "self.tp_comm.all_reduce_bf16(moe_red, output=moe_red)" in model_src
@@ -3754,7 +3753,7 @@ def test_ascend950_wave17_ccu_ep8_sp_moe_and_pack_alignment() -> None:
 
     models_dir = Path(__file__).resolve().parents[1] / "xengine_worker" / "models"
     triton_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend" / "triton_mhc").glob("*.py")))
-    backbone_src = (models_dir / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    backbone_src = "\n".join(p.read_text(encoding="utf-8") for p in (models_dir / "deepseek_v41_ascend.py", *sorted((models_dir / "_deepseek_v41_ascend").glob("*.py"))))
     dspark_src = (models_dir / "deepseek_v41_ascend_dspark.py").read_text(encoding="utf-8")
     assert "def _run_dp_ep_moe_block(" in backbone_src
     assert (
@@ -3815,7 +3814,7 @@ def test_ascend_950pr_wave19_dyn_spec_blockdiag_woa_and_aux_mhc() -> None:
 
     root = Path(__file__).resolve().parents[1] / "xengine_worker"
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((root / "kernels_ascend" / "dsv41_ascend_ops").glob("*.py")))
-    backbone_src = (root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    backbone_src = "\n".join(p.read_text(encoding="utf-8") for p in (root / "models" / "deepseek_v41_ascend.py", *sorted((root / "models" / "_deepseek_v41_ascend").glob("*.py"))))
     dspark_src = (root / "models" / "deepseek_v41_ascend_dspark.py").read_text(encoding="utf-8")
     assert "num_seqs >= 1" in ops_src
     assert "self.verify_graphs_high_batch" in backbone_src
@@ -3878,7 +3877,7 @@ def test_ascend_950pr_wave20_qkv1280_1pass_router_and_native_moe_scale_contract(
     root = Path(__file__).resolve().parents[1] / "xengine_worker"
     triton_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((root / "kernels_ascend" / "triton_mhc").glob("*.py")))
     ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((root / "kernels_ascend" / "dsv41_ascend_ops").glob("*.py")))
-    backbone_src = (root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    backbone_src = "\n".join(p.read_text(encoding="utf-8") for p in (root / "models" / "deepseek_v41_ascend.py", *sorted((root / "models" / "_deepseek_v41_ascend").glob("*.py"))))
     dspark_src = (root / "models" / "deepseek_v41_ascend_dspark.py").read_text(encoding="utf-8")
     assert "def _dsv41_router_fused_topk_kernel(" in triton_src
     assert "def _qkv_norm_rope_scatter_kernel(" in triton_src
@@ -4799,7 +4798,7 @@ def test_ascend_950pr_wave22_hier_sys_shared_reduction_and_fallback_contracts() 
     # 2. Source contract checks on `deepseek_v41_ascend.py`, `_deepseek_v41_ascend_weights.py`,
     #    `triton_mhc.py`, and `dsv41_ascend_ops.py`
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    model_src = "\n".join(p.read_text(encoding="utf-8") for p in (worker_root / "models" / "deepseek_v41_ascend.py", *sorted((worker_root / "models" / "_deepseek_v41_ascend").glob("*.py"))))
     weights_src = (worker_root / "models" / "_deepseek_v41_ascend_weights.py").read_text(
         encoding="utf-8"
     )
@@ -4887,7 +4886,7 @@ def test_ascend_950pr_wave23_ccu_auto_default_and_source_contracts(
     assert "HCCL_OP_EXPANSION_MODE" not in os.environ
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    model_src = "\n".join(p.read_text(encoding="utf-8") for p in (worker_root / "models" / "deepseek_v41_ascend.py", *sorted((worker_root / "models" / "_deepseek_v41_ascend").glob("*.py"))))
     weights_src = (worker_root / "models" / "_deepseek_v41_ascend_weights.py").read_text(
         encoding="utf-8"
     )
@@ -4907,27 +4906,22 @@ def test_ascend_950pr_wave23_ccu_auto_default_and_source_contracts(
 
     model_tree = ast.parse(model_src)
     weights_tree = ast.parse(weights_src)
-    runner_cls = next(
-        n
-        for n in model_tree.body
-        if isinstance(n, ast.ClassDef) and n.name == "DeepSeekV41AscendStepRunner"
-    )
+    runner_classes = [
+        n for n in model_tree.body
+        if isinstance(n, ast.ClassDef) and (n.name == "DeepSeekV41AscendStepRunner" or n.name.startswith("_DeepSeekV41"))
+    ]
+    assert any(n.name == "DeepSeekV41AscendStepRunner" for n in runner_classes)
     loader_fns = [
-        n
-        for n in weights_tree.body
+        n for n in weights_tree.body
         if isinstance(n, ast.FunctionDef)
-        and n.name
-        in {
-            "init_deepseek_v41_ascend_synthetic_weights",
-            "load_deepseek_v41_ascend_safetensors_weights",
-        }
+        and n.name in {"init_deepseek_v41_ascend_synthetic_weights", "load_deepseek_v41_ascend_safetensors_weights"}
     ]
     assert len(loader_fns) == 2
     defined_attrs: set[str] = {
-        n.name for n in runner_cls.body if isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef)
+        m.name for c in runner_classes for m in c.body if isinstance(m, ast.FunctionDef | ast.AsyncFunctionDef)
     }
     read_attrs: set[str] = set()
-    for root_node in (runner_cls, *loader_fns):
+    for root_node in (*runner_classes, *loader_fns):
         for node in ast.walk(root_node):
             if (
                 isinstance(node, ast.Attribute)
@@ -5083,7 +5077,7 @@ def test_ascend_950pr_wave24_kv_fp8_config_and_persistent_guards(
     assert AscendRuntimeConfig.from_env().enable_kv_fp8 is True
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    model_src = "\n".join(p.read_text(encoding="utf-8") for p in (worker_root / "models" / "deepseek_v41_ascend.py", *sorted((worker_root / "models" / "_deepseek_v41_ascend").glob("*.py"))))
     dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
         encoding="utf-8"
     )
@@ -5390,7 +5384,7 @@ def test_ascend_950pr_wave26_dp2_sampling_prefill_graph_and_fp8_sfa_guards() -> 
     assert WorkerRuntimeConfig.from_env({}).ascend.graph_tiers == cfg.graph_tiers
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    model_src = "\n".join(p.read_text(encoding="utf-8") for p in (worker_root / "models" / "deepseek_v41_ascend.py", *sorted((worker_root / "models" / "_deepseek_v41_ascend").glob("*.py"))))
     dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
         encoding="utf-8"
     )
@@ -5555,7 +5549,7 @@ def test_ascend_950pr_wave27_subtiled_prefill_fp8_chunk0_and_64k_indexer() -> No
     from xengine_worker.kernels_ascend import dsv41_ascend_ops as ops
 
     worker_root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    model_src = (worker_root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
+    model_src = "\n".join(p.read_text(encoding="utf-8") for p in (worker_root / "models" / "deepseek_v41_ascend.py", *sorted((worker_root / "models" / "_deepseek_v41_ascend").glob("*.py"))))
     dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
         encoding="utf-8"
     )
