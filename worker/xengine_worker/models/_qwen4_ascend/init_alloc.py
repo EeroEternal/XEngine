@@ -22,6 +22,7 @@ from xengine_worker.ascend_config import (
 )
 from xengine_worker.env_config import WorkerRuntimeConfig
 from xengine_worker.exec_audit import ExecutionPathAuditor
+from xengine_worker.kernels_ascend.aclrt_runtime import detect_cann_version
 from xengine_worker.kernels_ascend.dsv41_ascend_ops import (
     get_ascend_op_dispatch,
     get_ascend_ops_extension,
@@ -153,7 +154,10 @@ class _Qwen4InitAllocMixin:
         self._fia_paged_allowed = self._fia_allowed and fia_supports_block_size(
             self.page_block_tokens, soc_version=self._soc_version
         )
-        self._chunk_gdn_allowed = chunk_gdn_supported(self._soc_version)
+        self._cann_version = detect_cann_version()
+        self._chunk_gdn_allowed = chunk_gdn_supported(
+            self._soc_version, cann_version=self._cann_version
+        )
         self._qsa_splitk_allowed = qwen4_qsa_splitk_supported(self._soc_version)
         pin_process_to_device_numa(self.rank)
 

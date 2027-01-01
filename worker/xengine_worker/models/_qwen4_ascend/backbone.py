@@ -96,13 +96,20 @@ class _Qwen4BackboneMixin(_Qwen4BackboneQsaMixin):
             or (fia_sparse_ws is not None)
             or (fia_sparse_tiled_ws is not None)
         )
-        use_chunk_gdn = (
+        use_apc_chunk_gdn = (
+            apc_plan is not None
+            and not is_graph_step
+            and req_slots_list is not None
+            and q_lens_list is not None
+            and start_pos_list is not None
+        )
+        use_chunk_gdn = use_apc_chunk_gdn or (
             self.has_chunk_gdn
             and not is_graph_step
             and req_slots_list is not None
             and q_lens_list is not None
             and start_pos_list is not None
-            and (rows >= 64 or apc_plan is not None)
+            and rows >= 64
         )
         use_wy_prefill = (
             self.use_wy_gdn_prefill
@@ -135,7 +142,7 @@ class _Qwen4BackboneMixin(_Qwen4BackboneQsaMixin):
         )
         gdn_seq_lens_npu: torch.Tensor | None = (
             torch.tensor([int(ql) for ql in q_lens_list], dtype=torch.int32, device=self.device)
-            if use_chunk_gdn and q_lens_list is not None
+            if use_chunk_gdn and self.has_chunk_gdn and q_lens_list is not None
             else None
         )
         use_eager_verify_contig_fia = (
@@ -648,6 +655,8 @@ class _Qwen4BackboneMixin(_Qwen4BackboneQsaMixin):
                             apc_plan.gdn_chunk_plans if apc_plan is not None else None
                         ),
                         apc_gdn_all_wy=(apc_plan.gdn_all_wy if apc_plan is not None else False),
+                        allow_cann_chunk_gdn=self.has_chunk_gdn,
+                        positions_npu=positions_npu,
                     )
                 elif wy_prefill_plan is not None and self._apc_gdn_graph_cache is not None:
                     gdn_out_2d = qwen4_gdn_wy_prefill_npu(

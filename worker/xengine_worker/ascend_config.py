@@ -14,6 +14,7 @@ from collections.abc import Callable, Mapping, MutableMapping, Sequence
 from dataclasses import dataclass
 import os
 from pathlib import Path
+import re
 from typing import Any
 
 import numpy as np
@@ -532,14 +533,22 @@ def fia_supports_block_size(block_size: int, *, soc_version: str) -> bool:
     return True
 
 
-def chunk_gdn_supported(soc_version: str) -> bool:
-    """Return True if CANN `npu_chunk_gated_delta_rule` is safe on `soc_version`.
+_CANN_930_RE = re.compile(r"(?:^|[^0-9])9\.3\.0(?:[^0-9]|$)")
 
-    On Ascend 950 (`dav_3510`, CANN 9.3.0.P253), `aclnnChunkGatedDeltaRule` segfaults
-    inside native `torch_npu._C` on `DT_INT32` `actual_seq_lengths`; fall back to
-    the Ascend C AOT GDN prefill recurrence path.
+
+def chunk_gdn_supported(soc_version: str, cann_version: str = "") -> bool:
+    """Return True if CANN `npu_chunk_gated_delta_rule` is safe on `soc_version` and `cann_version`.
+
+    On CANN 9.3.0 (observed on Ascend 950 `9.3.0.P253` and Ascend 910C `Ascend910_9392`
+    `9.3.0.P257`), `aclnnChunkGatedDeltaRule` rejects `DT_INT64` / CPU `actual_seq_lengths`
+    and segfaults inside native `torch_npu._C` on `DT_INT32` NPU `actual_seq_lengths`.
+    Fall back to the Pure-BMM / Cube WY-128 NPUGraph and Ascend C AOT GDN recurrence paths.
     """
-    return not str(soc_version).startswith("Ascend950")
+    if str(soc_version).startswith("Ascend950"):
+        return False
+    if cann_version and _CANN_930_RE.search(str(cann_version)) is not None:
+        return False
+    return True
 
 
 def qwen4_mix_w8a8_supported(soc_version: str) -> bool:

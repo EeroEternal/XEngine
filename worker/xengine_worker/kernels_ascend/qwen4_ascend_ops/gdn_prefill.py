@@ -630,10 +630,10 @@ def qwen4_gdn_chunk_prefill_npu(
     apc_gdn_graph_cache: Qwen4ApcGdnGraphCache | None = None,
     apc_gdn_chunk_plans: list[list[tuple[str, int, int, int, int, int, torch.Tensor | None]]] | None = None,
     apc_gdn_all_wy: bool = False,
+    allow_cann_chunk_gdn: bool = True,
+    positions_npu: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Prefill GDN via CANN `npu_chunk_gated_delta_rule` (Cube+Vector) or Fused Parallel-Scan WY."""
-    import torch_npu
-
+    """Prefill GDN via CANN `npu_chunk_gated_delta_rule` (Cube+Vector), Fused WY, or AOT recurrence."""
     total_tokens = int(qkv_conv.shape[0])
     device = qkv_conv.device
     scale = 128.0**-0.5
@@ -720,6 +720,171 @@ def qwen4_gdn_chunk_prefill_npu(
                 last_valid_seg_idx = seg_count - 1
             ssm_states[slot].copy_(cache.s_out_buf[last_valid_seg_idx])
         return out.view(total_tokens, n_v * 128)
+
+    if not allow_cann_chunk_gdn:
+        out = (
+            out_buf[:total_tokens]
+            if out_buf is not None
+            else torch.empty((total_tokens, n_v, 128), dtype=torch.bfloat16, device=device)
+        )
+
+        def _run_aot_segment(
+            slot: int,
+            seg_beg: int,
+            seg_end: int,
+            seg_start_pos: int,
+            ckpt_id: int,
+        ) -> None:
+            seg_len = seg_end - seg_beg
+            if seg_len <= 0:
+                return
+            qsl_1 = torch.tensor([0, seg_len], dtype=torch.int32, device=device)
+            slot_1 = torch.tensor([slot], dtype=torch.int32, device=device)
+            pos_seg = (
+                positions_npu[seg_beg:seg_end]
+                if positions_npu is not None
+                else torch.arange(
+                    seg_start_pos, seg_start_pos + seg_len, dtype=torch.int32, device=device
+                )
+            )
+            y_raw_seg = (
+                y_chunk_buf[:seg_len]
+                if y_chunk_buf is not None and y_chunk_buf.shape[0] >= seg_len
+                else None
+            )
+            ops.gdn_delta_recurrence_gated_norm(
+                qkv_conv[seg_beg:seg_end],
+                qkvzba[seg_beg:seg_end],
+                ssm_states,
+                a_log,
+                dt_bias,
+                norm_w,
+                out[seg_beg:seg_end],
+                qsl_1,
+                slot_1,
+                pos_seg,
+                num_seqs=1,
+                n_k=n_k,
+                n_v=n_v,
+                conv_dim=conv_dim,
+                eps=eps,
+                gate_is_sigmoid=gate_is_sigmoid,
+                is_decode=False,
+                y_raw=y_raw_seg,
+                v_splits=1,
+            )
+            if ckpt_id >= 0 and apc_save_ssm_states is not None:
+                apc_save_ssm_states[ckpt_id].copy_(ssm_states[slot])
+
+        if apc_gdn_segments is not None and apc_save_ssm_states is not None:
+            use_wy_cache = (
+                apc_gdn_graph_cache is not None
+                and apc_gdn_graph_cache.use_wy_fused_io
+                and bool(apc_gdn_graph_cache.graphs)
+                and apc_gdn_chunk_plans is not None
+                and len(apc_gdn_chunk_plans) == len(apc_gdn_segments)
+            )
+            if use_wy_cache:
+                assert apc_gdn_graph_cache is not None and apc_gdn_chunk_plans is not None
+                cache = apc_gdn_graph_cache
+                if cache.wy_chunk_keep_mask is not None:
+                    cache.wy_chunk_keep_mask.fill_(1.0)
+                wy_k_set = getattr(cache, "wy_k_set", ())
+                for (slot, spos, segments), chunk_plan in zip(
+                    apc_gdn_segments, apc_gdn_chunk_plans, strict=True
+                ):
+                    seq_beg = segments[0][0] if segments else 0
+                    state_in_cache = False
+                    has_prior_state = spos > 0
+                    for mode, seg_idx, seg_count, graph_k, n_ckpts, contig_cid0, ckpt_idx_t in chunk_plan:
+                        if mode == "wy" and graph_k in wy_k_set:
+                            b0 = segments[seg_idx][0]
+                            b1 = segments[seg_idx + seg_count - 1][1]
+                            n_tok = b1 - b0
+                            if not state_in_cache:
+                                if not has_prior_state:
+                                    cache.s_in_buf.zero_()
+                                else:
+                                    cache.s_in_buf[0].copy_(ssm_states[slot])
+                            ops.gdn_wy_pack_from_conv(
+                                qkv_conv[b0:b1],
+                                qkvzba[b0:b1],
+                                a_log,
+                                dt_bias,
+                                cache.wy_q_nk,
+                                cache.wy_k_nk,
+                                cache.wy_k_beta,
+                                cache.wy_v_beta,
+                                cache.wy_k_decay,
+                                cache.wy_q_decay,
+                                cache.wy_g_cum,
+                                cache.wy_beta,
+                                cache.wy_g_last_exp,
+                                g_diag16_out=cache.wy_g_diag16 if cache.use_wy_cube_scan else None,
+                                valid_tokens=n_tok,
+                                n_chunks=graph_k,
+                                n_k=n_k,
+                                n_v=n_v,
+                                conv_dim=conv_dim,
+                                scale=scale,
+                            )
+                            cache.graphs[graph_k].replay()
+                            ops.gdn_wy_unpack_add_rmsnorm_gated(
+                                cache.wy_y1,
+                                None if cache.use_wy_cube_scan else cache.wy_y2,
+                                qkvzba[b0:b1],
+                                norm_w,
+                                out[b0:b1],
+                                valid_tokens=n_tok,
+                                n_chunks=graph_k,
+                                n_v=n_v,
+                                conv_dim=conv_dim,
+                                eps=eps,
+                                gate_is_sigmoid=gate_is_sigmoid,
+                            )
+                            if n_ckpts == 1 and contig_cid0 >= 0:
+                                apc_save_ssm_states[contig_cid0].copy_(cache.s_out_buf[0])
+                            elif n_ckpts > 1 and contig_cid0 >= 0:
+                                apc_save_ssm_states[contig_cid0 : contig_cid0 + n_ckpts].copy_(
+                                    cache.s_out_buf[:n_ckpts]
+                                )
+                            elif n_ckpts > 0 and ckpt_idx_t is not None:
+                                apc_save_ssm_states.index_copy_(
+                                    0,
+                                    ckpt_idx_t,
+                                    cache.s_out_buf[:n_ckpts].to(apc_save_ssm_states.dtype),
+                                )
+                            if seg_count < graph_k or cache.use_wy_cube_scan:
+                                cache.s_in_buf[0].copy_(cache.s_out_buf[seg_count - 1])
+                            state_in_cache = True
+                            has_prior_state = True
+                        else:
+                            seg_beg, seg_end, ckpt_id, _ = segments[seg_idx]
+                            if state_in_cache:
+                                ssm_states[slot].copy_(cache.s_in_buf[0])
+                                state_in_cache = False
+                            _run_aot_segment(
+                                slot, seg_beg, seg_end, spos + (seg_beg - seq_beg), ckpt_id
+                            )
+                            has_prior_state = True
+                    if state_in_cache:
+                        ssm_states[slot].copy_(cache.s_in_buf[0])
+            else:
+                for slot, spos, segments in apc_gdn_segments:
+                    seq_beg = segments[0][0] if segments else 0
+                    for seg_beg, seg_end, ckpt_id, _ in segments:
+                        _run_aot_segment(
+                            slot, seg_beg, seg_end, spos + (seg_beg - seq_beg), ckpt_id
+                        )
+        else:
+            beg = 0
+            for slot, ql, spos in zip(req_slots_list, q_lens_list, start_pos_list, strict=True):
+                end = beg + int(ql)
+                _run_aot_segment(int(slot), beg, end, int(spos), -1)
+                beg = end
+        return out.view(total_tokens, n_v * 128)
+
+    import torch_npu
 
     q_l2 = (
         q_l2_buf[:total_tokens]
@@ -1058,6 +1223,7 @@ def build_qwen4_wy_prefill_plan(
         start_pos_list,
         graph_ks=tuple(cache.graphs.keys()),
         chunk_tokens=cache.node_tokens,
+        allow_multi_seq=cache.enable_batched_multi_seq,
     )
     dev = cache.device
     staged: list[Qwen4WyPrefillGroup] = []
