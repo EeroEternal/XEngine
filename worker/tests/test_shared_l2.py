@@ -168,3 +168,45 @@ def test_shared_l2_rejects_removed_nebula_kv_backend() -> None:
                 world_size=1,
                 config=cfg,
             )
+
+
+@pytest.mark.parametrize(
+    "chunks", [(129,), (1, 1), (1,)], ids=["multi-chunk", "consecutive", "close"]
+)
+def test_cuda_pull_stage_lifetime(tmp_path: Path, chunks: tuple[int, ...]) -> None:
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available():
+        pytest.skip("requires CUDA")
+    from xengine_worker.shared_l2 import FileMockL2Backend, SharedL2Config, SharedL2KvClient
+
+    backend = FileMockL2Backend(tmp_path)
+    count = sum(chunks)
+    device = torch.device("cuda")
+    dst = torch.zeros((count, 32), dtype=torch.uint8, device=device)
+    client = SharedL2KvClient(
+        [dst],
+        total_hbm_blocks=count,
+        device=device,
+        rank=0,
+        world_size=1,
+        config=SharedL2Config(),
+        backend=backend,
+    )
+    keys = [str(i) for i in range(count)]
+    try:
+        for i, key in enumerate(keys):
+            backend._path_for(client._full_key(key)).write_bytes(bytes([i + 1]) * 32)
+        # Keep H2D behind outstanding work while the host issues the next pull.
+        torch.cuda._sleep(80_000_000)
+        start = 0
+        for size in chunks:
+            end = start + size
+            assert client.pull_prefix_into_hbm(range(start, end), keys[start:end]) == size
+            start = end
+    finally:
+        client.close()
+    # A released registration may immediately be reused by the host.
+    if chunks == (1,):
+        client._pull_stage.fill_(0)
+    expected = torch.arange(1, count + 1, dtype=torch.uint8).view(-1, 1).expand(-1, 32)
+    assert torch.equal(dst.cpu(), expected)
