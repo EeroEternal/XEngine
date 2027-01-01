@@ -63,6 +63,7 @@ mod kv_events;
 mod metrics;
 mod tokenize;
 mod version;
+mod vllm_compat;
 
 use self::auth::*;
 use self::cli::is_deepseek_v41_dir;
@@ -764,6 +765,14 @@ pub fn run(argv: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             args.kv_cache_dtype,
             args.enable_prefix_caching,
         );
+        println!(
+            "{}",
+            vllm_compat::format_serve_startup_summary_with_env(&args, |key| std::env::var(key)
+                .ok())
+        );
+        if let Some(reason) = args.auto_mtp_disabled_reason.as_deref() {
+            eprintln!("xengine_serve WARN: Qwen4 Ascend auto-MTP disabled ({reason})");
+        }
 
         // Pre-warm `VocabConstraintIndex` in parallel with GPU/NPU worker startup so the first
         // structured-output / JSON tool-calling request never pays multi-second cold BPE indexing.

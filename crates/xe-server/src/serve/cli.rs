@@ -4,8 +4,8 @@
 use super::*;
 
 pub const SERVE_USAGE: &str = "xengine serve — persistent OpenAI-compatible HTTP/SSE engine\n\
-Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
-  --model-dir PATH               Model weights & tokenizer.json directory (required)\n\
+Usage: xengine serve [--model-dir <PATH> | <MODEL_PATH>] [OPTIONS]\n\
+  --model-dir PATH               Model weights & tokenizer.json directory (required; aliases: positional <PATH>, --model)\n\
   --served-model-name ID         Model ID exposed on /v1/models (default: directory basename)\n\
   --host IP                      Bind address (default: 127.0.0.1)\n\
   --port PORT                    Bind port (default: 43537)\n\
@@ -18,14 +18,14 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --enable-sleep-mode            Enable POST /admin/sleep and /admin/wake VMM memory saver endpoints (default: disabled)\n\
   --allow-remote-metrics         Allow unauthenticated non-loopback GET /metrics (default: enabled)\n\
   --no-allow-remote-metrics      Restrict unauthenticated GET /metrics to loopback (or XENGINE_ALLOW_REMOTE_METRICS=0)\n\
-  --world-size N                 GPU TP workers, 1..=16 (default: 8)\n\
+  --world-size N                 GPU TP workers, 1..=16 (default: 8; aliases: --tensor-parallel-size, -tp)\n\
   --attention-dp-width N         Attention DP group width, 1|2|4 (auto on Ascend DP2xTP4)\n\
   --gpu-memory-utilization F     KV page calibration factor in (0.0, 1.0] (default: 0.95)\n\
   --max-model-len N              Max total prompt + output tokens (default: 32768)\n\
-  --max-seqs N                   Max concurrent sequences, 1..=128 (default: 128)\n\
-  --max-step-tokens N            Max tokens per step >= max-seqs (default: 4096)\n\
+  --max-seqs N                   Max concurrent sequences, 1..=128 (default: 128; alias: --max-num-seqs)\n\
+  --max-step-tokens N            Max tokens per step >= max-seqs (default: 4096; alias: --max-num-batched-tokens)\n\
   --max-prefill-chunk N          Max prefill chunk tokens (default: 2048)\n\
-  --page-block-tokens N          Physical KV page size (default: 128 on deepseek_v41, 16 otherwise)\n\
+  --page-block-tokens N          Physical KV page size (default: 128 on deepseek_v41, 16 otherwise; alias: --block-size)\n\
   --num-kv-pages N               Explicit physical KV pages per GPU (overrides calibration)\n\
   --kv-cache-dtype DTYPE         KV dtype auto|fp8|bf16 (default: auto)\n\
   --tokenizer-mode MODE          auto | deepseek_v41 | chatml | qwen4 | hy_v4_flash (default: auto)\n\
@@ -66,7 +66,7 @@ Usage: xengine serve --model-dir <PATH> [OPTIONS]\n\
   --shared-l2-local-hostname IP  Optional local advertise IP/hostname for Shared L2\n\
   --shared-l2-segment-mb MB      XCache payload or Mooncake segment in MiB (default: 4096)\n\
   --shared-l2-min-pull-tokens N  Min uncached tokens before Shared L2 pull probe (default: 512)\n\
-  --speculative-method METHOD    none | ngram | mtp | dspark | dfly2 (default: none)\n\
+  --speculative-method METHOD    none | ngram | mtp | dspark | dfly2 (default: none; JSON alias: --speculative-config)\n\
   --num-speculative-tokens K     Draft tokens per verify step, 1..=7\n\
   --spec-high-batch-threshold N  Active batch threshold for reduced speculative width (default: 0 = off)\n\
   --spec-high-batch-tokens K     Draft tokens per step when batch >= threshold (default: 0 = off)\n\
@@ -148,6 +148,7 @@ pub struct ServeArgs {
     pub allreduce_blocks_explicit: bool,
     pub allreduce_threads_explicit: bool,
     pub speculative: SpeculativeConfig,
+    pub auto_mtp_disabled_reason: Option<String>,
     pub swa_kv_pages_env: Option<usize>,
     pub disable_vision: bool,
     pub backend_env: Option<String>,
@@ -253,127 +254,91 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
         "--prompt-lookup-max",
         "--prompt-lookup-min",
     ];
-    const BOOL_FLAGS: &[&str] = &[
-        "--enable-prefix-caching",
-        "--no-enable-prefix-caching",
-        "--allow-remote-metrics",
-        "--no-allow-remote-metrics",
-        "--dynamic-prefill-budget",
-        "--no-dynamic-prefill-budget",
-        "--spec-mixed-prefill",
-        "--spec-greedy-only",
-        "--disable-vision",
-        "--no-disable-vision",
-        "--enable-hot-reload",
-        "--no-enable-hot-reload",
-        "--enable-sleep-mode",
-        "--no-enable-sleep-mode",
-        "--multi-tenant",
-        "--no-multi-tenant",
-    ];
     let mut values = BTreeMap::new();
+    let mut sources: BTreeMap<String, String> = BTreeMap::new();
     let mut index = 0;
     while index < argv.len() {
-        let flag = argv[index].as_str();
-        if flag == "--no-enable-prefix-caching" {
-            values.insert("--enable-prefix-caching".to_owned(), "false".to_owned());
-            index += 1;
-            continue;
-        }
-        if flag == "--enable-prefix-caching" {
-            values.insert("--enable-prefix-caching".to_owned(), "true".to_owned());
-            index += 1;
-            continue;
-        }
-        if flag == "--allow-remote-metrics" {
-            values.insert("--allow-remote-metrics".to_owned(), "true".to_owned());
-            index += 1;
-            continue;
-        }
-        if flag == "--no-allow-remote-metrics" {
-            values.insert("--allow-remote-metrics".to_owned(), "false".to_owned());
-            index += 1;
-            continue;
-        }
-        if flag == "--dynamic-prefill-budget" {
-            values.insert("--dynamic-prefill-budget".to_owned(), "true".to_owned());
-            index += 1;
-            continue;
-        }
-        if flag == "--no-dynamic-prefill-budget" {
-            values.insert("--dynamic-prefill-budget".to_owned(), "false".to_owned());
-            index += 1;
-            continue;
-        }
-        if matches!(flag, "--spec-mixed-prefill" | "--spec-greedy-only") {
-            values.insert(flag.to_owned(), "true".to_owned());
-            index += 1;
-            continue;
-        }
-        if flag == "--disable-vision" {
-            values.insert("--disable-vision".to_owned(), "true".to_owned());
-            index += 1;
-            continue;
-        }
-        if flag == "--no-disable-vision" {
-            values.insert("--disable-vision".to_owned(), "false".to_owned());
-            index += 1;
-            continue;
-        }
-        if flag == "--enable-hot-reload" {
-            values.insert("--enable-hot-reload".to_owned(), "true".to_owned());
-            index += 1;
-            continue;
-        }
-        if flag == "--no-enable-hot-reload" {
-            values.insert("--enable-hot-reload".to_owned(), "false".to_owned());
-            index += 1;
-            continue;
-        }
-        if flag == "--enable-sleep-mode" {
-            values.insert("--enable-sleep-mode".to_owned(), "true".to_owned());
-            index += 1;
-            continue;
-        }
-        if flag == "--no-enable-sleep-mode" {
-            values.insert("--enable-sleep-mode".to_owned(), "false".to_owned());
-            index += 1;
-            continue;
-        }
-        if matches!(flag, "--multi-tenant" | "--no-multi-tenant") {
-            values.insert(
-                "--multi-tenant".to_owned(),
-                if flag == "--multi-tenant" {
-                    "true"
-                } else {
-                    "false"
-                }
-                .to_owned(),
-            );
-            index += 1;
-            continue;
-        }
-        if !flag.starts_with("--") {
-            return Err(format!("unexpected positional argument `{flag}`"));
-        }
-        if !VALUE_FLAGS.contains(&flag) {
-            return Err(format!("unknown option `{flag}` for `serve`"));
-        }
-        let Some(value) = argv.get(index + 1) else {
-            return Err(format!("missing value for `{flag}`"));
+        let raw_token = argv[index].as_str();
+        let (flag, inline_value) = match super::vllm_compat::split_inline_flag(raw_token) {
+            Some((name, val)) => (name, Some(val)),
+            None => (raw_token, None),
         };
-        let is_known_flag = VALUE_FLAGS.contains(&value.as_str())
-            || BOOL_FLAGS.contains(&value.as_str())
-            || matches!(value.as_str(), "--help" | "-h");
-        let allows_dash_value = matches!(
-            flag,
-            "--api-key" | "--trusted-proxy-secret" | "--tenant-api-keys"
-        );
-        if is_known_flag || (!allows_dash_value && value.starts_with("--")) {
-            return Err(format!("missing value for `{flag}` (got `{value}`)"));
+        if let Some((canon, val)) = super::vllm_compat::canonical_bool_flag(flag) {
+            if inline_value.is_some() {
+                return Err(format!(
+                    "boolean flag `{flag}` does not take an inline value; pass `{flag}` without `=`"
+                ));
+            }
+            values.insert(canon.to_owned(), val.to_owned());
+            index += 1;
+            continue;
         }
-        values.insert(flag.to_owned(), value.clone());
-        index += 2;
+        if !flag.starts_with('-') {
+            if flag.trim().is_empty() {
+                return Err("unexpected empty positional argument".to_owned());
+            }
+            if let Some(prev_source) = sources.get("--model-dir") {
+                if prev_source == "<positional model>" {
+                    return Err(format!(
+                        "unexpected positional argument `{flag}` (model path already set)"
+                    ));
+                }
+                return Err(format!(
+                    "conflicting options `{prev_source}` and positional `{flag}` both set `--model-dir`; pass only one"
+                ));
+            }
+            super::vllm_compat::insert_with_alias_check(
+                &mut values,
+                &mut sources,
+                "--model-dir",
+                "<positional model>",
+                flag.to_owned(),
+            )?;
+            index += 1;
+            continue;
+        }
+        let canonical_flag = if VALUE_FLAGS.contains(&flag) {
+            Some(flag)
+        } else {
+            super::vllm_compat::canonical_value_alias(flag)
+        };
+        let is_spec_config = flag == "--speculative-config";
+        if canonical_flag.is_none() && !is_spec_config {
+            return Err(super::vllm_compat::unknown_option_error(flag));
+        }
+        let (value, step) = match inline_value {
+            Some("") => return Err(format!("missing value for `{flag}`")),
+            Some(val) => (val.to_owned(), 1usize),
+            None => {
+                let Some(next) = argv.get(index + 1) else {
+                    return Err(format!("missing value for `{flag}`"));
+                };
+                let is_known_flag = VALUE_FLAGS.contains(&next.as_str())
+                    || super::vllm_compat::canonical_bool_flag(next.as_str()).is_some()
+                    || super::vllm_compat::is_vllm_compat_flag(next.as_str())
+                    || matches!(next.as_str(), "--help" | "-h");
+                let allows_dash_value = matches!(
+                    canonical_flag,
+                    Some("--api-key" | "--trusted-proxy-secret" | "--tenant-api-keys")
+                );
+                if is_known_flag || (!allows_dash_value && next.starts_with("--")) {
+                    return Err(format!("missing value for `{flag}` (got `{next}`)"));
+                }
+                (next.clone(), 2usize)
+            }
+        };
+        if is_spec_config {
+            super::vllm_compat::apply_speculative_config_json(&value, &mut values, &mut sources)?;
+        } else if let Some(canon) = canonical_flag {
+            super::vllm_compat::insert_with_alias_check(
+                &mut values,
+                &mut sources,
+                canon,
+                flag,
+                value,
+            )?;
+        }
+        index += step;
     }
     Ok(values)
 }
@@ -706,6 +671,12 @@ impl ServeArgs {
             .get("--kv-cache-dtype")
             .cloned()
             .unwrap_or_else(|| "auto".to_owned());
+        if kv_cache_dtype == "fp8_e5m2" {
+            return Err(
+                "--kv-cache-dtype `fp8_e5m2` is not supported (XEngine FP8 KV uses E4M3 via `fp8` / `fp8_e4m3` on deepseek_v41, and `bf16` / `bfloat16` on BF16 runners)"
+                    .to_owned(),
+            );
+        }
         if !matches!(
             kv_cache_dtype.as_str(),
             "auto" | "fp8" | "fp8_e4m3" | "bf16" | "bfloat16"
@@ -918,11 +889,20 @@ impl ServeArgs {
         if ready_timeout_secs == 0 || step_timeout_secs == 0 {
             return Err("--ready-timeout-secs and --step-timeout-secs must be positive".to_owned());
         }
-        let auto_qwen4_ascend_mtp = !values.contains_key("--speculative-method")
+        let auto_qwen4_ascend_mtp_eligible = !values.contains_key("--speculative-method")
             && is_qwen4
             && is_ascend_backend
-            && model_has_qwen4_mtp(&model_dir)
-            && max_step_tokens >= max_seqs.saturating_mul(4);
+            && model_has_qwen4_mtp(&model_dir);
+        let auto_qwen4_ascend_mtp =
+            auto_qwen4_ascend_mtp_eligible && max_step_tokens >= max_seqs.saturating_mul(4);
+        let auto_mtp_disabled_reason = if auto_qwen4_ascend_mtp_eligible && !auto_qwen4_ascend_mtp {
+            Some(format!(
+                "max_step_tokens ({max_step_tokens}) < 4 * max_seqs ({}) — raise --max-step-tokens or lower --max-seqs, or pass --speculative-method mtp explicitly",
+                max_seqs.saturating_mul(4)
+            ))
+        } else {
+            None
+        };
         let speculative_method = match values
             .get("--speculative-method")
             .map(String::as_str)
@@ -1450,6 +1430,7 @@ impl ServeArgs {
             allreduce_blocks_explicit: values.contains_key("--allreduce-blocks"),
             allreduce_threads_explicit: values.contains_key("--allreduce-threads"),
             speculative,
+            auto_mtp_disabled_reason,
             swa_kv_pages_env,
             disable_vision,
             backend_env: normalized_backend,

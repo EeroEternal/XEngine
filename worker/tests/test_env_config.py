@@ -819,3 +819,58 @@ def test_graph_ptr_guard(env, expected) -> None:
     cfg = WorkerRuntimeConfig.from_env(env)
     assert cfg.graph_ptr_guard is expected
     assert f"graph_ptr_guard={int(expected)} " in cfg.format_log_line()
+
+
+def test_apply_ascend_runtime_env_defaults_uses_setdefault_semantics() -> None:
+    from xengine_worker.ascend_config import (
+        DEFAULT_ASCEND_NPU_ALLOC_CONF,
+        DEFAULT_ASCEND_TASK_QUEUE_ENABLE,
+        apply_ascend_runtime_env_defaults,
+    )
+
+    # Empty / whitespace env gets safe defaults; HCCL_BUFFSIZE is intentionally untouched.
+    env: dict[str, str] = {"TASK_QUEUE_ENABLE": "  "}
+    applied = apply_ascend_runtime_env_defaults(env)
+    assert applied == {
+        "TASK_QUEUE_ENABLE": DEFAULT_ASCEND_TASK_QUEUE_ENABLE,
+        "PYTORCH_NPU_ALLOC_CONF": DEFAULT_ASCEND_NPU_ALLOC_CONF,
+    }
+    assert env["TASK_QUEUE_ENABLE"] == "1"
+    assert env["PYTORCH_NPU_ALLOC_CONF"] == "expandable_segments:True"
+    assert "HCCL_BUFFSIZE" not in env
+
+    # Explicit user overrides always win (via WorkerRuntimeConfig wrapper too).
+    user_env = {
+        "TASK_QUEUE_ENABLE": "0",
+        "PYTORCH_NPU_ALLOC_CONF": "max_split_size_mb:256",
+        "HCCL_BUFFSIZE": "512",
+    }
+    cfg = WorkerRuntimeConfig.from_env({"XENGINE_BACKEND": "ascend"})
+    assert cfg.apply_ascend_runtime_env_defaults(user_env) == {}
+    assert user_env == {
+        "TASK_QUEUE_ENABLE": "0",
+        "PYTORCH_NPU_ALLOC_CONF": "max_split_size_mb:256",
+        "HCCL_BUFFSIZE": "512",
+    }
+
+
+def test_format_log_line_includes_ascend_summary_only_on_ascend() -> None:
+    cuda_cfg = WorkerRuntimeConfig.from_env({"XENGINE_BACKEND": "sm120"})
+    cuda_line = cuda_cfg.format_log_line(environ={})
+    assert "ascend_moe=" not in cuda_line
+    assert "hccl_buffsize=" not in cuda_line
+
+    ascend_cfg = WorkerRuntimeConfig.from_env(
+        {"XENGINE_BACKEND": "ascend", "XENGINE_ASCEND_MOE_BACKEND": "grouped_matmul"}
+    )
+    ascend_default_line = ascend_cfg.format_log_line(environ={})
+    assert "ascend_moe=grouped_matmul" in ascend_default_line
+    assert "hccl_buffsize=128(default)" in ascend_default_line
+    assert "task_queue_enable=1(default)" in ascend_default_line
+    assert "npu_alloc_conf=expandable_segments:True(default)" in ascend_default_line
+
+    ascend_custom_line = ascend_cfg.format_log_line(
+        environ={"HCCL_BUFFSIZE": "512", "TASK_QUEUE_ENABLE": "1"}
+    )
+    assert "hccl_buffsize=512 " in ascend_custom_line
+    assert "task_queue_enable=1 " in ascend_custom_line

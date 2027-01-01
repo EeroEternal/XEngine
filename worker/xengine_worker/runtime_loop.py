@@ -514,6 +514,12 @@ class RuntimeLoop:
         try:
             self.model_type = _probe_model_type(args.model_dir)
             if args.model_dir:
+                if self.runtime_config.is_ascend_backend() or (
+                    self.runtime_config.backend == "auto"
+                    and Path("/dev/davinci_manager").exists()
+                ):
+                    self.runtime_config.apply_ascend_runtime_env_defaults()
+
                 import torch
 
                 with suppress(ImportError):
@@ -642,7 +648,9 @@ class RuntimeLoop:
                 self.runtime_config = _apply_sail_ar_cli_overrides(
                     self.runtime_config, args, is_sail=is_sail
                 )
-                effective_config_line = self.runtime_config.format_log_line()
+                effective_config_line = self.runtime_config.format_log_line(
+                    npu_available=use_ascend
+                )
                 if args.rank == 0 and effective_config_line != logged_config_line:
                     print(effective_config_line, flush=True)
                 self._hot_reload = HotReloadManager()

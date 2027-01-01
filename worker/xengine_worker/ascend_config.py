@@ -27,6 +27,34 @@ VALID_ASCEND_P2P_BOOTSTRAP_MODES = frozenset({"auto", "file", "hccl"})
 ASCEND_950_PCI_VENDOR = "0x19e5"
 ASCEND_950_PCI_DEVICE = "0xd806"
 
+# Safe bare-metal Ascend defaults matching deploy/docker/Dockerfile.ascend.
+# TASK_QUEUE_ENABLE=2 fails torch.npu.graph capture (ERR00007) on CANN 9.2/9.3.
+# HCCL_BUFFSIZE is intentionally left at the 128 MiB default in hccl_collectives.py
+# so tight 64 GiB / multi-communicator topologies do not OOM.
+DEFAULT_ASCEND_TASK_QUEUE_ENABLE = "1"
+DEFAULT_ASCEND_NPU_ALLOC_CONF = "expandable_segments:True"
+
+
+def apply_ascend_runtime_env_defaults(
+    environ: MutableMapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Apply safe Ascend runtime env defaults using setdefault semantics (user values win).
+
+    Must run before `import torch_npu` so CANN / PyTorch NPU allocator initialization
+    observes the defaults on bare-metal launches. Returns a dict of variables applied.
+    """
+    target = os.environ if environ is None else environ
+    applied: dict[str, str] = {}
+    for key, default_val in (
+        ("TASK_QUEUE_ENABLE", DEFAULT_ASCEND_TASK_QUEUE_ENABLE),
+        ("PYTORCH_NPU_ALLOC_CONF", DEFAULT_ASCEND_NPU_ALLOC_CONF),
+    ):
+        existing = target.get(key)
+        if existing is None or not existing.strip():
+            target[key] = default_val
+            applied[key] = default_val
+    return applied
+
 
 def host_has_ascend_950_npu(sysfs_root: Path | None = None) -> bool:
     """Return True when PCI sysfs exposes an Ascend 950 (`0x19e5:0xd806`) NPU."""
@@ -385,6 +413,12 @@ class AscendRuntimeConfig:
             f"ascend_disable_fia={int(self.disable_fia)} "
             f"ascend_p2p_boot={self.p2p_bootstrap_mode}"
         )
+
+    @staticmethod
+    def apply_runtime_env_defaults(
+        environ: MutableMapping[str, str] | None = None,
+    ) -> dict[str, str]:
+        return apply_ascend_runtime_env_defaults(environ)
 
 
 def select_dspark_draft_bucket(num_seqs: int, draft_buckets: Sequence[int]) -> int:

@@ -1297,3 +1297,33 @@ fn online_adaptive_verify_honors_disabled_advisory_shadow_and_policy_table_hard_
         0
     );
 }
+
+#[test]
+fn ascend_worker_env_defaults_apply_only_on_ascend_and_preserve_user_overrides() {
+    use std::ffi::OsString;
+
+    assert!(ascend_worker_env_defaults(false, |_| None).is_empty());
+
+    let unset = ascend_worker_env_defaults(true, |_| None);
+    assert_eq!(
+        unset,
+        vec![
+            ("TASK_QUEUE_ENABLE", "1"),
+            ("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True"),
+        ]
+    );
+
+    let whitespace_only = ascend_worker_env_defaults(true, |k| match k {
+        "TASK_QUEUE_ENABLE" => Some(OsString::from("   ")),
+        "PYTORCH_NPU_ALLOC_CONF" => Some(OsString::from("max_split_size_mb:128")),
+        _ => None,
+    });
+    assert_eq!(whitespace_only, vec![("TASK_QUEUE_ENABLE", "1")]);
+
+    let explicit = ascend_worker_env_defaults(true, |k| match k {
+        "TASK_QUEUE_ENABLE" => Some(OsString::from("0")),
+        "PYTORCH_NPU_ALLOC_CONF" => Some(OsString::from("expandable_segments:False")),
+        _ => None,
+    });
+    assert!(explicit.is_empty());
+}

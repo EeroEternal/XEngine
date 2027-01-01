@@ -1106,6 +1106,13 @@ fn spawn_workers(
         if std::env::var_os("NCCL_IB_DISABLE").is_none() {
             command.env("NCCL_IB_DISABLE", "1");
         }
+        for (key, val) in
+            ascend_worker_env_defaults(crate::is_effective_ascend_backend_from_env(), |key| {
+                std::env::var_os(key)
+            })
+        {
+            command.env(key, val);
+        }
         if let Some(max_model_len) = config.launch.max_model_len {
             command.env("XENGINE_MAX_MODEL_LEN", max_model_len.to_string());
         }
@@ -1419,6 +1426,30 @@ fn verify_rank_ready_state(
         )));
     }
     Ok(())
+}
+
+/// Return safe bare-metal Ascend worker env defaults matching `Dockerfile.ascend` using
+/// setdefault semantics (non-empty user values always win). `HCCL_BUFFSIZE` is intentionally
+/// omitted so `hccl_collectives.py`'s 128 MiB default remains the HBM-safe baseline.
+pub(super) fn ascend_worker_env_defaults(
+    is_ascend_backend: bool,
+    env_lookup: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<(&'static str, &'static str)> {
+    if !is_ascend_backend {
+        return Vec::new();
+    }
+    let mut defaults = Vec::with_capacity(2);
+    for (key, val) in [
+        ("TASK_QUEUE_ENABLE", "1"),
+        ("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True"),
+    ] {
+        let is_set =
+            env_lookup(key).is_some_and(|existing| !existing.to_string_lossy().trim().is_empty());
+        if !is_set {
+            defaults.push((key, val));
+        }
+    }
+    defaults
 }
 
 fn slot(step_id: u64) -> usize {

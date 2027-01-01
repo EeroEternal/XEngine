@@ -147,3 +147,4 @@ mod completions_and_tokenize;
 mod identity_and_adaptive_cli;
 mod multi_tenant_auth;
 mod structured_and_vision;
+mod vllm_compat;
