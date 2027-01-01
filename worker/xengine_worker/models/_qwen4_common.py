@@ -869,6 +869,7 @@ def plan_qwen4_wy_prefill_groups(
     *,
     graph_ks: Sequence[int] = QWEN4_WY_PREFILL_GRAPH_SEG_COUNTS,
     chunk_tokens: int = QWEN4_APC_GDN_NODE_TOKENS,
+    allow_multi_seq: bool = True,
 ) -> list[
     tuple[
         int,
@@ -984,7 +985,7 @@ def plan_qwen4_wy_prefill_groups(
             tok_beg += q_len
             continue
 
-        if cur_used > 0 and (spos > 0 or cur_used + nc_s > max_k):
+        if cur_used > 0 and (not allow_multi_seq or spos > 0 or cur_used + nc_s > max_k):
             _flush()
         if cur_used == 0:
             cur_init_slot = slot
