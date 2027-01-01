@@ -12,8 +12,8 @@ use xe_wire::LOGIT_MASK_WORDS;
 
 use super::{
     EngineActivityState, EngineState, EventSink, LoopCommand, LoopEvent, LoopFinishReason,
-    OnlineMetrics, QueuedWorkload, QueuedWorkloadTally, SamplingParams, ServeLoopHandle,
-    StepLogprob, StepTopLogprob, SubmitError, TokenConstraint,
+    OnlineMetrics, PrefixCacheResetOutcome, QueuedWorkload, QueuedWorkloadTally, SamplingParams,
+    ServeLoopHandle, StepLogprob, StepTopLogprob, SubmitError, TokenConstraint,
 };
 
 // Mock loop (contract tests + Nebula integration harness)
@@ -188,6 +188,20 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                                         Ok(())
                                     });
                                 let _ = reply.send(res);
+                            }
+                        }
+                        Ok(LoopCommand::ResetPrefixCache { reply }) => {
+                            let sleep_pending =
+                                pending_power_ops.iter().any(|(is_sleep, _)| *is_sleep);
+                            if draining || shutting_down {
+                                let _ = reply.send(Err("mock engine is draining".to_owned()));
+                            } else if sleeping || sleep_pending {
+                                let _ = reply.send(Err("mock engine is sleeping".to_owned()));
+                            } else {
+                                let _ = reply.send(Ok(PrefixCacheResetOutcome {
+                                    success: active.is_empty(),
+                                    evicted_pages: 0,
+                                }));
                             }
                         }
                         Ok(LoopCommand::UpdateEpReplicas {

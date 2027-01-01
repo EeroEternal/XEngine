@@ -58,8 +58,10 @@ mod chat;
 mod chat_handler;
 pub(crate) mod cli;
 mod cli_runtime;
+mod completions;
 mod kv_events;
 mod metrics;
+mod tokenize;
 mod version;
 
 use self::auth::{authorize_bearer, authorize_ops_request};
@@ -272,13 +274,17 @@ fn router_with_ops(state: Arc<AppState>, include_ops: bool) -> Router {
         .route("/ready", get(ready))
         .route("/version", get(version))
         .route("/v1/models", get(list_models))
-        .route("/v1/chat/completions", post(chat_completions));
+        .route("/v1/chat/completions", post(chat_completions))
+        .route("/v1/completions", post(completions::completions))
+        .route("/tokenize", post(tokenize::tokenize))
+        .route("/detokenize", post(tokenize::detokenize));
     if include_ops {
         base.route("/metrics", get(metrics))
             .route("/admin/drain", post(admin_drain))
             .route("/admin/hot-reload", post(admin_hot_reload))
             .route("/admin/sleep", get(admin_sleep_status).post(admin_sleep))
             .route("/admin/wake", post(admin_wake))
+            .route("/admin/reset-prefix-cache", post(admin_reset_prefix_cache))
             .route("/admin/kv/retention", post(admin_kv_retention))
             .route(
                 "/admin/pd-role",
@@ -304,6 +310,7 @@ fn admin_loopback_router(state: Arc<AppState>) -> Router {
         .route("/admin/hot-reload", post(admin_hot_reload))
         .route("/admin/sleep", get(admin_sleep_status).post(admin_sleep))
         .route("/admin/wake", post(admin_wake))
+        .route("/admin/reset-prefix-cache", post(admin_reset_prefix_cache))
         .route("/admin/kv/retention", post(admin_kv_retention))
         .route(
             "/admin/pd-role",

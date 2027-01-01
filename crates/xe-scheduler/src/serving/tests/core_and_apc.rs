@@ -1467,3 +1467,31 @@ fn promote_completed_prefixes_holds_incomplete_mtp_chunk_boundary_until_next_chu
     assert!(active[0].kv_leases.is_empty());
     assert!(active[0].pending_checkpoints.is_empty());
 }
+
+#[test]
+fn prefix_cache_reset_reports_incomplete_while_lease_pinned_and_clears_after_release() {
+    let kv_pool = BlockPool::new(CacheGroupKind::GlobalAndIndex, 16);
+    let tree = PrefixTree::with_pages_per_node(16, 1).expect("prefix tree");
+    let tokens: Vec<i32> = (0..32).collect();
+    let lease0 = kv_pool.allocate(1).expect("page 0");
+    let lease1 = kv_pool.allocate(1).expect("page 1");
+
+    // Promote 2 prefix blocks and hold an active pinned PrefixLease referencing both.
+    let empty_lease = tree.match_prefix(&[]);
+    let pinned = tree
+        .extend_prefix(empty_lease, &tokens, vec![lease0, lease1])
+        .expect("extend prefix");
+    assert_eq!(tree.cached_blocks(), 2);
+
+    // While the lease is pinned, evicting all LRU victims cannot reclaim pinned nodes,
+    // so `cached_blocks() == 0` is false (`success = false`).
+    let victims_pinned = tree.evict_lru_victims(usize::MAX);
+    assert!(victims_pinned.is_empty());
+    assert_eq!(tree.cached_blocks(), 2);
+
+    // Once the lease drops, eviction clears all blocks and `cached_blocks() == 0` (`success = true`).
+    drop(pinned);
+    let victims_after = tree.evict_lru_victims(usize::MAX);
+    assert_eq!(victims_after.len(), 2);
+    assert_eq!(tree.cached_blocks(), 0);
+}

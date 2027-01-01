@@ -248,16 +248,30 @@ pub(super) fn reject_unsupported(request: &ChatRequest) -> Option<Response> {
     None
 }
 
+pub(super) struct SamplingRequestFields {
+    pub(super) temperature: Option<f64>,
+    pub(super) top_p: Option<f64>,
+    pub(super) top_k: Option<i32>,
+    pub(super) presence_penalty: Option<f64>,
+    pub(super) frequency_penalty: Option<f64>,
+    pub(super) repetition_penalty: Option<f64>,
+    pub(super) min_p: Option<f64>,
+    pub(super) ignore_eos: Option<bool>,
+    pub(super) logprobs: bool,
+    pub(super) top_logprobs: Option<u32>,
+    pub(super) seed: Option<i64>,
+}
+
 #[expect(
     clippy::result_large_err,
     reason = "structured OpenAI HTTP error on failure path"
 )]
-pub(super) fn resolve_sampling_params(
-    request: &ChatRequest,
+pub(super) fn resolve_sampling_fields(
+    fields: &SamplingRequestFields,
     state: &AppState,
 ) -> Result<SamplingParams, Response> {
     let gen_defaults = state.tokenizer.generation_defaults();
-    let temperature = request.temperature.unwrap_or(gen_defaults.temperature);
+    let temperature = fields.temperature.unwrap_or(gen_defaults.temperature);
     if !temperature.is_finite() || !(0.0..=2.0).contains(&temperature) {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -266,7 +280,7 @@ pub(super) fn resolve_sampling_params(
             "temperature must be finite and within [0.0, 2.0]",
         ));
     }
-    let top_p = request.top_p.unwrap_or(gen_defaults.top_p);
+    let top_p = fields.top_p.unwrap_or(gen_defaults.top_p);
     let top_p_f32 = top_p as f32;
     if !top_p.is_finite() || !top_p_f32.is_finite() || top_p_f32 <= 0.0 || top_p_f32 > 1.0 {
         return Err(error_response(
@@ -276,7 +290,7 @@ pub(super) fn resolve_sampling_params(
             "top_p must be finite and within (0.0, 1.0]",
         ));
     }
-    let raw_top_k = request.top_k.unwrap_or(gen_defaults.top_k);
+    let raw_top_k = fields.top_k.unwrap_or(gen_defaults.top_k);
     if raw_top_k < -1 {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -286,7 +300,7 @@ pub(super) fn resolve_sampling_params(
         ));
     }
     let top_k = if raw_top_k <= 0 { 0 } else { raw_top_k };
-    let presence_penalty = request.presence_penalty.unwrap_or(0.0);
+    let presence_penalty = fields.presence_penalty.unwrap_or(0.0);
     if !presence_penalty.is_finite() || !(-2.0..=2.0).contains(&presence_penalty) {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -295,7 +309,7 @@ pub(super) fn resolve_sampling_params(
             "presence_penalty must be finite and within [-2.0, 2.0]",
         ));
     }
-    let frequency_penalty = request.frequency_penalty.unwrap_or(0.0);
+    let frequency_penalty = fields.frequency_penalty.unwrap_or(0.0);
     if !frequency_penalty.is_finite() || !(-2.0..=2.0).contains(&frequency_penalty) {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
@@ -304,7 +318,7 @@ pub(super) fn resolve_sampling_params(
             "frequency_penalty must be finite and within [-2.0, 2.0]",
         ));
     }
-    if let Some(rp) = request.repetition_penalty
+    if let Some(rp) = fields.repetition_penalty
         && (!rp.is_finite() || rp <= 0.0)
     {
         return Err(error_response(
@@ -314,7 +328,7 @@ pub(super) fn resolve_sampling_params(
             "repetition_penalty must be finite and > 0.0",
         ));
     }
-    if let Some(mp) = request.min_p
+    if let Some(mp) = fields.min_p
         && (!mp.is_finite() || !(0.0..=1.0).contains(&mp))
     {
         return Err(error_response(
@@ -324,10 +338,10 @@ pub(super) fn resolve_sampling_params(
             "min_p must be finite and within [0.0, 1.0]",
         ));
     }
-    let ignore_eos = request.ignore_eos.unwrap_or(false);
-    let logprobs = request.logprobs.unwrap_or(false);
-    let top_logprobs = request.top_logprobs.unwrap_or(0);
-    if request.top_logprobs.is_some() && !logprobs {
+    let ignore_eos = fields.ignore_eos.unwrap_or(false);
+    let logprobs = fields.logprobs;
+    let top_logprobs = fields.top_logprobs.unwrap_or(0);
+    if fields.top_logprobs.is_some() && !logprobs {
         return Err(error_response(
             StatusCode::BAD_REQUEST,
             "invalid_request_error",
@@ -346,7 +360,7 @@ pub(super) fn resolve_sampling_params(
     let temperature_f32 = temperature as f32;
     let seed = if temperature_f32 <= 0.0 {
         0
-    } else if let Some(explicit) = request.seed {
+    } else if let Some(explicit) = fields.seed {
         explicit as u64
     } else {
         let counter = state.request_counter.fetch_add(1, Ordering::Relaxed);
@@ -371,6 +385,32 @@ pub(super) fn resolve_sampling_params(
         logprobs,
         top_logprobs,
     })
+}
+
+#[expect(
+    clippy::result_large_err,
+    reason = "structured OpenAI HTTP error on failure path"
+)]
+pub(super) fn resolve_sampling_params(
+    request: &ChatRequest,
+    state: &AppState,
+) -> Result<SamplingParams, Response> {
+    resolve_sampling_fields(
+        &SamplingRequestFields {
+            temperature: request.temperature,
+            top_p: request.top_p,
+            top_k: request.top_k,
+            presence_penalty: request.presence_penalty,
+            frequency_penalty: request.frequency_penalty,
+            repetition_penalty: request.repetition_penalty,
+            min_p: request.min_p,
+            ignore_eos: request.ignore_eos,
+            logprobs: request.logprobs.unwrap_or(false),
+            top_logprobs: request.top_logprobs,
+            seed: request.seed,
+        },
+        state,
+    )
 }
 
 #[expect(

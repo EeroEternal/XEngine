@@ -787,6 +787,56 @@ pub(super) async fn admin_step_stats(
         .into_response()
 }
 
+pub(super) async fn admin_reset_prefix_cache(
+    State(state): State<Arc<AppState>>,
+    req: Request<Body>,
+) -> Response {
+    if let Some(response) = authorize_ops_request(&req, &state, false) {
+        return response;
+    }
+    let phase = state.phase();
+    if phase != EngineState::Ready {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            unavailable_code(phase),
+            "xengine replica is not ready to reset prefix cache",
+        );
+    }
+    let Some(handle) = state.handle() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_error",
+            "engine_starting",
+            "xengine replica is not ready to reset prefix cache",
+        );
+    };
+    let apc_enabled = state.enable_prefix_caching;
+    match tokio::task::spawn_blocking(move || handle.reset_prefix_cache()).await {
+        Ok(Ok(outcome)) => (
+            StatusCode::OK,
+            Json(json!({
+                "success": outcome.success,
+                "evicted_pages": outcome.evicted_pages,
+                "prefix_caching_enabled": apc_enabled,
+            })),
+        )
+            .into_response(),
+        Ok(Err(err)) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "reset_prefix_cache_failed",
+            &err,
+        ),
+        Err(err) => error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "server_error",
+            "reset_prefix_cache_join_failed",
+            &format!("prefix cache reset task failed: {err}"),
+        ),
+    }
+}
+
 pub(super) async fn metrics(State(state): State<Arc<AppState>>, req: Request<Body>) -> Response {
     if let Some(response) = authorize_ops_request(&req, &state, state.allow_remote_metrics) {
         return response;
