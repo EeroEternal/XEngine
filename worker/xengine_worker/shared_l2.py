@@ -303,7 +303,7 @@ class SharedL2KvClient:
         self._backend: SharedL2Backend | None = None
         self._put_ring: torch.Tensor | None = None
         self._pull_stage: torch.Tensor | None = None
-        self._pull_lock = threading.Lock()
+        self._transfer_lock = threading.Lock()
         self._pull_done: torch.cuda.Event | None = None
         self._free_put_slots: queue.SimpleQueue[int] = queue.SimpleQueue()
         self._put_queue: queue.Queue[tuple[list[str], list[int], Any] | None] = queue.Queue()
@@ -387,8 +387,15 @@ class SharedL2KvClient:
         while True:
             item = self._put_queue.get()
             if item is None:
-                self._put_queue.task_done()
-                break
+                # The sentinel follows all admitted puts and the final pull DMA fence.
+                try:
+                    self._backend.close()
+                except Exception:
+                    _LOG.exception("Shared L2 backend close failed")
+                finally:
+                    self._backend = None
+                    self._put_queue.task_done()
+                return
             keys, slots, ev = item
             try:
                 if ev is not None:
@@ -406,6 +413,12 @@ class SharedL2KvClient:
 
     def enqueue_put(self, hbm_page_ids: Sequence[int], hex_keys: Sequence[str]) -> int:
         """Asynchronously copy committed HBM KV pages into pinned staging and push to Shared L2."""
+        with self._transfer_lock:
+            if self._closed:
+                raise RuntimeError("Shared L2 client is closed")
+            return self._enqueue_put(hbm_page_ids, hex_keys)
+
+    def _enqueue_put(self, hbm_page_ids: Sequence[int], hex_keys: Sequence[str]) -> int:
         if not self.is_l2_owner or self._backend is None or self._put_ring is None:
             return 0
         if not hbm_page_ids or not hex_keys or not self._layers:
@@ -471,7 +484,7 @@ class SharedL2KvClient:
         swa_skip_replay_blocks: int = 0,
     ) -> int:
         """Probe Shared L2 for longest contiguous prefix, pull over RDMA, and broadcast across TP."""
-        with self._pull_lock:
+        with self._transfer_lock:
             if self._closed:
                 raise RuntimeError("Shared L2 client is closed")
             return self._pull_prefix(
@@ -623,15 +636,15 @@ class SharedL2KvClient:
         raise ValueError(f"Unsupported SharedL2 direction={direction}")
 
     def close(self) -> None:
-        with self._pull_lock:
-            if self._closed:
-                return
-            self._wait_for_pull_stage()
-            self._closed = True
-        if self._writer_thread is not None:
-            self._put_queue.put(None)
-            self._writer_thread.join(timeout=5.0)
-            self._writer_thread = None
-        if self._backend is not None:
-            self._backend.close()
-            self._backend = None
+        with self._transfer_lock:
+            if not self._closed:
+                self._wait_for_pull_stage()
+                self._closed = True
+                if self._writer_thread is not None:
+                    self._put_queue.put(None)
+            if self._writer_thread is not None:
+                self._writer_thread.join(timeout=5.0)
+                if self._writer_thread.is_alive():
+                    _LOG.warning("Shared L2 writer still draining, deferring buffer deregistration")
+                    return
+                self._writer_thread = None
