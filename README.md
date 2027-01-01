@@ -137,6 +137,18 @@ puts do not advertise remote residency. Upgrade the master and worker
 together for Shared L2 transfer receipts. Keep one trust domain per deployment. This option provides neither
 cross-replica sharing nor per-request tenant isolation.
 
+On shutdown the client stops accepting transfers, fences the last H2D copy
+and queues a stop marker after admitted writes. If draining takes longer than
+five seconds, the writer retains the registered buffers until it finishes.
+Process exit can still discard pending writes.
+
+To check gap recovery offline, run
+`python3 -m pytest -q worker/tests/test_xcache_replay.py` with PyTorch,
+Transformers 5 and the XCache wheel installed. The test uses a tiny randomly
+initialized model, restores only the contiguous prefix and compares eight
+greedy steps against full recomputation. It covers both a known missing
+block and one discovered during the read.
+
 ### 4. Send a Streaming Chat Completion Request
 
 ```bash

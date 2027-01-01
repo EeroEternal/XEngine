@@ -981,6 +981,12 @@ fn fusion_window_keeps_decode_running_until_wait_deadline() {
 
 #[test]
 fn shared_l2_only_promotes_confirmed_prefix_and_releases_missing_suffix() {
+    for replay in [0, 1] {
+        check_partial_l2_replay(replay);
+    }
+}
+
+fn check_partial_l2_replay(replay: usize) {
     let cfg = make_in_memory_engine_config("restore", SpeculativeConfig::default(), 16, 0);
     let mut engine = ServingEngine::new_for_in_memory_test(cfg).expect("engine");
     engine.enable_prefix_caching(1, 0).expect("apc");
@@ -990,12 +996,12 @@ fn shared_l2_only_promotes_confirmed_prefix_and_releases_missing_suffix() {
             segment_mb: 1,
             min_pull_tokens: 16,
             probe_on_miss: true,
-            swa_skip_replay_blocks: 0,
+            swa_skip_replay_blocks: replay,
             ..Default::default()
         })
         .expect("shared l2");
-    let prompt: Vec<i32> = (100..149).collect();
-    for (step, count) in [(1, 1), (2, 0), (3, 3)] {
+    let prompt: Vec<i32> = (100..165).collect();
+    for (step, count) in [(1, 2), (2, 0), (3, 3)] {
         let mut slot = engine.coordinator.result_slot_mut(step).expect("result");
         let receipt = &mut slot.outputs_mut().expect("outputs")[0];
         receipt.req_slot = 0;
@@ -1032,15 +1038,21 @@ fn shared_l2_only_promotes_confirmed_prefix_and_releases_missing_suffix() {
         let tree = engine.prefix_tree.as_ref().expect("apc");
         let (_, cached, extra, _) =
             crate::serving::peek_request_admission(&prompt, 1, 16, &engine.kv_pool, Some(tree));
-        assert_eq!((cached, extra), (16, 3));
-        assert_eq!(engine.kv_pool.available(), 15);
+        assert_eq!((cached, extra), ((2 - replay) * 16, 3 + replay));
+        let lease = tree.match_prefix_bounded(&prompt, 4);
+        assert_eq!(lease.matched_tokens() as usize, cached);
+        assert_eq!(lease.block_ids().len(), 2 - replay);
+        assert_eq!(tree.evictable_kv_pages(), replay);
+        drop(lease);
+        assert_eq!(tree.evictable_kv_pages(), 2);
+        assert_eq!(engine.kv_pool.available(), 14);
         assert_eq!(engine.ledger_counts().private, 0);
-        assert_eq!(engine.ledger_counts().shared, 1);
+        assert_eq!(engine.ledger_counts().shared, 2);
     }
     let counters = &engine.restore_metrics.shared_l2;
     assert_eq!(counters.calls.load(Ordering::Relaxed), 3);
-    assert_eq!(counters.requested_blocks.load(Ordering::Relaxed), 7);
-    assert_eq!(counters.confirmed_blocks.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.requested_blocks.load(Ordering::Relaxed), 8);
+    assert_eq!(counters.confirmed_blocks.load(Ordering::Relaxed), 2);
     assert_eq!(counters.errors.load(Ordering::Relaxed), 1);
-    assert_eq!(engine.shared_l2_stats().expect("l2").pull_hits_tokens, 16);
+    assert_eq!(engine.shared_l2_stats().expect("l2").pull_hits_tokens, 32);
 }

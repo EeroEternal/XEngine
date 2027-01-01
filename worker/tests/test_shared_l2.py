@@ -326,3 +326,48 @@ def test_shared_l2_put_receipt_tracks_admitted_prefix(tmp_path: Path, free_slots
         assert client.dropped_put_blocks == 2 - free_slots
     finally:
         client.close()
+
+
+def test_close_keeps_registration_until_writer_drains(tmp_path, monkeypatch):
+    import threading
+
+    torch = pytest.importorskip("torch")
+    from xengine_worker.shared_l2 import FileMockL2Backend, SharedL2Config, SharedL2KvClient
+
+    started = threading.Event()
+    resume = threading.Event()
+
+    class SlowBackend(FileMockL2Backend):
+        def put_batch_from_ptrs(self, keys, ptrs, sizes):
+            started.set()
+            if not resume.wait(timeout=10):
+                raise TimeoutError("writer never released")
+            return super().put_batch_from_ptrs(keys, ptrs, sizes)
+
+    backend = SlowBackend(tmp_path)
+    client = SharedL2KvClient(
+        [torch.ones((1, 8), dtype=torch.uint8)],
+        total_hbm_blocks=1, device=torch.device("cpu"), rank=0, world_size=1,
+        config=SharedL2Config(), backend=backend,
+    )
+    try:
+        assert client.enqueue_put([0], ["a"]) == 1
+        assert started.wait(timeout=5)
+        with monkeypatch.context() as ctx:
+            ctx.setattr(client._writer_thread, "join", lambda timeout: None)
+            client.close()
+        assert not backend._closed
+        with pytest.raises(RuntimeError, match="closed"):
+            client.enqueue_put([0], ["b"])
+        with pytest.raises(RuntimeError, match="closed"):
+            client.pull_prefix_into_hbm([0], ["a"])
+    finally:
+        resume.set()
+        writer = client._writer_thread
+        if writer is not None:
+            writer.join(timeout=5)
+    assert backend._closed
+    client.close()
+    assert client.put_blocks == 1
+    assert client._put_queue.empty()
+    assert backend._path_for(client._full_key("a")).read_bytes() == bytes([1]) * 8
