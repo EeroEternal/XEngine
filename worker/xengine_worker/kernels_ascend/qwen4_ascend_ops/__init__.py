@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from xengine_worker.kernels_ascend.dsv41_ascend_ops import cast_weight_nz
 from xengine_worker.kernels_ascend.qwen4_ascend_ops.bridge_init import (
     build_qwen4_neox_cos_sin_table,
     _gemma_rmsnorm_neox_rope64,
@@ -36,6 +37,7 @@ from xengine_worker.kernels_ascend.qwen4_ascend_ops.qsa_prefill import (
 )
 
 __all__ = [
+    "cast_weight_nz",
     "build_qwen4_neox_cos_sin_table",
     "_gemma_rmsnorm_neox_rope64",
     "qwen4_qsa_prologue_multimodal",

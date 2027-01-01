@@ -45,3 +45,54 @@ def test_dsv41_ascend_ops_csrc_dir_resolves_to_kernels_ascend_csrc() -> None:
     assert (resolved_csrc / "CMakeLists.txt").is_file()
     src = ext_file.read_text(encoding="utf-8")
     assert 'csrc_dir = Path(__file__).resolve().parents[1] / "csrc"' in src
+
+
+def test_ascend_ops_subpackage_cross_module_imports_all_exported() -> None:
+    """Every symbol imported from modularized kernels_ascend subpackages must be exported by __init__.py."""
+    import ast
+
+    worker_root = Path(__file__).resolve().parents[1]
+    ascend_root = worker_root / "xengine_worker" / "kernels_ascend"
+    subpackages = {
+        f"xengine_worker.kernels_ascend.{name}": ascend_root / name / "__init__.py"
+        for name in ("aclrt_runtime", "triton_mhc", "dsv41_ascend_ops", "qwen4_ascend_ops")
+    }
+
+    exports: dict[str, set[str]] = {}
+    for mod, init_path in subpackages.items():
+        tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+        names: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.ImportFrom):
+                for alias in node.names:
+                    names.add(alias.asname or alias.name)
+            elif isinstance(node, ast.Assign):
+                for target in node.targets:
+                    if isinstance(target, ast.Name) and target.id == "__all__":
+                        names.update(ast.literal_eval(node.value))
+        # Python also resolves direct sibling submodule files under the package directory.
+        names.update(p.stem for p in init_path.parent.glob("*.py") if p.stem != "__init__")
+        exports[mod] = names
+
+    violations: list[str] = []
+    for py_path in sorted(worker_root.rglob("*.py")):
+        if ".venv" in py_path.parts or "__pycache__" in py_path.parts:
+            continue
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        rel = py_path.relative_to(worker_root).as_posix()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            mod = node.module or ""
+            for target_mod, allowed in exports.items():
+                short = target_mod.rsplit(".", 1)[1]
+                if mod == target_mod or (node.level > 0 and mod == short):
+                    for alias in node.names:
+                        if alias.name != "*" and alias.name not in allowed:
+                            violations.append(
+                                f"[Ascend-PkgExport-01] {rel}:{node.lineno} imports `{alias.name}` "
+                                f"from `{target_mod}` which is not exported in `__init__.py` | "
+                                "missing re-export causes ImportError at model load time | "
+                                f"Fix: re-export `{alias.name}` and add it to `__all__` in `{target_mod}/__init__.py`."
+                            )
+    assert not violations, "\n".join(violations)
