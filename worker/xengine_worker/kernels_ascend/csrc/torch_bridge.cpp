@@ -6,14 +6,7 @@
 // GCC 7.3+ / bisheng and PyTorch 2.6-2.9+) while passing torch.npu.current_stream().npu_stream
 // directly into ACLRT_LAUNCH_KERNEL for full NPUGraph capture compatibility.
 
-#include <atomic>
-#include <cstdint>
-#include <dlfcn.h>
-#include <functional>
-#include <mutex>
-#include <string>
-#include <utility>
-#include "acl/acl.h"
+#include "torch_bridge_status.hpp"
 
 #include "aclrtlaunch_dsv41_sparse_mla_fwd.h"
 #include "aclrtlaunch_dsv41_sparse_mla_splitk.h"
@@ -136,98 +129,31 @@
 #include "aclrtlaunch_dsv41_cube_bf16_gemm.h"
 #include "aclrtlaunch_dsv41_mix_w8a8_gemm.h"
 
-namespace {
-
-// Match c10_npu::NPUStream Itanium/aarch64 ABI (uint64_t c10::Stream + user-declared destructor
-// causing indirect return via x8 on aarch64).
-struct XengineNpuStreamAbi {
-    uint64_t stream_;
-    ~XengineNpuStreamAbi() {}
-};
-
-struct XengineTorchNpuTaskQ {
-    using RunOpApiV2Fn = void (*)(const std::string&, const std::function<int()>&, bool);
-    using GetCurStreamFn = XengineNpuStreamAbi (*)(int8_t);
-    using StreamNoWaitFn = void* (*)(const XengineNpuStreamAbi*, bool);
-
-    RunOpApiV2Fn run_v2 = nullptr;
-    GetCurStreamFn get_cur = nullptr;
-    StreamNoWaitFn stream_nowait = nullptr;
-    std::atomic<bool> ready{false};
-    std::mutex init_mu;
-
-    bool ensure_ready() {
-        if (ready.load(std::memory_order_acquire)) {
-            return true;
-        }
-        std::lock_guard<std::mutex> lk(init_mu);
-        if (ready.load(std::memory_order_relaxed)) {
-            return true;
-        }
-        void* handle = dlopen("libtorch_npu.so", RTLD_NOLOAD | RTLD_LAZY);
-        if (!handle) {
-            handle = RTLD_DEFAULT;
-        }
-        auto r2 = reinterpret_cast<RunOpApiV2Fn>(dlsym(
-            handle,
-            "_ZN6at_npu6native9OpCommand10RunOpApiV2ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEERKSt8functionIFivEEb"));
-        auto gc = reinterpret_cast<GetCurStreamFn>(
-            dlsym(handle, "_ZN7c10_npu19getCurrentNPUStreamEa"));
-        auto sn = reinterpret_cast<StreamNoWaitFn>(
-            dlsym(handle, "_ZNK7c10_npu9NPUStream6streamEb"));
-        if (r2 != nullptr && gc != nullptr && sn != nullptr) {
-            run_v2 = r2;
-            get_cur = gc;
-            stream_nowait = sn;
-            ready.store(true, std::memory_order_release);
-            return true;
-        }
-        return false;
-    }
-};
-
-static inline XengineTorchNpuTaskQ& xengine_torch_npu_taskq() {
-    static XengineTorchNpuTaskQ kTq;
-    return kTq;
-}
-
-template <typename Fn>
-static inline void xengine_dispatch_async_impl(const std::string& op_name, Fn&& fn) {
-    auto& tq = xengine_torch_npu_taskq();
-    if (tq.ensure_ready()) {
-        XengineNpuStreamAbi ns = tq.get_cur(-1);
-        aclrtStream s = reinterpret_cast<aclrtStream>(tq.stream_nowait(&ns, false));
-        tq.run_v2(
-            op_name,
-            [fn = std::forward<Fn>(fn), s]() -> int {
-                fn(s);
-                return 0;
-            },
-            false);
-        return;
-    }
-    fn(nullptr);
-}
-
-}  // namespace
-
-#define XENGINE_DISPATCH_STREAM(stream_ptr, op_name_lit, lambda_body)          \
-    do {                                                                        \
-        if ((stream_ptr) != nullptr) {                                          \
-            (lambda_body)(reinterpret_cast<aclrtStream>(stream_ptr));           \
-        } else {                                                                \
-            static const std::string _xe_op_name(op_name_lit);                  \
-            xengine_dispatch_async_impl(_xe_op_name, (lambda_body));            \
-        }                                                                       \
-    } while (0)
-
 extern "C" {
+
+uint32_t __wrap_RegisterAscendBinary(
+    const char* fileBuf, size_t fileSize, uint32_t type, void** handle)
+{
+    return xengine_ascend_status::record_register_binary_result(
+        __real_RegisterAscendBinary(fileBuf, fileSize, type, handle), handle);
+}
+
+uint32_t xengine_ascend_ops_abi_version(void)
+{
+    return xengine_ascend_status::kLaunchStatusAbiVersion;
+}
+
+uint32_t xengine_ascend_ops_registration_status(void)
+{
+    return xengine_ascend_status::finalize_launch_rc(0u);
+}
+
 
 static int32_t g_max_aiv_cores = 40;
 
 int32_t xengine_has_torch_npu_async_taskq(void)
 {
-    return xengine_torch_npu_taskq().ensure_ready() ? 1 : 0;
+    return xengine_ascend_status::torch_npu_taskq().ensure_ready() ? 1 : 0;
 }
 
 void xengine_set_max_aiv_cores(int32_t num_cores)
@@ -243,7 +169,7 @@ static inline uint32_t xengine_clamp_block_dim(int64_t total)
     return static_cast<uint32_t>(total < cap ? total : cap);
 }
 
-void xengine_launch_sparse_mla_fwd(
+uint32_t xengine_launch_sparse_mla_fwd(
     void* q,
     void* kv_arena,
     void* attn_sink,
@@ -256,10 +182,10 @@ void xengine_launch_sparse_mla_fwd(
     void* stream)
 {
     if (num_rows <= 0 || Hq <= 0 || max_topk <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    ACLRT_LAUNCH_KERNEL(dsv41_sparse_mla_fwd)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_sparse_mla_fwd)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         q,
@@ -270,10 +196,10 @@ void xengine_launch_sparse_mla_fwd(
         num_rows,
         Hq,
         max_topk,
-        sm_scale);
+        sm_scale));
 }
 
-void xengine_launch_sparse_mla_splitk(
+uint32_t xengine_launch_sparse_mla_splitk(
     void* q,
     void* kv_arena,
     void* attn_sink,
@@ -290,10 +216,10 @@ void xengine_launch_sparse_mla_splitk(
     void* stream)
 {
     if (num_rows <= 0 || Hq <= 0 || max_topk <= 0 || num_splits <= 0) {
-        return;
+        return 0u;
     }
     aclrtStream s = reinterpret_cast<aclrtStream>(stream);
-    ACLRT_LAUNCH_KERNEL(dsv41_sparse_mla_splitk)(
+    XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_sparse_mla_splitk)(
         static_cast<uint32_t>(num_rows * num_splits),
         s,
         q,
@@ -306,8 +232,8 @@ void xengine_launch_sparse_mla_splitk(
         Hq,
         max_topk,
         num_splits,
-        sm_scale);
-    ACLRT_LAUNCH_KERNEL(dsv41_sparse_mla_splitk_reduce)(
+        sm_scale));
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_sparse_mla_splitk_reduce)(
         static_cast<uint32_t>(num_rows * Hq),
         s,
         part_o,
@@ -317,10 +243,10 @@ void xengine_launch_sparse_mla_splitk(
         out,
         num_rows,
         Hq,
-        num_splits);
+        num_splits));
 }
 
-void xengine_launch_mhc_post_add(
+uint32_t xengine_launch_mhc_post_add(
     void* sub_out,
     void* h_in,
     void* post_mix,
@@ -331,12 +257,12 @@ void xengine_launch_mhc_post_add(
     void* stream)
 {
     if (num_rows <= 0 || hidden_size <= 0) {
-        return;
+        return 0u;
     }
     int32_t chunks = (hidden_size + 1279) / 1280;
     int32_t total = num_rows * chunks;
     uint32_t block_dim = xengine_clamp_block_dim(total);
-    ACLRT_LAUNCH_KERNEL(dsv41_mhc_post_add)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mhc_post_add)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         sub_out,
@@ -345,10 +271,10 @@ void xengine_launch_mhc_post_add(
         comb_mix,
         h_out,
         num_rows,
-        hidden_size);
+        hidden_size));
 }
 
-void xengine_launch_mhc_pre_rmsnorm(
+uint32_t xengine_launch_mhc_pre_rmsnorm(
     void* h_in,
     void* pre_mix,
     void* norm_weight,
@@ -360,10 +286,10 @@ void xengine_launch_mhc_pre_rmsnorm(
     void* stream)
 {
     if (num_rows <= 0 || hidden_size <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    ACLRT_LAUNCH_KERNEL(dsv41_mhc_pre_rmsnorm)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mhc_pre_rmsnorm)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         h_in,
@@ -373,10 +299,10 @@ void xengine_launch_mhc_pre_rmsnorm(
         rstd_out,
         num_rows,
         hidden_size,
-        eps);
+        eps));
 }
 
-void xengine_launch_mhc_post_pre_rmsnorm_v2(
+uint32_t xengine_launch_mhc_post_pre_rmsnorm_v2(
     void* sub_out,
     void* sub2_out,
     void* h_in,
@@ -396,7 +322,7 @@ void xengine_launch_mhc_post_pre_rmsnorm_v2(
     void* stream)
 {
     if (num_rows <= 0 || hidden_size <= 0) {
-        return;
+        return 0u;
     }
     int32_t splits = 1;
     if (ws != nullptr && hidden_size >= 512) {
@@ -415,7 +341,7 @@ void xengine_launch_mhc_post_pre_rmsnorm_v2(
     uint32_t block_dim = (splits > 1)
         ? static_cast<uint32_t>(num_rows * splits)
         : xengine_clamp_block_dim(num_rows);
-    ACLRT_LAUNCH_KERNEL(dsv41_mhc_post_pre_rmsnorm)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mhc_post_pre_rmsnorm)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         sub_out,
@@ -434,10 +360,10 @@ void xengine_launch_mhc_post_pre_rmsnorm_v2(
         num_rows,
         hidden_size,
         splits,
-        eps);
+        eps));
 }
 
-void xengine_launch_mhc_post_pre_rmsnorm(
+uint32_t xengine_launch_mhc_post_pre_rmsnorm(
     void* sub_out,
     void* h_in,
     void* post_mix,
@@ -452,7 +378,7 @@ void xengine_launch_mhc_post_pre_rmsnorm(
     float eps,
     void* stream)
 {
-    xengine_launch_mhc_post_pre_rmsnorm_v2(
+    return xengine_launch_mhc_post_pre_rmsnorm_v2(
         sub_out,
         nullptr,
         h_in,
@@ -472,7 +398,7 @@ void xengine_launch_mhc_post_pre_rmsnorm(
         stream);
 }
 
-void xengine_launch_rope_inplace(
+uint32_t xengine_launch_rope_inplace(
     void* x,
     void* cos_sin,
     void* positions,
@@ -483,10 +409,10 @@ void xengine_launch_rope_inplace(
     void* stream)
 {
     if (num_rows <= 0 || H <= 0 || D < 64) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * H);
-    ACLRT_LAUNCH_KERNEL(dsv41_rope_inplace)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_rope_inplace)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         x,
@@ -495,10 +421,10 @@ void xengine_launch_rope_inplace(
         num_rows,
         H,
         D,
-        inverse);
+        inverse));
 }
 
-void xengine_launch_mla_sink_inv_rope(
+uint32_t xengine_launch_mla_sink_inv_rope(
     void* ao,
     void* lse,
     void* sink,
@@ -512,10 +438,10 @@ void xengine_launch_mla_sink_inv_rope(
     void* stream)
 {
     if (num_rows <= 0 || H <= 0 || W <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * H);
-    ACLRT_LAUNCH_KERNEL(dsv41_mla_sink_inv_rope)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mla_sink_inv_rope)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         ao,
@@ -527,10 +453,10 @@ void xengine_launch_mla_sink_inv_rope(
         out,
         num_rows,
         H,
-        W);
+        W));
 }
 
-void xengine_launch_mla_sink_inv_rope_quant(
+uint32_t xengine_launch_mla_sink_inv_rope_quant(
     void* ao,
     void* lse,
     void* sink,
@@ -548,11 +474,11 @@ void xengine_launch_mla_sink_inv_rope_quant(
 {
     if (num_rows <= 0 || H <= 0 || W <= 0 || heads_per_group <= 0 || heads_per_group > 8
         || (H % heads_per_group) != 0) {
-        return;
+        return 0u;
     }
     int32_t n_groups = H / heads_per_group;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_groups);
-    ACLRT_LAUNCH_KERNEL(dsv41_mla_sink_inv_rope_quant)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mla_sink_inv_rope_quant)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         ao,
@@ -567,10 +493,10 @@ void xengine_launch_mla_sink_inv_rope_quant(
         H,
         W,
         heads_per_group,
-        out_row_stride);
+        out_row_stride));
 }
 
-void xengine_launch_inv_rope_quant(
+uint32_t xengine_launch_inv_rope_quant(
     void* x,
     void* cos_sin,
     void* positions,
@@ -584,11 +510,11 @@ void xengine_launch_inv_rope_quant(
 {
     if (num_rows <= 0 || H <= 0 || heads_per_group <= 0 || heads_per_group > 8
         || (H % heads_per_group) != 0) {
-        return;
+        return 0u;
     }
     int32_t n_groups = H / heads_per_group;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_groups);
-    ACLRT_LAUNCH_KERNEL(dsv41_inv_rope_quant)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_inv_rope_quant)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         x,
@@ -599,10 +525,10 @@ void xengine_launch_inv_rope_quant(
         num_rows,
         H,
         heads_per_group,
-        out_row_stride);
+        out_row_stride));
 }
 
-void xengine_launch_mhc_sinkhorn(
+uint32_t xengine_launch_mhc_sinkhorn(
     void* proj,
     void* scale,
     void* base,
@@ -615,10 +541,10 @@ void xengine_launch_mhc_sinkhorn(
     void* stream)
 {
     if (num_rows <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    ACLRT_LAUNCH_KERNEL(dsv41_mhc_sinkhorn)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mhc_sinkhorn)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         proj,
@@ -629,10 +555,10 @@ void xengine_launch_mhc_sinkhorn(
         comb_out,
         num_rows,
         sinkhorn_iters,
-        hc_eps);
+        hc_eps));
 }
 
-void xengine_launch_mhc_sinkhorn_bf16_rstd(
+uint32_t xengine_launch_mhc_sinkhorn_bf16_rstd(
     void* proj_bf16,
     void* rstd,
     void* scale,
@@ -646,10 +572,10 @@ void xengine_launch_mhc_sinkhorn_bf16_rstd(
     void* stream)
 {
     if (num_rows <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    ACLRT_LAUNCH_KERNEL(dsv41_mhc_sinkhorn_bf16_rstd)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mhc_sinkhorn_bf16_rstd)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         proj_bf16,
@@ -661,10 +587,10 @@ void xengine_launch_mhc_sinkhorn_bf16_rstd(
         comb_out,
         num_rows,
         sinkhorn_iters,
-        hc_eps);
+        hc_eps));
 }
 
-void xengine_launch_mxfp4_gather_dequant(
+uint32_t xengine_launch_mxfp4_gather_dequant(
     void* packed,
     void* scale,
     void* expert_ids,
@@ -675,11 +601,11 @@ void xengine_launch_mxfp4_gather_dequant(
     void* stream)
 {
     if (num_sel <= 0 || rows_per_exp <= 0 || K <= 0) {
-        return;
+        return 0u;
     }
     int64_t total_rows = static_cast<int64_t>(num_sel) * rows_per_exp;
     uint32_t block_dim = xengine_clamp_block_dim(total_rows);
-    ACLRT_LAUNCH_KERNEL(dsv41_mxfp4_gather_dequant)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mxfp4_gather_dequant)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         packed,
@@ -688,10 +614,10 @@ void xengine_launch_mxfp4_gather_dequant(
         out,
         num_sel,
         rows_per_exp,
-        K);
+        K));
 }
 
-void xengine_launch_qkv_norm_rope_scatter_v2(
+uint32_t xengine_launch_qkv_norm_rope_scatter_v2(
     void* qkv_in,
     void* q_norm_w,
     void* kv_norm_w,
@@ -710,10 +636,10 @@ void xengine_launch_qkv_norm_rope_scatter_v2(
     void* stream)
 {
     if (num_rows <= 0 || q_dim <= 0 || kv_dim < 64) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    ACLRT_LAUNCH_KERNEL(dsv41_qkv_norm_rope_scatter)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_qkv_norm_rope_scatter)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         qkv_in,
@@ -730,10 +656,10 @@ void xengine_launch_qkv_norm_rope_scatter_v2(
         q_dim,
         kv_dim,
         layer_swa_base,
-        eps);
+        eps));
 }
 
-void xengine_launch_qkv_norm_rope_scatter(
+uint32_t xengine_launch_qkv_norm_rope_scatter(
     void* qkv_in,
     void* q_norm_w,
     void* kv_norm_w,
@@ -749,7 +675,7 @@ void xengine_launch_qkv_norm_rope_scatter(
     float eps,
     void* stream)
 {
-    xengine_launch_qkv_norm_rope_scatter_v2(
+    return xengine_launch_qkv_norm_rope_scatter_v2(
         qkv_in,
         q_norm_w,
         kv_norm_w,
@@ -768,7 +694,7 @@ void xengine_launch_qkv_norm_rope_scatter(
         stream);
 }
 
-void xengine_launch_kv_norm_rope_scatter(
+uint32_t xengine_launch_kv_norm_rope_scatter(
     void* x,
     void* norm_w,
     void* cos_sin,
@@ -782,10 +708,10 @@ void xengine_launch_kv_norm_rope_scatter(
     void* stream)
 {
     if (num_rows <= 0 || D < 64) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    ACLRT_LAUNCH_KERNEL(dsv41_kv_norm_rope_scatter)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_kv_norm_rope_scatter)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         x,
@@ -797,10 +723,10 @@ void xengine_launch_kv_norm_rope_scatter(
         num_rows,
         D,
         arena_base,
-        eps);
+        eps));
 }
 
-void xengine_launch_comp_cr2_pool_norm_rope_scatter(
+uint32_t xengine_launch_comp_cr2_pool_norm_rope_scatter(
     void* c_both,
     void* state,
     void* norm_w,
@@ -820,10 +746,10 @@ void xengine_launch_comp_cr2_pool_norm_rope_scatter(
     void* stream)
 {
     if (num_rows <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    ACLRT_LAUNCH_KERNEL(dsv41_comp_cr2_pool_norm_rope_scatter)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_comp_cr2_pool_norm_rope_scatter)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         c_both,
@@ -841,10 +767,10 @@ void xengine_launch_comp_cr2_pool_norm_rope_scatter(
         num_rows,
         sc_dim,
         mla_arena_base,
-        eps);
+        eps));
 }
 
-void xengine_launch_mhc_gemv_bf16_f32(
+uint32_t xengine_launch_mhc_gemv_bf16_f32(
     void* x,
     void* w,
     void* rstd,
@@ -855,11 +781,11 @@ void xengine_launch_mhc_gemv_bf16_f32(
     void* stream)
 {
     if (M <= 0 || K <= 0 || N <= 0) {
-        return;
+        return 0u;
     }
     int32_t num_m_tiles = (M + 3) / 4;
     uint32_t block_dim = xengine_clamp_block_dim(num_m_tiles * N);
-    ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_bf16_f32)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_bf16_f32)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         x,
@@ -868,10 +794,10 @@ void xengine_launch_mhc_gemv_bf16_f32(
         out,
         M,
         K,
-        N);
+        N));
 }
 
-void xengine_launch_router_topk_bf16(
+uint32_t xengine_launch_router_topk_bf16(
     void* logits,
     void* bias,
     void* topk_w,
@@ -883,10 +809,10 @@ void xengine_launch_router_topk_bf16(
     void* stream)
 {
     if (num_rows <= 0 || E <= 0 || top_k <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    ACLRT_LAUNCH_KERNEL(dsv41_router_topk_bf16)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_router_topk_bf16)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         logits,
@@ -896,10 +822,10 @@ void xengine_launch_router_topk_bf16(
         num_rows,
         E,
         top_k,
-        route_scale);
+        route_scale));
 }
 
-void xengine_launch_cube_w8a8_gmm(
+uint32_t xengine_launch_cube_w8a8_gmm(
     void* a_zz,
     void* b_nz,
     void* slot_eid,
@@ -910,11 +836,11 @@ void xengine_launch_cube_w8a8_gmm(
     void* stream)
 {
     if (N <= 0 || K <= 0) {
-        return;
+        return 0u;
     }
     // 20 AICore Cube cores on Ascend 910C (g_max_aiv_cores / 2).
     uint32_t block_dim = static_cast<uint32_t>(g_max_aiv_cores >= 2 ? (g_max_aiv_cores / 2) : 20);
-    ACLRT_LAUNCH_KERNEL(dsv41_cube_w8a8_gmm)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_cube_w8a8_gmm)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         a_zz,
@@ -923,10 +849,10 @@ void xengine_launch_cube_w8a8_gmm(
         num_active,
         c_i32,
         N,
-        K);
+        K));
 }
 
-void xengine_launch_cube_moe_quant_pack_meta(
+uint32_t xengine_launch_cube_moe_quant_pack_meta(
     void* x_bf16,
     void* topk_ids,
     void* topk_w,
@@ -937,10 +863,10 @@ void xengine_launch_cube_moe_quant_pack_meta(
     void* stream)
 {
     if (M <= 0 || H <= 0 || top_k <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(M);
-    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_quant_pack_meta)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_quant_pack_meta)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         x_bf16,
@@ -949,10 +875,10 @@ void xengine_launch_cube_moe_quant_pack_meta(
         x_packed_i8,
         M,
         H,
-        top_k);
+        top_k));
 }
 
-void xengine_launch_cube_moe_route_plan(
+uint32_t xengine_launch_cube_moe_route_plan(
     void* x_ag_packed_i8,
     void* slot_eid,
     void* slot_count,
@@ -970,11 +896,11 @@ void xengine_launch_cube_moe_route_plan(
     void* stream)
 {
     if (T_all <= 0 || H <= 0 || E_loc <= 0 || top_k <= 0 || max_slots <= 0) {
-        return;
+        return 0u;
     }
     aclrtStream s = reinterpret_cast<aclrtStream>(stream);
     uint32_t bd = xengine_clamp_block_dim(E_loc);
-    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_route_scan)(
+    XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_route_scan)(
         bd,
         s,
         x_ag_packed_i8,
@@ -984,8 +910,8 @@ void xengine_launch_cube_moe_route_plan(
         H,
         e_lo,
         E_loc,
-        top_k);
-    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_route_assign)(
+        top_k));
+    XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_route_assign)(
         1,
         s,
         route_ws,
@@ -993,18 +919,18 @@ void xengine_launch_cube_moe_route_plan(
         slot_count,
         num_active,
         E_loc,
-        max_slots);
-    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_route_scatter)(
+        max_slots));
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_route_scatter)(
         bd,
         s,
         route_ws,
         slot_tok_idx,
         slot_x_sc,
         tok_slot_map,
-        E_loc);
+        E_loc));
 }
 
-void xengine_launch_cube_moe_gather_a_zz(
+uint32_t xengine_launch_cube_moe_gather_a_zz(
     void* x_ag_i8,
     void* slot_count,
     void* slot_tok_idx,
@@ -1014,10 +940,10 @@ void xengine_launch_cube_moe_gather_a_zz(
     void* stream)
 {
     if (H <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = static_cast<uint32_t>(g_max_aiv_cores);
-    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_gather_a_zz)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_gather_a_zz)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         x_ag_i8,
@@ -1025,10 +951,10 @@ void xengine_launch_cube_moe_gather_a_zz(
         slot_tok_idx,
         num_active,
         a_zz,
-        H);
+        H));
 }
 
-void xengine_launch_cube_moe_swiglu_quant_a2_zz(
+uint32_t xengine_launch_cube_moe_swiglu_quant_a2_zz(
     void* c13_i32,
     void* w13_sc,
     void* slot_eid,
@@ -1042,10 +968,10 @@ void xengine_launch_cube_moe_swiglu_quant_a2_zz(
     void* stream)
 {
     if (I <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = static_cast<uint32_t>(g_max_aiv_cores);
-    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_swiglu_quant_a2_zz)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_swiglu_quant_a2_zz)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         c13_i32,
@@ -1057,10 +983,10 @@ void xengine_launch_cube_moe_swiglu_quant_a2_zz(
         a2_zz,
         a2_sc,
         I,
-        swiglu_limit);
+        swiglu_limit));
 }
 
-void xengine_launch_cube_moe_dequant_reduce(
+uint32_t xengine_launch_cube_moe_dequant_reduce(
     void* c2_i32,
     void* w2_sc,
     void* a2_sc,
@@ -1074,10 +1000,10 @@ void xengine_launch_cube_moe_dequant_reduce(
     void* stream)
 {
     if (T_all <= 0 || H <= 0 || top_k <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(T_all);
-    ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_dequant_reduce)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_cube_moe_dequant_reduce)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         c2_i32,
@@ -1089,10 +1015,10 @@ void xengine_launch_cube_moe_dequant_reduce(
         y_all,
         T_all,
         H,
-        top_k);
+        top_k));
 }
 
-void xengine_launch_hccs_p2p_allgather(
+uint32_t xengine_launch_hccs_p2p_allgather(
     void* local_in,
     void* out,
     void* peer_ptrs,
@@ -1103,10 +1029,10 @@ void xengine_launch_hccs_p2p_allgather(
     void* stream)
 {
     if (world_size <= 1 || chunk_bytes <= 0) {
-        return;
+        return 0u;
     }
-    XENGINE_DISPATCH_STREAM(stream, "xe_p2p_ag", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allgather)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_p2p_ag", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allgather)(
             static_cast<uint32_t>(world_size),
             _xe_s,
             local_in,
@@ -1115,11 +1041,11 @@ void xengine_launch_hccs_p2p_allgather(
             epoch,
             rank,
             world_size,
-            chunk_bytes);
-    });
+            chunk_bytes));
+});
 }
 
-void xengine_launch_hccs_p2p_reducescatter_bf16(
+uint32_t xengine_launch_hccs_p2p_reducescatter_bf16(
     void* local_in,
     void* out,
     void* peer_ptrs,
@@ -1130,10 +1056,10 @@ void xengine_launch_hccs_p2p_reducescatter_bf16(
     void* stream)
 {
     if (world_size <= 1 || slice_elems <= 0) {
-        return;
+        return 0u;
     }
-    XENGINE_DISPATCH_STREAM(stream, "xe_p2p_rs", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_reducescatter_bf16)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_p2p_rs", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_reducescatter_bf16)(
             static_cast<uint32_t>(world_size),
             _xe_s,
             local_in,
@@ -1142,11 +1068,11 @@ void xengine_launch_hccs_p2p_reducescatter_bf16(
             epoch,
             rank,
             world_size,
-            slice_elems);
-    });
+            slice_elems));
+});
 }
 
-void xengine_launch_hccs_p2p_allreduce_bf16(
+uint32_t xengine_launch_hccs_p2p_allreduce_bf16(
     void* local_in,
     void* out,
     void* peer_ptrs,
@@ -1157,10 +1083,10 @@ void xengine_launch_hccs_p2p_allreduce_bf16(
     void* stream)
 {
     if (world_size <= 1 || num_elems <= 0) {
-        return;
+        return 0u;
     }
-    XENGINE_DISPATCH_STREAM(stream, "xe_p2p_ar", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allreduce_bf16)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_p2p_ar", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allreduce_bf16)(
             static_cast<uint32_t>(world_size),
             _xe_s,
             local_in,
@@ -1169,8 +1095,8 @@ void xengine_launch_hccs_p2p_allreduce_bf16(
             epoch,
             rank,
             world_size,
-            num_elems);
-    });
+            num_elems));
+});
 }
 
 static inline int32_t xengine_p2p_mc_k_sub(int32_t world_size)
@@ -1186,7 +1112,7 @@ static inline int32_t xengine_p2p_mc_k_sub(int32_t world_size)
     return k;
 }
 
-void xengine_launch_hccs_p2p_allgather_mc(
+uint32_t xengine_launch_hccs_p2p_allgather_mc(
     void* local_in,
     void* out,
     void* peer_ptrs,
@@ -1197,11 +1123,11 @@ void xengine_launch_hccs_p2p_allgather_mc(
     void* stream)
 {
     if (world_size <= 1 || chunk_bytes <= 0) {
-        return;
+        return 0u;
     }
     int32_t k_sub = xengine_p2p_mc_k_sub(world_size);
-    XENGINE_DISPATCH_STREAM(stream, "xe_p2p_agmc", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allgather_mc)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_p2p_agmc", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allgather_mc)(
             static_cast<uint32_t>(world_size * k_sub),
             _xe_s,
             local_in,
@@ -1211,11 +1137,11 @@ void xengine_launch_hccs_p2p_allgather_mc(
             rank,
             world_size,
             k_sub,
-            chunk_bytes);
-    });
+            chunk_bytes));
+});
 }
 
-void xengine_launch_hccs_p2p_reducescatter_bf16_mc(
+uint32_t xengine_launch_hccs_p2p_reducescatter_bf16_mc(
     void* local_in,
     void* out,
     void* peer_ptrs,
@@ -1226,11 +1152,11 @@ void xengine_launch_hccs_p2p_reducescatter_bf16_mc(
     void* stream)
 {
     if (world_size <= 1 || slice_elems <= 0) {
-        return;
+        return 0u;
     }
     int32_t k_sub = xengine_p2p_mc_k_sub(world_size);
-    XENGINE_DISPATCH_STREAM(stream, "xe_p2p_rsmc", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_reducescatter_bf16_mc)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_p2p_rsmc", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_reducescatter_bf16_mc)(
             static_cast<uint32_t>(world_size * k_sub),
             _xe_s,
             local_in,
@@ -1240,11 +1166,11 @@ void xengine_launch_hccs_p2p_reducescatter_bf16_mc(
             rank,
             world_size,
             k_sub,
-            slice_elems);
-    });
+            slice_elems));
+});
 }
 
-void xengine_launch_hccs_p2p_allgather_qx_sx(
+uint32_t xengine_launch_hccs_p2p_allgather_qx_sx(
     void* qx_in,
     void* sx_in,
     void* qx_out,
@@ -1260,11 +1186,11 @@ void xengine_launch_hccs_p2p_allgather_qx_sx(
 {
     if (world_size <= 1 || mhc_rows <= 0 || mhc_rows > 512 || world_size * mhc_rows > 2048
         || qx_chunk_bytes <= 0 || (qx_chunk_bytes & 31) != 0) {
-        return;
+        return 0u;
     }
     int32_t k_sub = (use_mc_layout != 0) ? xengine_p2p_mc_k_sub(world_size) : 1;
-    XENGINE_DISPATCH_STREAM(stream, "xe_p2p_agqs", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allgather_qx_sx)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_p2p_agqs", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allgather_qx_sx)(
             static_cast<uint32_t>(world_size * k_sub),
             _xe_s,
             qx_in,
@@ -1278,11 +1204,11 @@ void xengine_launch_hccs_p2p_allgather_qx_sx(
             k_sub,
             mhc_rows,
             qx_chunk_bytes,
-            use_mc_layout);
-    });
+            use_mc_layout));
+});
 }
 
-void xengine_launch_mix_w8a8_moe(
+uint32_t xengine_launch_mix_w8a8_moe(
     void* x_slice,
     void* topk_ids,
     void* topk_w,
@@ -1321,13 +1247,13 @@ void xengine_launch_mix_w8a8_moe(
     void* stream)
 {
     if (M <= 0 || H <= 0 || I <= 0 || world_size <= 1) {
-        return;
+        return 0u;
     }
     uint32_t cube_blocks = static_cast<uint32_t>(g_max_aiv_cores / 2);
     if (cube_blocks == 0) {
         cube_blocks = 20;
     }
-    ACLRT_LAUNCH_KERNEL(dsv41_mix_w8a8_moe)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mix_w8a8_moe)(
         cube_blocks,
         reinterpret_cast<aclrtStream>(stream),
         x_slice,
@@ -1364,10 +1290,10 @@ void xengine_launch_mix_w8a8_moe(
         E_loc,
         top_k,
         max_slots,
-        swiglu_limit);
+        swiglu_limit));
 }
 
-void xengine_launch_mix_w4a8_moe_v2(
+uint32_t xengine_launch_mix_w4a8_moe_v2(
     void* x_slice,
     void* topk_ids,
     void* topk_w,
@@ -1407,13 +1333,13 @@ void xengine_launch_mix_w4a8_moe_v2(
     void* stream)
 {
     if (M <= 0 || H <= 0 || I <= 0 || world_size <= 1) {
-        return;
+        return 0u;
     }
     uint32_t cube_blocks = static_cast<uint32_t>(g_max_aiv_cores / 2);
     if (cube_blocks == 0) {
         cube_blocks = 20;
     }
-    ACLRT_LAUNCH_KERNEL(dsv41_mix_w4a8_moe)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mix_w4a8_moe)(
         cube_blocks,
         reinterpret_cast<aclrtStream>(stream),
         x_slice,
@@ -1451,7 +1377,7 @@ void xengine_launch_mix_w4a8_moe_v2(
         top_k,
         max_slots,
         scale_planes,
-        swiglu_limit);
+        swiglu_limit));
 }
 
 int32_t xengine_mix_w4a8_moe_max_e_loc()
@@ -1459,7 +1385,7 @@ int32_t xengine_mix_w4a8_moe_max_e_loc()
     return 64;
 }
 
-void xengine_launch_swa_mla_kv_gather(
+uint32_t xengine_launch_swa_mla_kv_gather(
     void* kv_arena,
     void* swa_rel_i32,
     void* mla_slots_i32,
@@ -1472,12 +1398,12 @@ void xengine_launch_swa_mla_kv_gather(
     void* stream)
 {
     if (B <= 0 || W_ext <= 0) {
-        return;
+        return 0u;
     }
     int64_t max_work = static_cast<int64_t>(B) * ((copy_mla != 0 && C_mla > W_ext) ? C_mla : W_ext);
     int64_t tiles = (max_work + 7) / 8;
     uint32_t block_dim = xengine_clamp_block_dim(tiles > 0 ? tiles : 1);
-    ACLRT_LAUNCH_KERNEL(dsv41_swa_mla_kv_gather)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_swa_mla_kv_gather)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         kv_arena,
@@ -1488,10 +1414,10 @@ void xengine_launch_swa_mla_kv_gather(
         W_ext,
         C_mla,
         copy_mla,
-        layer_swa_base);
+        layer_swa_base));
 }
 
-void xengine_launch_bf16_top2_pack(
+uint32_t xengine_launch_bf16_top2_pack(
     void* logits,
     void* out_pack,
     int32_t num_rows,
@@ -1500,22 +1426,22 @@ void xengine_launch_bf16_top2_pack(
     void* stream)
 {
     if (num_rows <= 0 || vocab_size < 16 || (vocab_size & 15) != 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    XENGINE_DISPATCH_STREAM(stream, "xe_top2_pk", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(dsv41_bf16_top2_pack)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_top2_pk", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_bf16_top2_pack)(
             block_dim,
             _xe_s,
             logits,
             out_pack,
             num_rows,
             vocab_size,
-            vocab_offset);
-    });
+            vocab_offset));
+});
 }
 
-void xengine_launch_mhc_gemv_sinkhorn(
+uint32_t xengine_launch_mhc_gemv_sinkhorn(
     void* x,
     void* w,
     void* rstd,
@@ -1532,7 +1458,7 @@ void xengine_launch_mhc_gemv_sinkhorn(
     void* stream)
 {
     if (M <= 0 || K <= 0 || (K % 1024) != 0) {
-        return;
+        return 0u;
     }
     int32_t splits = 1;
     // Lock-free 2-stage Split-N (`dsv41_mhc_gemv_part` + `dsv41_mhc_gemv_sinkhorn_finalize`)
@@ -1560,7 +1486,7 @@ void xengine_launch_mhc_gemv_sinkhorn(
         }
     }
     if (splits > 1) {
-        ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_part)(
+        XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_part)(
             static_cast<uint32_t>(M * splits),
             reinterpret_cast<aclrtStream>(stream),
             x,
@@ -1568,8 +1494,8 @@ void xengine_launch_mhc_gemv_sinkhorn(
             ws,
             M,
             K,
-            splits);
-        ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_sinkhorn_finalize)(
+            splits));
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_sinkhorn_finalize)(
             xengine_clamp_block_dim(M),
             reinterpret_cast<aclrtStream>(stream),
             ws,
@@ -1582,10 +1508,9 @@ void xengine_launch_mhc_gemv_sinkhorn(
             M,
             splits,
             sinkhorn_iters,
-            hc_eps);
-        return;
+            hc_eps));
     }
-    ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_sinkhorn)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mhc_gemv_sinkhorn)(
         xengine_clamp_block_dim(M),
         reinterpret_cast<aclrtStream>(stream),
         x,
@@ -1601,10 +1526,10 @@ void xengine_launch_mhc_gemv_sinkhorn(
         K,
         1,
         sinkhorn_iters,
-        hc_eps);
+        hc_eps));
 }
 
-void xengine_launch_swiglu_quant_router_topk(
+uint32_t xengine_launch_swiglu_quant_router_topk(
     void* gu,
     void* logits,
     void* bias,
@@ -1625,12 +1550,12 @@ void xengine_launch_swiglu_quant_router_topk(
     void* stream)
 {
     if (M <= 0 || I <= 0) {
-        return;
+        return 0u;
     }
     const bool has_router = (logits != nullptr && bias != nullptr && E > 0 && top_k > 0);
     int32_t total = has_router ? (2 * M) : M;
     uint32_t block_dim = xengine_clamp_block_dim(total);
-    ACLRT_LAUNCH_KERNEL(dsv41_swiglu_quant_router_topk)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_swiglu_quant_router_topk)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         gu,
@@ -1649,10 +1574,10 @@ void xengine_launch_swiglu_quant_router_topk(
         top_k,
         valid_rows,
         swiglu_limit,
-        route_scale);
+        route_scale));
 }
 
-void xengine_launch_bf16_add_top1_pack(
+uint32_t xengine_launch_bf16_add_top1_pack(
     void* a,
     void* b,
     void* out_pack,
@@ -1664,11 +1589,11 @@ void xengine_launch_bf16_add_top1_pack(
     void* stream)
 {
     if (num_rows <= 0 || vocab_size < 16 || (vocab_size & 15) != 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    XENGINE_DISPATCH_STREAM(stream, "xe_top1_pk", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(dsv41_bf16_add_top1_pack)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_top1_pk", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_bf16_add_top1_pack)(
             block_dim,
             _xe_s,
             a,
@@ -1678,11 +1603,11 @@ void xengine_launch_bf16_add_top1_pack(
             vocab_size,
             b_row_stride,
             b_col_off,
-            vocab_offset);
-    });
+            vocab_offset));
+});
 }
 
-void xengine_launch_attn_sink_softmax_bf16(
+uint32_t xengine_launch_attn_sink_softmax_bf16(
     void* scores,
     void* valid,
     void* sink,
@@ -1694,10 +1619,10 @@ void xengine_launch_attn_sink_softmax_bf16(
     void* stream)
 {
     if (BW <= 0 || H <= 0 || H > 16 || K_seq <= 0 || K_seq > 640) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(BW) * H);
-    ACLRT_LAUNCH_KERNEL(dsv41_attn_sink_softmax_bf16)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_attn_sink_softmax_bf16)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         scores,
@@ -1707,10 +1632,10 @@ void xengine_launch_attn_sink_softmax_bf16(
         BW,
         H,
         K_seq,
-        sm_scale);
+        sm_scale));
 }
 
-void xengine_launch_tp_top1_reduce(
+uint32_t xengine_launch_tp_top1_reduce(
     void* pack_all,
     void* out_tokens,
     int32_t world_size,
@@ -1719,22 +1644,22 @@ void xengine_launch_tp_top1_reduce(
     void* stream)
 {
     if (world_size <= 0 || world_size > 16 || rows <= 0 || rows_pad < rows) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim((rows + 7) / 8);
-    XENGINE_DISPATCH_STREAM(stream, "xe_top1_rd", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(dsv41_tp_top1_reduce)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_top1_rd", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_tp_top1_reduce)(
             block_dim,
             _xe_s,
             pack_all,
             out_tokens,
             world_size,
             rows,
-            rows_pad);
-    });
+            rows_pad));
+});
 }
 
-void xengine_launch_tp_top2_reduce(
+uint32_t xengine_launch_tp_top2_reduce(
     void* pack_all,
     void* out_tokens,
     void* out_logprobs,
@@ -1745,11 +1670,11 @@ void xengine_launch_tp_top2_reduce(
     void* stream)
 {
     if (world_size <= 0 || world_size > 16 || rows <= 0 || rows_pad < rows) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim((rows + 3) / 4);
-    XENGINE_DISPATCH_STREAM(stream, "xe_top2_rd", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(dsv41_tp_top2_reduce)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_top2_rd", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_tp_top2_reduce)(
             block_dim,
             _xe_s,
             pack_all,
@@ -1758,11 +1683,11 @@ void xengine_launch_tp_top2_reduce(
             out_packed,
             world_size,
             rows,
-            rows_pad);
-    });
+            rows_pad));
+});
 }
 
-void xengine_launch_engram_lookup_dequant(
+uint32_t xengine_launch_engram_lookup_dequant(
     void* token_ids,
     void* prev_window,
     void* row_seq_ids,
@@ -1786,10 +1711,10 @@ void xengine_launch_engram_lookup_dequant(
     void* stream)
 {
     if (rows <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(rows * 24);
-    ACLRT_LAUNCH_KERNEL(dsv41_engram_lookup_dequant)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_engram_lookup_dequant)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         token_ids,
@@ -1811,10 +1736,10 @@ void xengine_launch_engram_lookup_dequant(
         vocab_start_idx,
         vocab_end_idx,
         local_vocab,
-        pad_compressed_id);
+        pad_compressed_id));
 }
 
-void xengine_launch_engram_gated_residual(
+uint32_t xengine_launch_engram_gated_residual(
     void* h_stream,
     void* h_orig,
     void* kv_proj,
@@ -1825,10 +1750,10 @@ void xengine_launch_engram_gated_residual(
     void* stream)
 {
     if (rows <= 0 || H <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(rows * 4);
-    ACLRT_LAUNCH_KERNEL(dsv41_engram_gated_residual)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_engram_gated_residual)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         h_stream,
@@ -1837,10 +1762,10 @@ void xengine_launch_engram_gated_residual(
         qk_prod_f32,
         rows,
         H,
-        norm_eps);
+        norm_eps));
 }
 
-void xengine_launch_mix_seq_shared_mla_v2(
+uint32_t xengine_launch_mix_seq_shared_mla_v2(
     void* q,
     void* kv_arena,
     void* swa_rel,
@@ -1863,13 +1788,13 @@ void xengine_launch_mix_seq_shared_mla_v2(
 {
     int32_t K_seq = W_ext + C_mla;
     if (B <= 0 || W <= 0 || H <= 0 || H > 16 || K_seq <= 0 || K_seq > 640 || workspace == nullptr) {
-        return;
+        return 0u;
     }
     uint32_t cube_blocks = static_cast<uint32_t>(g_max_aiv_cores / 2);
     if (cube_blocks == 0) {
         cube_blocks = 20;
     }
-    ACLRT_LAUNCH_KERNEL(dsv41_mix_seq_shared_mla)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mix_seq_shared_mla)(
         cube_blocks,
         reinterpret_cast<aclrtStream>(stream),
         q,
@@ -1889,10 +1814,10 @@ void xengine_launch_mix_seq_shared_mla_v2(
         C_mla,
         layer_swa_base,
         sm_scale,
-        apply_q_rope);
+        apply_q_rope));
 }
 
-void xengine_launch_mix_seq_shared_mla(
+uint32_t xengine_launch_mix_seq_shared_mla(
     void* q,
     void* kv_arena,
     void* swa_rel,
@@ -1912,12 +1837,12 @@ void xengine_launch_mix_seq_shared_mla(
     float sm_scale,
     void* stream)
 {
-    xengine_launch_mix_seq_shared_mla_v2(
+    return xengine_launch_mix_seq_shared_mla_v2(
         q, kv_arena, swa_rel, mla_slots, valid, sink, cos_sin, positions, out, workspace,
         B, W, H, W_ext, C_mla, layer_swa_base, sm_scale, 0, stream);
 }
 
-void xengine_launch_mix_sparse_prefill_mla_v2(
+uint32_t xengine_launch_mix_sparse_prefill_mla_v2(
     void* q,
     void* kv_arena,
     void* topk_idxs,
@@ -1938,13 +1863,13 @@ void xengine_launch_mix_sparse_prefill_mla_v2(
     void* stream)
 {
     if (S <= 0 || H <= 0 || H > 64 || K_topk <= 0 || K_topk > 640 || workspace == nullptr) {
-        return;
+        return 0u;
     }
     uint32_t cube_blocks = static_cast<uint32_t>(g_max_aiv_cores / 2);
     if (cube_blocks == 0) {
         cube_blocks = 20;
     }
-    ACLRT_LAUNCH_KERNEL(dsv41_mix_sparse_prefill_mla)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mix_sparse_prefill_mla)(
         cube_blocks,
         reinterpret_cast<aclrtStream>(stream),
         q,
@@ -1963,10 +1888,10 @@ void xengine_launch_mix_sparse_prefill_mla_v2(
         mla_stride,
         layer_swa_base,
         sm_scale,
-        apply_q_rope);
+        apply_q_rope));
 }
 
-void xengine_launch_mix_sparse_prefill_mla(
+uint32_t xengine_launch_mix_sparse_prefill_mla(
     void* q,
     void* kv_arena,
     void* topk_idxs,
@@ -1981,7 +1906,7 @@ void xengine_launch_mix_sparse_prefill_mla(
     float sm_scale,
     void* stream)
 {
-    xengine_launch_mix_sparse_prefill_mla_v2(
+    return xengine_launch_mix_sparse_prefill_mla_v2(
         q, kv_arena, topk_idxs, sink, cos_sin, positions, out, workspace, nullptr,
         S, H, K_topk, 0, K_topk, 0, sm_scale, 0, stream);
 }
@@ -1990,74 +1915,71 @@ void xengine_launch_mix_sparse_prefill_mla(
 // Qwen4-35B-A3B (`qwen4_moe`) Ascend C C-ABI Launchers
 // ============================================================================
 
-void xengine_launch_qwen4_grouped_gemma_rmsnorm(
+uint32_t xengine_launch_qwen4_grouped_gemma_rmsnorm(
     void* x, void* w, void* out, int32_t num_rows, int32_t hidden_size, float eps, void* stream)
 {
-    if (num_rows <= 0 || hidden_size <= 0) return;
+    if (num_rows <= 0 || hidden_size <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_grms", [=](aclrtStream _xe_s) {
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_grms", [=](aclrtStream _xe_s) -> uint32_t {
         if (num_rows >= 64 && hidden_size <= 2560 && (hidden_size & 15) == 0) {
-            ACLRT_LAUNCH_KERNEL(qwen4_grouped_gemma_rmsnorm_prefill)(
-                block_dim, _xe_s, x, w, out, num_rows, hidden_size, eps);
-            return;
+            XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_grouped_gemma_rmsnorm_prefill)(
+                block_dim, _xe_s, x, w, out, num_rows, hidden_size, eps));
         }
-        ACLRT_LAUNCH_KERNEL(qwen4_grouped_gemma_rmsnorm)(
-            block_dim, _xe_s, x, w, out, num_rows, hidden_size, eps);
-    });
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_grouped_gemma_rmsnorm)(
+            block_dim, _xe_s, x, w, out, num_rows, hidden_size, eps));
+});
 }
 
-void xengine_launch_qwen4_ungrouped_gemma_rmsnorm(
+uint32_t xengine_launch_qwen4_ungrouped_gemma_rmsnorm(
     void* x, void* w, void* out, int32_t num_rows, int32_t D, float eps, void* stream)
 {
-    if (num_rows <= 0 || D <= 0) return;
+    if (num_rows <= 0 || D <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_urms", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_ungrouped_gemma_rmsnorm)(
-            block_dim, _xe_s, x, w, out, num_rows, D, eps);
-    });
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_urms", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ungrouped_gemma_rmsnorm)(
+            block_dim, _xe_s, x, w, out, num_rows, D, eps));
+});
 }
 
-void xengine_launch_qwen4_hc_down_act(
+uint32_t xengine_launch_qwen4_hc_down_act(
     void* down_inj, void* low_out, void* inj_out, int32_t num_rows, int32_t stride, int32_t hc_low, void* stream)
 {
-    if (num_rows <= 0 || hc_low <= 0) return;
+    if (num_rows <= 0 || hc_low <= 0) return 0u;
     if (num_rows >= 32 && hc_low <= 320 && (hc_low & 15) == 0 && stride >= hc_low) {
         int64_t total_chunks = (static_cast<int64_t>(num_rows) + 7) / 8;
         uint32_t block_dim = xengine_clamp_block_dim(total_chunks);
-        XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcdn_pf", [=](aclrtStream _xe_s) {
-            ACLRT_LAUNCH_KERNEL(qwen4_hc_down_act_prefill)(
-                block_dim, _xe_s, down_inj, low_out, inj_out, num_rows, stride, hc_low);
+        return XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcdn_pf", [=](aclrtStream _xe_s) -> uint32_t {
+            XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_hc_down_act_prefill)(
+                block_dim, _xe_s, down_inj, low_out, inj_out, num_rows, stride, hc_low));
         });
-        return;
     }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcdn", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_hc_down_act)(
-            block_dim, _xe_s, down_inj, low_out, inj_out, num_rows, stride, hc_low);
-    });
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcdn", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_hc_down_act)(
+            block_dim, _xe_s, down_inj, low_out, inj_out, num_rows, stride, hc_low));
+});
 }
 
-void xengine_launch_qwen4_hc_up_mix_mean(
+uint32_t xengine_launch_qwen4_hc_up_mix_mean(
     void* up, void* h_norm, void* mixed_out, int32_t num_rows, int32_t hidden_size, void* stream)
 {
-    if (num_rows <= 0 || hidden_size <= 0) return;
+    if (num_rows <= 0 || hidden_size <= 0) return 0u;
     if (num_rows >= 16 && hidden_size <= 2560 && (hidden_size & 31) == 0) {
         uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * 2);
-        XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcup_pf", [=](aclrtStream _xe_s) {
-            ACLRT_LAUNCH_KERNEL(qwen4_hc_up_mix_mean_prefill)(
-                block_dim, _xe_s, up, h_norm, mixed_out, num_rows, hidden_size);
+        return XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcup_pf", [=](aclrtStream _xe_s) -> uint32_t {
+            XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_hc_up_mix_mean_prefill)(
+                block_dim, _xe_s, up, h_norm, mixed_out, num_rows, hidden_size));
         });
-        return;
     }
     int64_t n_chunks = hidden_size / 256;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_chunks);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcup", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_hc_up_mix_mean)(
-            block_dim, _xe_s, up, h_norm, mixed_out, num_rows, hidden_size);
-    });
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcup", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_hc_up_mix_mean)(
+            block_dim, _xe_s, up, h_norm, mixed_out, num_rows, hidden_size));
+});
 }
 
-void xengine_launch_qwen4_hc_combine_and_rmsnorm(
+uint32_t xengine_launch_qwen4_hc_combine_and_rmsnorm(
     void* hyper,
     void* sub_out,
     void* inj,
@@ -2068,25 +1990,24 @@ void xengine_launch_qwen4_hc_combine_and_rmsnorm(
     float eps,
     void* stream)
 {
-    if (num_rows <= 0 || hidden_size <= 0) return;
+    if (num_rows <= 0 || hidden_size <= 0) return 0u;
     if (num_rows >= 24 && hidden_size <= 2560 && (hidden_size & 63) == 0) {
         uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-        XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcmb_pf", [=](aclrtStream _xe_s) {
-            ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm_prefill)(
+        return XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcmb_pf", [=](aclrtStream _xe_s) -> uint32_t {
+            XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm_prefill)(
                 block_dim, _xe_s,
-                hyper, sub_out, inj, next_w, next_h_norm, num_rows, hidden_size, eps);
+                hyper, sub_out, inj, next_w, next_h_norm, num_rows, hidden_size, eps));
         });
-        return;
     }
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcmb", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_hcmb", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_hc_combine_and_rmsnorm)(
             block_dim, _xe_s,
-            hyper, sub_out, inj, next_w, next_h_norm, num_rows, hidden_size, eps);
-    });
+            hyper, sub_out, inj, next_w, next_h_norm, num_rows, hidden_size, eps));
+});
 }
 
-void xengine_launch_qwen4_ple_ngram_lookup(
+uint32_t xengine_launch_qwen4_ple_ngram_lookup(
     void* tokens,
     void* positions,
     void* qsl,
@@ -2109,34 +2030,34 @@ void xengine_launch_qwen4_ple_ngram_lookup(
     int32_t hidden_size,
     void* stream)
 {
-    if (num_seqs <= 0 || num_rows <= 0 || hidden_size <= 0) return;
+    if (num_seqs <= 0 || num_rows <= 0 || hidden_size <= 0) return 0u;
     uint32_t bd_tiles = xengine_clamp_block_dim((num_rows + 31) / 32);
     uint32_t bd_seqs = xengine_clamp_block_dim(num_seqs);
     uint32_t bd_rows = xengine_clamp_block_dim(num_rows);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_ple_ng", [=](aclrtStream _xe_s) {
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_ple_ng", [=](aclrtStream _xe_s) -> uint32_t {
         if (!is_decode && !has_save && num_rows >= 32 && num_seqs <= 512) {
-            ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance_prefill_fwd)(
+            XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance_prefill_fwd)(
                 bd_tiles, _xe_s,
                 tokens, positions, qsl, req_slots, tok_hist, tok_triples,
-                num_seqs, num_rows, eos_id);
-            ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance_prefill_state)(
+                num_seqs, num_rows, eos_id));
+            XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance_prefill_state)(
                 bd_seqs, _xe_s,
                 tokens, positions, qsl, req_slots, tok_hist,
-                num_seqs, eos_id);
+                num_seqs, eos_id));
         } else {
-            ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance)(
+            XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_hist_advance)(
                 bd_seqs, _xe_s,
                 tokens, positions, qsl, req_slots, tok_hist, save_tok_hist, tok_triples,
-                num_seqs, eos_id, is_decode, has_save);
+                num_seqs, eos_id, is_decode, has_save));
         }
-        ACLRT_LAUNCH_KERNEL(qwen4_ple_ngram_gather)(
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_ngram_gather)(
             bd_rows, _xe_s,
             tok_triples, layer_mult, vocab_sizes, offsets, ngram_shard, out_emb,
-            num_rows, row_start, row_end, hidden_size);
-    });
+            num_rows, row_start, row_end, hidden_size));
+});
 }
 
-void xengine_launch_qwen4_ple_signed_sqrt_gate_norm(
+uint32_t xengine_launch_qwen4_ple_signed_sqrt_gate_norm(
     void* key_raw,
     void* val,
     void* hyper,
@@ -2150,20 +2071,20 @@ void xengine_launch_qwen4_ple_signed_sqrt_gate_norm(
     float eps,
     void* stream)
 {
-    if (num_rows <= 0 || hidden_size <= 0) return;
+    if (num_rows <= 0 || hidden_size <= 0) return 0u;
     int64_t total_tasks = (num_rows >= 32 && hidden_size <= 2048)
         ? static_cast<int64_t>(num_rows)
         : (static_cast<int64_t>(num_rows) * 4);
     uint32_t block_dim = xengine_clamp_block_dim(total_tasks);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_ple_gn", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_ple_signed_sqrt_gate_norm)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_ple_gn", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_signed_sqrt_gate_norm)(
             block_dim, _xe_s,
             key_raw, val, hyper, norm_key_w, norm_query_w, norm_conv_w,
-            gv_out, gvn_out, num_rows, hidden_size, eps);
-    });
+            gv_out, gvn_out, num_rows, hidden_size, eps));
+});
 }
 
-void xengine_launch_qwen4_ple_dilated_conv1d_add(
+uint32_t xengine_launch_qwen4_ple_dilated_conv1d_add(
     void* gv,
     void* gvn,
     void* conv_w,
@@ -2179,18 +2100,18 @@ void xengine_launch_qwen4_ple_dilated_conv1d_add(
     int32_t has_save,
     void* stream)
 {
-    if (num_seqs <= 0 || hc_hidden <= 0) return;
+    if (num_seqs <= 0 || hc_hidden <= 0) return 0u;
     int64_t n_chunks = hc_hidden / 1024;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_seqs) * n_chunks);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_ple_cv", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_ple_cv", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add)(
             block_dim, _xe_s,
             gv, gvn, conv_w, conv_state, save_state, hyper, qsl, req_slots, positions,
-            num_seqs, hc_hidden, is_decode, has_save);
-    });
+            num_seqs, hc_hidden, is_decode, has_save));
+});
 }
 
-void xengine_launch_qwen4_ple_dilated_conv1d_add_prefill(
+uint32_t xengine_launch_qwen4_ple_dilated_conv1d_add_prefill(
     void* gv,
     void* gvn,
     void* conv_w,
@@ -2204,22 +2125,22 @@ void xengine_launch_qwen4_ple_dilated_conv1d_add_prefill(
     int32_t hc_hidden,
     void* stream)
 {
-    if (num_seqs <= 0 || num_rows <= 0 || hc_hidden <= 0) return;
+    if (num_seqs <= 0 || num_rows <= 0 || hc_hidden <= 0) return 0u;
     int64_t n_chunks = hc_hidden / 1024;
     uint32_t bd_tiles = xengine_clamp_block_dim(static_cast<int64_t>((num_rows + 3) / 4) * n_chunks);
     uint32_t bd_state = xengine_clamp_block_dim(static_cast<int64_t>(num_seqs) * n_chunks);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_ple_cvp", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add_prefill_fwd)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_ple_cvp", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add_prefill_fwd)(
             bd_tiles, _xe_s,
             gv, gvn, conv_w, conv_state, hyper, qsl, req_slots, positions,
-            num_seqs, num_rows, hc_hidden);
-        ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add_prefill_state)(
+            num_seqs, num_rows, hc_hidden));
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_ple_dilated_conv1d_add_prefill_state)(
             bd_state, _xe_s,
-            gvn, conv_state, qsl, req_slots, positions, num_seqs, hc_hidden);
-    });
+            gvn, conv_state, qsl, req_slots, positions, num_seqs, hc_hidden));
+});
 }
 
-void xengine_launch_qwen4_gdn_conv1d(
+uint32_t xengine_launch_qwen4_gdn_conv1d(
     void* qkvzba,
     void* conv_w,
     void* conv_states,
@@ -2235,18 +2156,18 @@ void xengine_launch_qwen4_gdn_conv1d(
     int32_t has_save,
     void* stream)
 {
-    if (num_seqs <= 0 || conv_dim <= 0) return;
+    if (num_seqs <= 0 || conv_dim <= 0) return 0u;
     int32_t n_chunks = conv_dim / 256;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_seqs) * n_chunks);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_cv", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_cv", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d)(
             block_dim, _xe_s,
             qkvzba, conv_w, conv_states, save_states, out, qsl, req_slots, positions,
-            num_seqs, conv_dim, proj_dim, is_decode, has_save);
-    });
+            num_seqs, conv_dim, proj_dim, is_decode, has_save));
+});
 }
 
-void xengine_launch_qwen4_gdn_conv1d_prefill_apc(
+uint32_t xengine_launch_qwen4_gdn_conv1d_prefill_apc(
     void* qkvzba,
     void* conv_w,
     void* conv_states,
@@ -2264,7 +2185,7 @@ void xengine_launch_qwen4_gdn_conv1d_prefill_apc(
     int32_t proj_dim,
     void* stream)
 {
-    if (num_seqs <= 0 || num_rows <= 0 || conv_dim <= 0) return;
+    if (num_seqs <= 0 || num_rows <= 0 || conv_dim <= 0) return 0u;
     int32_t chunk = ((conv_dim % 1280) == 0)
         ? 1280
         : (((conv_dim % 640) == 0) ? 640 : (((conv_dim % 512) == 0) ? 512 : 256));
@@ -2277,20 +2198,20 @@ void xengine_launch_qwen4_gdn_conv1d_prefill_apc(
         xengine_clamp_block_dim(static_cast<int64_t>((num_rows + 7) / 8) * n_chunks);
     uint32_t bd_state =
         xengine_clamp_block_dim(static_cast<int64_t>(num_seqs + apc_n) * n_chunks);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_cvpa", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_fwd)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_cvpa", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_fwd)(
             bd_tiles, _xe_s,
             qkvzba, conv_w, conv_states, out, qsl, req_slots, positions,
-            num_seqs, num_rows, conv_dim, proj_dim);
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_state)(
+            num_seqs, num_rows, conv_dim, proj_dim));
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_state)(
             bd_state, _xe_s,
             qkvzba, conv_states, qsl, req_slots, positions,
             apc_conv_states, apc_src_rows, apc_dst_ids,
-            num_seqs, apc_n, conv_dim, proj_dim);
-    });
+            num_seqs, apc_n, conv_dim, proj_dim));
+});
 }
 
-void xengine_launch_qwen4_gdn_conv1d_prefill(
+uint32_t xengine_launch_qwen4_gdn_conv1d_prefill(
     void* qkvzba,
     void* conv_w,
     void* conv_states,
@@ -2304,7 +2225,7 @@ void xengine_launch_qwen4_gdn_conv1d_prefill(
     int32_t proj_dim,
     void* stream)
 {
-    if (num_seqs <= 0 || num_rows <= 0 || conv_dim <= 0) return;
+    if (num_seqs <= 0 || num_rows <= 0 || conv_dim <= 0) return 0u;
     int32_t chunk = ((conv_dim % 1280) == 0)
         ? 1280
         : (((conv_dim % 640) == 0) ? 640 : (((conv_dim % 512) == 0) ? 512 : 256));
@@ -2312,20 +2233,20 @@ void xengine_launch_qwen4_gdn_conv1d_prefill(
     uint32_t bd_tiles =
         xengine_clamp_block_dim(static_cast<int64_t>((num_rows + 7) / 8) * n_chunks);
     uint32_t bd_state = xengine_clamp_block_dim(static_cast<int64_t>(num_seqs) * n_chunks);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_cvp", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_fwd)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_cvp", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_fwd)(
             bd_tiles, _xe_s,
             qkvzba, conv_w, conv_states, out, qsl, req_slots, positions,
-            num_seqs, num_rows, conv_dim, proj_dim);
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_state)(
+            num_seqs, num_rows, conv_dim, proj_dim));
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_conv1d_prefill_state)(
             bd_state, _xe_s,
             qkvzba, conv_states, qsl, req_slots, positions,
             nullptr, nullptr, nullptr,
-            num_seqs, 0, conv_dim, proj_dim);
-    });
+            num_seqs, 0, conv_dim, proj_dim));
+});
 }
 
-void xengine_launch_qwen4_gdn_delta_recurrence_gated_norm(
+uint32_t xengine_launch_qwen4_gdn_delta_recurrence_gated_norm(
     void* qkv_conv,
     void* qkvzba,
     void* ssm_states,
@@ -2348,18 +2269,18 @@ void xengine_launch_qwen4_gdn_delta_recurrence_gated_norm(
     int32_t has_save,
     void* stream)
 {
-    if (num_seqs <= 0 || n_v <= 0) return;
+    if (num_seqs <= 0 || n_v <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_seqs) * n_v);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_rc", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_gated_norm)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_rc", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_gated_norm)(
             block_dim, _xe_s,
             qkv_conv, qkvzba, ssm_states, save_ssm_states, nullptr, a_log, dt_bias, norm_w, out,
             qsl, req_slots, positions, num_seqs, n_k, n_v, conv_dim, proj_dim, eps,
-            gate_is_sigmoid, is_decode, has_save);
-    });
+            gate_is_sigmoid, is_decode, has_save));
+});
 }
 
-void xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm(
+uint32_t xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm(
     void* qkv_conv,
     void* qkvzba,
     void* ssm_states,
@@ -2383,19 +2304,19 @@ void xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm(
     int32_t has_save,
     void* stream)
 {
-    if (num_seqs <= 0 || n_v <= 0) return;
+    if (num_seqs <= 0 || n_v <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_seqs) * n_v);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_rcd", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_gated_norm)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_rcd", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_gated_norm)(
             block_dim, _xe_s,
             qkv_conv, qkvzba, ssm_states, save_ssm_states, save_ssm_deltas,
             a_log, dt_bias, norm_w, out,
             qsl, req_slots, positions, num_seqs, n_k, n_v, conv_dim, proj_dim, eps,
-            gate_is_sigmoid, is_decode, has_save);
-    });
+            gate_is_sigmoid, is_decode, has_save));
+});
 }
 
-void xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm(
+uint32_t xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm(
     void* qkv_conv,
     void* qkvzba,
     void* ssm_states,
@@ -2421,22 +2342,22 @@ void xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm(
     int32_t v_splits,
     void* stream)
 {
-    if (num_seqs <= 0 || n_v <= 0 || num_rows <= 0) return;
+    if (num_seqs <= 0 || n_v <= 0 || num_rows <= 0) return 0u;
     int64_t p1 = static_cast<int64_t>(num_seqs) * n_v * v_splits;
     int64_t p2 = static_cast<int64_t>(num_rows) * n_v;
     uint32_t aiv_needed = xengine_clamp_block_dim(p1 > p2 ? p1 : p2);
     uint32_t block_dim = (aiv_needed + 1U) / 2U;
     if (block_dim == 0U) block_dim = 1U;
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_sv", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_splitv_gated_norm)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_sv", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_splitv_gated_norm)(
             block_dim, _xe_s,
             qkv_conv, qkvzba, ssm_states, save_ssm_states, nullptr, a_log, dt_bias, norm_w,
             y_raw, out, qsl, req_slots, positions, num_seqs, n_k, n_v, conv_dim,
-            proj_dim, eps, gate_is_sigmoid, is_decode, has_save, v_splits);
-    });
+            proj_dim, eps, gate_is_sigmoid, is_decode, has_save, v_splits));
+});
 }
 
-void xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm(
+uint32_t xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm(
     void* qkv_conv,
     void* qkvzba,
     void* ssm_states,
@@ -2463,23 +2384,23 @@ void xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm(
     int32_t v_splits,
     void* stream)
 {
-    if (num_seqs <= 0 || n_v <= 0 || num_rows <= 0) return;
+    if (num_seqs <= 0 || n_v <= 0 || num_rows <= 0) return 0u;
     int64_t p1 = static_cast<int64_t>(num_seqs) * n_v * v_splits;
     int64_t p2 = static_cast<int64_t>(num_rows) * n_v;
     uint32_t aiv_needed = xengine_clamp_block_dim(p1 > p2 ? p1 : p2);
     uint32_t block_dim = (aiv_needed + 1U) / 2U;
     if (block_dim == 0U) block_dim = 1U;
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_svd", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_splitv_gated_norm)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_svd", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_splitv_gated_norm)(
             block_dim, _xe_s,
             qkv_conv, qkvzba, ssm_states, save_ssm_states, save_ssm_deltas,
             a_log, dt_bias, norm_w,
             y_raw, out, qsl, req_slots, positions, num_seqs, n_k, n_v, conv_dim,
-            proj_dim, eps, gate_is_sigmoid, is_decode, has_save, v_splits);
-    });
+            proj_dim, eps, gate_is_sigmoid, is_decode, has_save, v_splits));
+});
 }
 
-void xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm(
+uint32_t xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm(
     void* qkv_conv,
     void* qkvzba,
     void* ssm_states,
@@ -2508,24 +2429,24 @@ void xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm(
     int32_t v_splits,
     void* stream)
 {
-    if (num_seqs <= 0 || n_v <= 0 || num_rows <= 0) return;
+    if (num_seqs <= 0 || n_v <= 0 || num_rows <= 0) return 0u;
     int64_t p1 = static_cast<int64_t>(num_seqs) * n_v * v_splits;
     int64_t p2 = static_cast<int64_t>(num_rows) * n_v;
     uint32_t aiv_needed = xengine_clamp_block_dim(p1 > p2 ? p1 : p2);
     uint32_t block_dim = (aiv_needed + 1U) / 2U;
     if (block_dim == 0U) block_dim = 1U;
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_sva", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_splitv_apc_gated_norm)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_sva", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_splitv_apc_gated_norm)(
             block_dim, _xe_s,
             qkv_conv, qkvzba, ssm_states, save_ssm_states, nullptr,
             apc_ssm_states, apc_save_row, apc_save_dst,
             a_log, dt_bias, norm_w,
             y_raw, out, qsl, req_slots, positions, num_seqs, n_k, n_v, conv_dim,
-            proj_dim, eps, gate_is_sigmoid, is_decode, has_save, v_splits);
-    });
+            proj_dim, eps, gate_is_sigmoid, is_decode, has_save, v_splits));
+});
 }
 
-void xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm(
+uint32_t xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm(
     void* qkv_conv,
     void* qkvzba,
     void* ssm_states,
@@ -2555,24 +2476,24 @@ void xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm(
     int32_t v_splits,
     void* stream)
 {
-    if (num_seqs <= 0 || n_v <= 0 || num_rows <= 0) return;
+    if (num_seqs <= 0 || n_v <= 0 || num_rows <= 0) return 0u;
     int64_t p1 = static_cast<int64_t>(num_seqs) * n_v * v_splits;
     int64_t p2 = static_cast<int64_t>(num_rows) * n_v;
     uint32_t aiv_needed = xengine_clamp_block_dim(p1 > p2 ? p1 : p2);
     uint32_t block_dim = (aiv_needed + 1U) / 2U;
     if (block_dim == 0U) block_dim = 1U;
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_svad", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_splitv_apc_gated_norm)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_svad", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_splitv_apc_gated_norm)(
             block_dim, _xe_s,
             qkv_conv, qkvzba, ssm_states, save_ssm_states, save_ssm_deltas,
             apc_ssm_states, apc_save_row, apc_save_dst,
             a_log, dt_bias, norm_w,
             y_raw, out, qsl, req_slots, positions, num_seqs, n_k, n_v, conv_dim,
-            proj_dim, eps, gate_is_sigmoid, is_decode, has_save, v_splits);
-    });
+            proj_dim, eps, gate_is_sigmoid, is_decode, has_save, v_splits));
+});
 }
 
-void xengine_launch_qwen4_gdn_prefill_prep(
+uint32_t xengine_launch_qwen4_gdn_prefill_prep(
     void* qkv_conv,
     void* qkvzba,
     void* a_log,
@@ -2589,17 +2510,17 @@ void xengine_launch_qwen4_gdn_prefill_prep(
     int32_t proj_dim,
     void* stream)
 {
-    if (num_rows <= 0) return;
+    if (num_rows <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_pr", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_prefill_prep)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_pr", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_prefill_prep)(
             block_dim, _xe_s,
             qkv_conv, qkvzba, a_log, dt_bias, q_out, k_out, v_out, beta_out, g_out,
-            num_rows, n_k, n_v, conv_dim, proj_dim);
-    });
+            num_rows, n_k, n_v, conv_dim, proj_dim));
+});
 }
 
-void xengine_launch_qwen4_gdn_wy_pack(
+uint32_t xengine_launch_qwen4_gdn_wy_pack(
     void* q_in,
     void* k_in,
     void* v_in,
@@ -2620,19 +2541,19 @@ void xengine_launch_qwen4_gdn_wy_pack(
     float scale,
     void* stream)
 {
-    if (n_chunks <= 0 || n_k <= 0 || n_v <= 0) return;
+    if (n_chunks <= 0 || n_k <= 0 || n_v <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(n_chunks) * n_v);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_pk", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_pack)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_pk", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_pack)(
             block_dim, _xe_s,
             q_in, k_in, v_in, beta_in, g_in,
             q_nk_out, k_nk_out, k_beta_out, v_beta_out, k_decay_out, q_decay_out,
             g_cum_out, beta_out, g_last_exp_out,
-            n_chunks, n_k, n_v, scale);
-    });
+            n_chunks, n_k, n_v, scale));
+});
 }
 
-void xengine_launch_qwen4_gdn_wy_pack_from_conv(
+uint32_t xengine_launch_qwen4_gdn_wy_pack_from_conv(
     void* qkv_conv,
     void* qkvzba,
     void* a_log,
@@ -2658,35 +2579,35 @@ void xengine_launch_qwen4_gdn_wy_pack_from_conv(
     int32_t nk_mat_stride,
     void* stream)
 {
-    if (n_chunks <= 0 || n_k <= 0 || n_v <= 0) return;
+    if (n_chunks <= 0 || n_k <= 0 || n_v <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(n_chunks) * n_v);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_pkc", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_pack_from_conv)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_pkc", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_pack_from_conv)(
             block_dim, _xe_s,
             qkv_conv, qkvzba, a_log, dt_bias,
             q_nk_out, k_nk_out, k_beta_out, v_beta_out, k_decay_out, q_decay_out,
             g_cum_out, beta_out, g_last_exp_out, g_diag16_out, chunk_meta,
             valid_tokens, n_chunks, n_k, n_v, conv_dim, proj_dim, scale,
-            nk_mat_stride);
-    });
+            nk_mat_stride));
+});
 }
 
-void xengine_launch_qwen4_gdn_wy_neg_add_diag(
+uint32_t xengine_launch_qwen4_gdn_wy_neg_add_diag(
     void* m,
     void* g_last_exp,
     int32_t num_mats,
     void* stream)
 {
-    if (num_mats <= 0) return;
+    if (num_mats <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_mats) * 4);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_nad", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_neg_add_diag)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_nad", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_neg_add_diag)(
             block_dim, _xe_s,
-            m, g_last_exp, nullptr, num_mats, 1);
-    });
+            m, g_last_exp, nullptr, num_mats, 1));
+});
 }
 
-void xengine_launch_qwen4_gdn_wy_neg_add_diag_masked(
+uint32_t xengine_launch_qwen4_gdn_wy_neg_add_diag_masked(
     void* m,
     void* g_last_exp,
     void* keep_mask,
@@ -2694,16 +2615,16 @@ void xengine_launch_qwen4_gdn_wy_neg_add_diag_masked(
     int32_t n_v,
     void* stream)
 {
-    if (num_mats <= 0) return;
+    if (num_mats <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_mats) * 4);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_nadm", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_neg_add_diag)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_nadm", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_neg_add_diag)(
             block_dim, _xe_s,
-            m, g_last_exp, keep_mask, num_mats, n_v);
-    });
+            m, g_last_exp, keep_mask, num_mats, n_v));
+});
 }
 
-void xengine_launch_qwen4_gdn_wy128_prep_schur(
+uint32_t xengine_launch_qwen4_gdn_wy128_prep_schur(
     void* kk_in,
     void* qk_in,
     void* g_cum_in,
@@ -2721,18 +2642,18 @@ void xengine_launch_qwen4_gdn_wy128_prep_schur(
     int32_t nk_mat_stride,
     void* stream)
 {
-    if (n_chunks <= 0 || n_k <= 0 || n_v <= 0) return;
+    if (n_chunks <= 0 || n_k <= 0 || n_v <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(n_chunks) * n_v);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_sch", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_prep_schur)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_sch", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_prep_schur)(
             block_dim, _xe_s,
             kk_in, qk_in, g_cum_in, beta_in,
             qk_causal_out, t16_even_out, t16_odd_out, neg_b16_out, neg_b32_out, neg_b64_out,
-            n_chunks, n_k, n_v, scale, nk_mat_stride);
-    });
+            n_chunks, n_k, n_v, scale, nk_mat_stride));
+});
 }
 
-void xengine_launch_qwen4_gdn_wy128_schur_wu_cube(
+uint32_t xengine_launch_qwen4_gdn_wy128_schur_wu_cube(
     void* zero128,
     void* t16_even,
     void* t16_odd,
@@ -2746,20 +2667,20 @@ void xengine_launch_qwen4_gdn_wy128_schur_wu_cube(
     int32_t num_mats,
     void* stream)
 {
-    if (num_mats <= 0) return;
+    if (num_mats <= 0) return 0u;
     int64_t max_aic = static_cast<int64_t>(g_max_aiv_cores / 2);
     if (max_aic <= 0) max_aic = 20;
     uint32_t block_dim = static_cast<uint32_t>(num_mats < max_aic ? num_mats : max_aic);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_cwu", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_schur_wu_cube)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_cwu", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_schur_wu_cube)(
             block_dim, _xe_s,
             zero128, t16_even, t16_odd, neg_b16, neg_b32, neg_b64,
             k_beta, v_beta, w_out, u_out,
-            num_mats);
-    });
+            num_mats));
+});
 }
 
-void xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube(
+uint32_t xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube(
     void* zero128,
     void* eye64,
     void* g_diag16,
@@ -2774,21 +2695,21 @@ void xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube(
     int32_t blk_sz,
     void* stream)
 {
-    if (n_chunks <= 0 || n_v <= 0 || blk_sz <= 0) return;
+    if (n_chunks <= 0 || n_v <= 0 || blk_sz <= 0) return 0u;
     int64_t total = static_cast<int64_t>(n_chunks / blk_sz) * n_v;
-    if (total <= 0) return;
+    if (total <= 0) return 0u;
     int64_t max_aic = static_cast<int64_t>(g_max_aiv_cores / 2);
     if (max_aic <= 0) max_aic = 20;
     uint32_t block_dim = static_cast<uint32_t>(total < max_aic ? total : max_aic);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_mbr", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_mb_blk_reduce_cube)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_mbr", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_mb_blk_reduce_cube)(
             block_dim, _xe_s,
             zero128, eye64, g_diag16, w_neg, u, k_decay, s_in, s_all, p_loc,
-            n_chunks, n_v, blk_sz);
-    });
+            n_chunks, n_v, blk_sz));
+});
 }
 
-void xengine_launch_qwen4_gdn_wy128_blk_scan_cube(
+uint32_t xengine_launch_qwen4_gdn_wy128_blk_scan_cube(
     void* eye64,
     void* p_loc,
     void* s_all,
@@ -2798,20 +2719,20 @@ void xengine_launch_qwen4_gdn_wy128_blk_scan_cube(
     int32_t blk_sz,
     void* stream)
 {
-    if (n_chunks <= 0 || n_v <= 0 || blk_sz <= 0) return;
-    if ((n_chunks / blk_sz) <= 1) return;
+    if (n_chunks <= 0 || n_v <= 0 || blk_sz <= 0) return 0u;
+    if ((n_chunks / blk_sz) <= 1) return 0u;
     int64_t max_aic = static_cast<int64_t>(g_max_aiv_cores / 2);
     if (max_aic <= 0) max_aic = 20;
     uint32_t block_dim = static_cast<uint32_t>(n_v < max_aic ? n_v : max_aic);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_bsc", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_blk_scan_cube)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_bsc", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_blk_scan_cube)(
             block_dim, _xe_s,
             eye64, p_loc, s_all, s_in,
-            n_chunks, n_v, blk_sz);
-    });
+            n_chunks, n_v, blk_sz));
+});
 }
 
-void xengine_launch_qwen4_gdn_wy128_prop_vny_cube(
+uint32_t xengine_launch_qwen4_gdn_wy128_prop_vny_cube(
     void* eye64,
     void* w_neg,
     void* u,
@@ -2825,21 +2746,21 @@ void xengine_launch_qwen4_gdn_wy128_prop_vny_cube(
     int32_t blk_sz,
     void* stream)
 {
-    if (n_chunks <= 0 || n_v <= 0 || blk_sz <= 0) return;
+    if (n_chunks <= 0 || n_v <= 0 || blk_sz <= 0) return 0u;
     int64_t total = static_cast<int64_t>(n_chunks / blk_sz) * n_v;
-    if (total <= 0) return;
+    if (total <= 0) return 0u;
     int64_t max_aic = static_cast<int64_t>(g_max_aiv_cores / 2);
     if (max_aic <= 0) max_aic = 20;
     uint32_t block_dim = static_cast<uint32_t>(total < max_aic ? total : max_aic);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_vny", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_prop_vny_cube)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_vny", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy128_prop_vny_cube)(
             block_dim, _xe_s,
             eye64, w_neg, u, q_decay, qkc, p_loc, s_all, y_out,
-            n_chunks, n_v, blk_sz);
-    });
+            n_chunks, n_v, blk_sz));
+});
 }
 
-void xengine_launch_qwen4_gdn_wy_pack_2x2_tril(
+uint32_t xengine_launch_qwen4_gdn_wy_pack_2x2_tril(
     void* l0,
     void* l1,
     void* off,
@@ -2849,16 +2770,16 @@ void xengine_launch_qwen4_gdn_wy_pack_2x2_tril(
     int32_t S,
     void* stream)
 {
-    if (num_mats <= 0 || S <= 0) return;
+    if (num_mats <= 0 || S <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(num_mats);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_2x2", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_pack_2x2_tril)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_2x2", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_pack_2x2_tril)(
             block_dim, _xe_s,
-            l0, l1, off, dst_even, dst_odd, num_mats, S);
-    });
+            l0, l1, off, dst_even, dst_odd, num_mats, S));
+});
 }
 
-void xengine_launch_qwen4_gdn_wy_unpack_add(
+uint32_t xengine_launch_qwen4_gdn_wy_unpack_add(
     void* y1,
     void* y2,
     void* y_out,
@@ -2866,16 +2787,16 @@ void xengine_launch_qwen4_gdn_wy_unpack_add(
     int32_t n_v,
     void* stream)
 {
-    if (n_chunks <= 0 || n_v <= 0) return;
+    if (n_chunks <= 0 || n_v <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(n_chunks) * n_v);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_unp", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_unpack_add)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_unp", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_unpack_add)(
             block_dim, _xe_s,
-            y1, y2, y_out, n_chunks, n_v);
-    });
+            y1, y2, y_out, n_chunks, n_v));
+});
 }
 
-void xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated(
+uint32_t xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated(
     void* y1,
     void* y2,
     void* qkvzba,
@@ -2891,19 +2812,19 @@ void xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated(
     int32_t gate_is_sigmoid,
     void* stream)
 {
-    if (valid_tokens <= 0 || n_chunks <= 0 || n_v <= 0) return;
+    if (valid_tokens <= 0 || n_chunks <= 0 || n_v <= 0) return 0u;
     int32_t active_chunks = (chunk_meta != nullptr) ? n_chunks : ((valid_tokens + 127) / 128);
     if (active_chunks > n_chunks) active_chunks = n_chunks;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(active_chunks) * n_v);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_urn", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_unpack_add_rmsnorm_gated)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_wy_urn", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_wy_unpack_add_rmsnorm_gated)(
             block_dim, _xe_s,
             y1, y2, qkvzba, norm_w, out, chunk_meta,
-            valid_tokens, n_chunks, n_v, conv_dim, proj_dim, eps, gate_is_sigmoid);
-    });
+            valid_tokens, n_chunks, n_v, conv_dim, proj_dim, eps, gate_is_sigmoid));
+});
 }
 
-void xengine_launch_qwen4_gdn_rmsnorm_gated(
+uint32_t xengine_launch_qwen4_gdn_rmsnorm_gated(
     void* y,
     void* qkvzba,
     void* norm_w,
@@ -2916,16 +2837,16 @@ void xengine_launch_qwen4_gdn_rmsnorm_gated(
     int32_t gate_is_sigmoid,
     void* stream)
 {
-    if (num_rows <= 0 || n_v <= 0) return;
+    if (num_rows <= 0 || n_v <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_v);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_rn", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_gdn_rmsnorm_gated)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_rn", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_rmsnorm_gated)(
             block_dim, _xe_s,
-            y, qkvzba, norm_w, out, num_rows, n_v, conv_dim, proj_dim, eps, gate_is_sigmoid);
-    });
+            y, qkvzba, norm_w, out, num_rows, n_v, conv_dim, proj_dim, eps, gate_is_sigmoid));
+});
 }
 
-void xengine_launch_qwen4_qsa_prologue(
+uint32_t xengine_launch_qwen4_qsa_prologue(
     void* qkv_idx,
     void* q_norm_w,
     void* k_norm_w,
@@ -2955,7 +2876,7 @@ void xengine_launch_qwen4_qsa_prologue(
     int32_t has_save,
     void* stream)
 {
-    if (num_rows <= 0 || num_seqs <= 0) return;
+    if (num_rows <= 0 || num_seqs <= 0) return 0u;
     uint32_t bd_rows = xengine_clamp_block_dim(num_rows);
     uint32_t bd_qsa_pf = xengine_clamp_block_dim((num_rows + 3) / 4);
     uint32_t bd_tiles = xengine_clamp_block_dim((num_rows + 15) / 16);
@@ -2963,41 +2884,42 @@ void xengine_launch_qwen4_qsa_prologue(
     int32_t idx_k_col_off = n_q * 512 + n_kv * 512 + 512;
     bool use_qsa_pf = (num_rows >= 32 && n_q >= 1 && n_q <= 4 && n_kv >= 1 && n_kv <= 2 &&
                        qkv_idx_dim > 0 && qkv_idx_dim <= 3072 && (qkv_idx_dim % 16) == 0);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_qsa_pr", [=](aclrtStream _xe_s) {
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_qsa_pr", [=](aclrtStream _xe_s) -> uint32_t {
         if (use_qsa_pf) {
-            ACLRT_LAUNCH_KERNEL(qwen4_qsa_qkv_norm_rope_scatter_prefill)(
+            XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_qkv_norm_rope_scatter_prefill)(
                 bd_qsa_pf, _xe_s,
                 qkv_idx, q_norm_w, k_norm_w, idx_q_norm_w, cos_sin, positions, slot_mapping,
                 q_out, gate_out, idx_q_out, k_cache, v_cache, num_rows, n_q, n_kv, kv_head_stride,
-                qkv_idx_dim, eps);
+                qkv_idx_dim, eps));
         } else {
-            ACLRT_LAUNCH_KERNEL(qwen4_qsa_qkv_norm_rope_scatter)(
+            XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_qkv_norm_rope_scatter)(
                 bd_rows, _xe_s,
                 qkv_idx, q_norm_w, k_norm_w, idx_q_norm_w, cos_sin, positions, slot_mapping,
                 q_out, gate_out, idx_q_out, k_cache, v_cache, num_rows, n_q, n_kv, kv_head_stride,
-                qkv_idx_dim, eps);
+                qkv_idx_dim, eps));
         }
         if (!is_decode && !has_save && num_rows >= 32 && num_seqs <= 512) {
-            ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress_prefill_fwd)(
+            XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress_prefill_fwd)(
                 bd_tiles, _xe_s,
                 qkv_idx, idx_k_norm_w, cos_sin, positions, slot_mapping, qsl, req_slots,
                 idx_k_tails, idx_k_comp_cache,
-                num_seqs, num_rows, qkv_idx_dim, idx_k_col_off, eps);
-            ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress_prefill_tail)(
+                num_seqs, num_rows, qkv_idx_dim, idx_k_col_off, eps));
+            XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress_prefill_tail)(
                 bd_seqs, _xe_s,
                 qkv_idx, positions, slot_mapping, qsl, req_slots, idx_k_tails,
-                num_seqs, qkv_idx_dim, idx_k_col_off);
+                num_seqs, qkv_idx_dim, idx_k_col_off));
         } else {
-            ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress)(
+            XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_k_compress)(
                 bd_seqs, _xe_s,
                 qkv_idx, idx_k_norm_w, cos_sin, positions, slot_mapping, qsl, req_slots,
                 idx_k_tails, save_idx_k_tails, idx_k_comp_cache,
-                num_seqs, qkv_idx_dim, idx_k_col_off, eps, is_decode, has_save);
+                num_seqs, qkv_idx_dim, idx_k_col_off, eps, is_decode, has_save));
         }
-    });
+    return 0u;
+});
 }
 
-void xengine_launch_qwen4_qsa_idx_score(
+uint32_t xengine_launch_qwen4_qsa_idx_score(
     void* idx_q,
     void* idx_k_comp,
     void* block_table,
@@ -3011,18 +2933,18 @@ void xengine_launch_qwen4_qsa_idx_score(
     int32_t has_min_pos,
     void* stream)
 {
-    if (num_rows <= 0 || max_blks <= 0) return;
+    if (num_rows <= 0 || max_blks <= 0) return 0u;
     int32_t n_tiles = (max_blks + 63) / 64;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_tiles);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_idx_sc", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_score)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_idx_sc", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_score)(
             block_dim, _xe_s,
             idx_q, idx_k_comp, block_table, positions, tok_to_seq, min_pos, scores_out,
-            num_rows, max_pages, max_blks, has_min_pos);
-    });
+            num_rows, max_pages, max_blks, has_min_pos));
+});
 }
 
-void xengine_launch_qwen4_qsa_tile_mean_idx_q(
+uint32_t xengine_launch_qwen4_qsa_tile_mean_idx_q(
     void* idx_q,
     void* tile_begs,
     void* tile_lens,
@@ -3030,16 +2952,16 @@ void xengine_launch_qwen4_qsa_tile_mean_idx_q(
     int32_t num_tiles,
     void* stream)
 {
-    if (num_tiles <= 0) return;
+    if (num_tiles <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(num_tiles);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_idx_tm", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_qsa_tile_mean_idx_q)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_idx_tm", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_tile_mean_idx_q)(
             block_dim, _xe_s,
-            idx_q, tile_begs, tile_lens, out, num_tiles);
-    });
+            idx_q, tile_begs, tile_lens, out, num_tiles));
+});
 }
 
-void xengine_launch_qwen4_qsa_cube_idx_score_epilogue(
+uint32_t xengine_launch_qwen4_qsa_cube_idx_score_epilogue(
     void* dots,
     void* max_pos,
     void* min_pos,
@@ -3049,7 +2971,7 @@ void xengine_launch_qwen4_qsa_cube_idx_score_epilogue(
     int32_t has_min_pos,
     void* stream)
 {
-    if (num_rows <= 0 || num_blks <= 0) return;
+    if (num_rows <= 0 || num_blks <= 0) return 0u;
     int32_t tile_b = 1024;
     while (tile_b > 64) {
         int64_t n_col = (static_cast<int64_t>(num_blks) + tile_b - 1) / tile_b;
@@ -3058,31 +2980,31 @@ void xengine_launch_qwen4_qsa_cube_idx_score_epilogue(
     }
     int64_t n_col_tiles = (static_cast<int64_t>(num_blks) + tile_b - 1) / tile_b;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_col_tiles);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_idx_epi", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_qsa_cube_idx_score_epilogue)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_idx_epi", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_cube_idx_score_epilogue)(
             block_dim, _xe_s,
             dots, max_pos, min_pos, scores_out,
-            num_rows, num_blks, tile_b, has_min_pos);
-    });
+            num_rows, num_blks, tile_b, has_min_pos));
+});
 }
 
-void xengine_launch_qwen4_qsa_sort_int32_rows(
+uint32_t xengine_launch_qwen4_qsa_sort_int32_rows(
     void* inp,
     void* out,
     int32_t num_rows,
     int32_t k_len,
     void* stream)
 {
-    if (num_rows <= 0 || k_len <= 0 || k_len > 1024) return;
+    if (num_rows <= 0 || k_len <= 0 || k_len > 1024) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_qsa_st", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_qsa_sort_int32_rows)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_qsa_st", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_sort_int32_rows)(
             block_dim, _xe_s,
-            inp, out, num_rows, k_len);
-    });
+            inp, out, num_rows, k_len));
+});
 }
 
-void xengine_launch_qwen4_qsa_gather_sparse_kv(
+uint32_t xengine_launch_qwen4_qsa_gather_sparse_kv(
     void* k_cache,
     void* v_cache,
     void* block_table,
@@ -3097,18 +3019,18 @@ void xengine_launch_qwen4_qsa_gather_sparse_kv(
     int32_t out_kv_stride,
     void* stream)
 {
-    if (num_rows <= 0 || max_sparse_blks <= 0) return;
+    if (num_rows <= 0 || max_sparse_blks <= 0) return 0u;
     int32_t n_chunks = (max_sparse_blks + 31) / 32;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_chunks);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_qsa_gt", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_qsa_gather_sparse_kv)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_qsa_gt", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_gather_sparse_kv)(
             block_dim, _xe_s,
             k_cache, v_cache, block_table, positions, tok_to_seq, sparse_blks, k_out, v_out,
-            num_rows, max_pages, max_sparse_blks, out_kv_stride);
-    });
+            num_rows, max_pages, max_sparse_blks, out_kv_stride));
+});
 }
 
-void xengine_launch_qwen4_qsa_paged_gqa_fwd(
+uint32_t xengine_launch_qwen4_qsa_paged_gqa_fwd(
     void* q,
     void* gate,
     void* k_cache,
@@ -3125,17 +3047,17 @@ void xengine_launch_qwen4_qsa_paged_gqa_fwd(
     float sm_scale,
     void* stream)
 {
-    if (num_rows <= 0 || Hq <= 0) return;
+    if (num_rows <= 0 || Hq <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gqa_fw", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_qsa_paged_gqa_fwd)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gqa_fw", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_paged_gqa_fwd)(
             block_dim, _xe_s,
             q, gate, k_cache, v_cache, block_table, positions, tok_to_seq, sparse_blks, out,
-            num_rows, Hq, max_pages, max_sparse_blks, sm_scale);
-    });
+            num_rows, Hq, max_pages, max_sparse_blks, sm_scale));
+});
 }
 
-void xengine_launch_qwen4_qsa_paged_gqa_splitk(
+uint32_t xengine_launch_qwen4_qsa_paged_gqa_splitk(
     void* q,
     void* gate,
     void* k_cache,
@@ -3156,33 +3078,33 @@ void xengine_launch_qwen4_qsa_paged_gqa_splitk(
     float sm_scale,
     void* stream)
 {
-    if (num_rows <= 0 || Hq <= 0 || num_splits <= 0) return;
+    if (num_rows <= 0 || Hq <= 0 || num_splits <= 0) return 0u;
     uint32_t bd_red = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * Hq);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gqa_sk", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_qsa_paged_gqa_splitk)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gqa_sk", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_paged_gqa_splitk)(
             static_cast<uint32_t>(num_rows * num_splits), _xe_s,
             q, k_cache, v_cache, block_table, positions, tok_to_seq, sparse_blks,
             part_o, part_m, part_l,
-            num_rows, Hq, max_pages, max_sparse_blks, num_splits, sm_scale);
-        ACLRT_LAUNCH_KERNEL(qwen4_qsa_paged_gqa_splitk_reduce)(
+            num_rows, Hq, max_pages, max_sparse_blks, num_splits, sm_scale));
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_paged_gqa_splitk_reduce)(
             bd_red, _xe_s,
-            part_o, part_m, part_l, gate, out, num_rows, Hq, num_splits);
-    });
+            part_o, part_m, part_l, gate, out, num_rows, Hq, num_splits));
+});
 }
 
-void xengine_launch_qwen4_qsa_sigmoid_gate_mul(
+uint32_t xengine_launch_qwen4_qsa_sigmoid_gate_mul(
     void* attn_out, void* gate, void* out, int32_t total_elems, void* stream)
 {
-    if (total_elems <= 0) return;
+    if (total_elems <= 0) return 0u;
     int32_t n_tiles = (total_elems + 2047) / 2048;
     uint32_t block_dim = xengine_clamp_block_dim(n_tiles);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_sig_gm", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_qsa_sigmoid_gate_mul)(
-            block_dim, _xe_s, attn_out, gate, out, total_elems);
-    });
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_sig_gm", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_sigmoid_gate_mul)(
+            block_dim, _xe_s, attn_out, gate, out, total_elems));
+});
 }
 
-void xengine_launch_qwen4_router_softmax_topk8_shared(
+uint32_t xengine_launch_qwen4_router_softmax_topk8_shared(
     void* router_shared,
     void* topk_w,
     void* topk_ids,
@@ -3195,30 +3117,29 @@ void xengine_launch_qwen4_router_softmax_topk8_shared(
     int32_t row_stride,
     void* stream)
 {
-    if (num_rows <= 0) return;
+    if (num_rows <= 0) return 0u;
     if (((num_experts == 256 && num_rows >= 768) || (num_experts == 512 && num_rows > 512))
         && top_k > 0 && top_k <= 16 && sh_inter > 0 && sh_inter <= 640
         && row_stride >= num_experts + 1 + 2 * sh_inter && row_stride <= 1024) {
         int32_t max_blocks = (num_rows + 1) / 2;
         uint32_t block_dim = xengine_clamp_block_dim(max_blocks);
-        XENGINE_DISPATCH_STREAM(stream, "xe_q4_rtr_pf", [=](aclrtStream _xe_s) {
-            ACLRT_LAUNCH_KERNEL(qwen4_router_softmax_topk8_shared_prefill)(
+        return XENGINE_DISPATCH_STREAM(stream, "xe_q4_rtr_pf", [=](aclrtStream _xe_s) -> uint32_t {
+            XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_router_softmax_topk8_shared_prefill)(
                 block_dim, _xe_s,
                 router_shared, topk_w, topk_ids, shared_gate, shared_act,
-                num_rows, num_experts, top_k, sh_inter, row_stride);
+                num_rows, num_experts, top_k, sh_inter, row_stride));
         });
-        return;
     }
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_rtr", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_router_softmax_topk8_shared)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_rtr", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_router_softmax_topk8_shared)(
             block_dim, _xe_s,
             router_shared, topk_w, topk_ids, shared_gate, shared_act,
-            num_rows, num_experts, top_k, sh_inter, row_stride);
-    });
+            num_rows, num_experts, top_k, sh_inter, row_stride));
+});
 }
 
-void xengine_launch_qwen4_batch_rollback_states(
+uint32_t xengine_launch_qwen4_batch_rollback_states(
     void* ssm_states,
     void* save_ssm,
     void* conv_states,
@@ -3241,20 +3162,20 @@ void xengine_launch_qwen4_batch_rollback_states(
     int32_t hc_hidden,
     void* stream)
 {
-    if (num_rb <= 0) return;
+    if (num_rb <= 0) return 0u;
     int64_t total = static_cast<int64_t>(num_rb) * (n_gdn_layers + 1);
     uint32_t block_dim = xengine_clamp_block_dim(total);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_rb", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_batch_rollback_states)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_rb", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_batch_rollback_states)(
             block_dim, _xe_s,
             ssm_states, save_ssm, nullptr, conv_states, save_conv, idx_k_tails, save_idx_k,
             ple_conv, save_ple_conv, ple_hist, save_ple_hist, dst_slots, src_slots,
             num_rb, n_gdn_layers, n_qsa_layers, max_slots_state, max_slots_save, max_slots_save,
-            n_v, conv_dim, hc_hidden);
-    });
+            n_v, conv_dim, hc_hidden));
+});
 }
 
-void xengine_launch_qwen4_batch_rollback_states_delta(
+uint32_t xengine_launch_qwen4_batch_rollback_states_delta(
     void* ssm_states,
     void* save_ssm,
     void* save_ssm_deltas,
@@ -3279,20 +3200,20 @@ void xengine_launch_qwen4_batch_rollback_states_delta(
     int32_t hc_hidden,
     void* stream)
 {
-    if (num_rb <= 0) return;
+    if (num_rb <= 0) return 0u;
     int64_t total = static_cast<int64_t>(num_rb) * (static_cast<int64_t>(n_gdn_layers) * (n_v + 1) + 1);
     uint32_t block_dim = xengine_clamp_block_dim(total);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_rbd", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_batch_rollback_states)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_rbd", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_batch_rollback_states)(
             block_dim, _xe_s,
             ssm_states, save_ssm, save_ssm_deltas, conv_states, save_conv, idx_k_tails, save_idx_k,
             ple_conv, save_ple_conv, ple_hist, save_ple_hist, dst_slots, src_slots,
             num_rb, n_gdn_layers, n_qsa_layers, max_slots_state, max_slots_save, max_slots_save_ssm,
-            n_v, conv_dim, hc_hidden);
-    });
+            n_v, conv_dim, hc_hidden));
+});
 }
 
-void xengine_launch_qwen4_moe_unpermute_add_shared(
+uint32_t xengine_launch_qwen4_moe_unpermute_add_shared(
     void* dn,
     void* row_idx,
     void* topk_w,
@@ -3308,7 +3229,7 @@ void xengine_launch_qwen4_moe_unpermute_add_shared(
 {
     if (num_tokens <= 0 || rows_pad < num_tokens || hidden <= 0 || (hidden % 16) != 0 ||
         top_k <= 0 || top_k > 64) {
-        return;
+        return 0u;
     }
     int32_t tile_cols = hidden;
     while (tile_cols > 2048 && (tile_cols % 2) == 0 && ((tile_cols / 2) % 16) == 0) {
@@ -3326,8 +3247,8 @@ void xengine_launch_qwen4_moe_unpermute_add_shared(
     }
     int64_t total_tasks = static_cast<int64_t>(rows_pad) * (hidden / tile_cols);
     uint32_t block_dim = xengine_clamp_block_dim(total_tasks);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_unp", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_moe_unpermute_add_shared)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_unp", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_moe_unpermute_add_shared)(
             block_dim,
             _xe_s,
             dn,
@@ -3341,11 +3262,11 @@ void xengine_launch_qwen4_moe_unpermute_add_shared(
             dn_rows,
             top_k,
             hidden,
-            tile_cols);
-    });
+            tile_cols));
+});
 }
 
-void xengine_launch_qwen4_qsa_gather_contig_kv(
+uint32_t xengine_launch_qwen4_qsa_gather_contig_kv(
     void* k_cache,
     void* v_cache,
     void* block_table,
@@ -3362,11 +3283,11 @@ void xengine_launch_qwen4_qsa_gather_contig_kv(
 {
     if (num_seqs <= 0 || bt_stride <= 0 || max_contig_pages <= 0 || num_kv_pages <= 0 ||
         row_stride <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = static_cast<uint32_t>(g_max_aiv_cores > 0 ? g_max_aiv_cores : 48);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_gath_ckv", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_qsa_gather_contig_kv)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gath_ckv", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_gather_contig_kv)(
             block_dim,
             _xe_s,
             k_cache,
@@ -3380,34 +3301,34 @@ void xengine_launch_qwen4_qsa_gather_contig_kv(
             bt_stride,
             max_contig_pages,
             num_kv_pages,
-            row_stride);
-    });
+            row_stride));
+});
 }
 
-void xengine_launch_qwen4_mtp_fuse_streams(
+uint32_t xengine_launch_qwen4_mtp_fuse_streams(
     void* fc_emb, void* fc_hid, void* out, int32_t num_rows, int32_t hidden_size, void* stream)
 {
-    if (num_rows <= 0 || hidden_size <= 0) return;
+    if (num_rows <= 0 || hidden_size <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * 4);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_mtp_fs", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_mtp_fuse_streams)(
-            block_dim, _xe_s, fc_emb, fc_hid, out, num_rows, hidden_size);
-    });
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_mtp_fs", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_mtp_fuse_streams)(
+            block_dim, _xe_s, fc_emb, fc_hid, out, num_rows, hidden_size));
+});
 }
 
-void xengine_launch_qwen4_mtp_idx_k_tail_copy(
+uint32_t xengine_launch_qwen4_mtp_idx_k_tail_copy(
     void* tails, void* saved, void* req_slots, int32_t num_seqs, int32_t restore_mode, void* stream)
 {
-    if (num_seqs <= 0) return;
+    if (num_seqs <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(num_seqs);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_mtp_tc", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_mtp_idx_k_tail_copy)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_mtp_tc", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_mtp_idx_k_tail_copy)(
             block_dim, _xe_s,
-            tails, saved, req_slots, num_seqs, restore_mode);
-    });
+            tails, saved, req_slots, num_seqs, restore_mode));
+});
 }
 
-void xengine_launch_qwen4_stage_verify_rollback_mtp(
+uint32_t xengine_launch_qwen4_stage_verify_rollback_mtp(
     void* out_tokens,
     void* token_ids,
     void* positions,
@@ -3440,9 +3361,9 @@ void xengine_launch_qwen4_stage_verify_rollback_mtp(
     int32_t tail_stride,
     void* stream)
 {
-    if (num_seqs <= 0 || mtp_bucket < num_seqs) return;
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_stg_vm", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_stage_verify_rollback_mtp)(
+    if (num_seqs <= 0 || mtp_bucket < num_seqs) return 0u;
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_stg_vm", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_stage_verify_rollback_mtp)(
             1u,
             _xe_s,
             out_tokens,
@@ -3474,11 +3395,11 @@ void xengine_launch_qwen4_stage_verify_rollback_mtp(
             page_block_tokens,
             dummy_slot,
             dummy_kv_page,
-            tail_stride);
-    });
+            tail_stride));
+});
 }
 
-void xengine_launch_qwen4_unpack_step_inputs(
+uint32_t xengine_launch_qwen4_unpack_step_inputs(
     void* host_packed_i32,
     void* packed_i32,
     void* token_ids,
@@ -3511,13 +3432,14 @@ void xengine_launch_qwen4_unpack_step_inputs(
     int32_t flags,
     void* stream)
 {
-    if (total_tokens <= 0 || num_seqs <= 0) return;
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_unp_in", [=](aclrtStream _xe_s) {
+    if (total_tokens <= 0 || num_seqs <= 0) return 0u;
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_unp_in", [=](aclrtStream _xe_s) -> uint32_t {
         if (host_packed_i32 != nullptr && host_pack_bytes > 0) {
             size_t nbytes = static_cast<size_t>(host_pack_bytes);
-            aclrtMemcpyAsync(packed_i32, nbytes, host_packed_i32, nbytes, ACL_MEMCPY_HOST_TO_DEVICE, _xe_s);
+            XENGINE_CHECK_ACL(aclrtMemcpyAsync(
+                packed_i32, nbytes, host_packed_i32, nbytes, ACL_MEMCPY_HOST_TO_DEVICE, _xe_s));
         }
-        ACLRT_LAUNCH_KERNEL(qwen4_unpack_step_inputs)(
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_unpack_step_inputs)(
             1u,
             _xe_s,
             packed_i32,
@@ -3547,11 +3469,11 @@ void xengine_launch_qwen4_unpack_step_inputs(
             off_bt,
             num_sample_pack,
             sample_pad_len,
-            flags);
-    });
+            flags));
+});
 }
 
-void xengine_launch_qwen4_stage_prefill_mtp(
+uint32_t xengine_launch_qwen4_stage_prefill_mtp(
     void* out_tokens,
     void* runner_tokens,
     void* runner_positions,
@@ -3585,9 +3507,9 @@ void xengine_launch_qwen4_stage_prefill_mtp(
     int32_t tail_stride,
     void* stream)
 {
-    if (num_seqs <= 0 || p_seq_b < num_seqs || total_tokens <= 0) return;
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_stg_pm", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_stage_prefill_mtp)(
+    if (num_seqs <= 0 || p_seq_b < num_seqs || total_tokens <= 0) return 0u;
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_stg_pm", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_stage_prefill_mtp)(
             1u,
             _xe_s,
             out_tokens,
@@ -3620,11 +3542,11 @@ void xengine_launch_qwen4_stage_prefill_mtp(
             page_block_tokens,
             dummy_slot,
             dummy_kv_page,
-            tail_stride);
-    });
+            tail_stride));
+});
 }
 
-void xengine_launch_qwen4_pack_step_outputs(
+uint32_t xengine_launch_qwen4_pack_step_outputs(
     void* out_tokens,
     void* out_logprobs,
     void* draft_tokens,
@@ -3636,9 +3558,9 @@ void xengine_launch_qwen4_pack_step_outputs(
     int32_t draft_stride,
     void* stream)
 {
-    if (num_out <= 0 || num_seqs <= 0 || k_draft <= 0) return;
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_pk_out", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_pack_step_outputs)(
+    if (num_out <= 0 || num_seqs <= 0 || k_draft <= 0) return 0u;
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_pk_out", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_CHECK_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_pack_step_outputs)(
             1u,
             _xe_s,
             out_tokens,
@@ -3648,15 +3570,17 @@ void xengine_launch_qwen4_pack_step_outputs(
             num_out,
             num_seqs,
             k_draft,
-            draft_stride);
+            draft_stride));
         if (host_packed_out != nullptr) {
             size_t nbytes = static_cast<size_t>(2 * num_out + k_draft * num_seqs) * sizeof(int32_t);
-            aclrtMemcpyAsync(host_packed_out, nbytes, packed_out, nbytes, ACL_MEMCPY_DEVICE_TO_HOST, _xe_s);
+            XENGINE_CHECK_ACL(aclrtMemcpyAsync(
+                host_packed_out, nbytes, packed_out, nbytes, ACL_MEMCPY_DEVICE_TO_HOST, _xe_s));
         }
-    });
+    return 0u;
+});
 }
 
-void xengine_launch_qwen4_mix_w8a8_moe(
+uint32_t xengine_launch_qwen4_mix_w8a8_moe(
     void* x,
     void* topk_ids,
     void* topk_w,
@@ -3703,11 +3627,11 @@ void xengine_launch_qwen4_mix_w8a8_moe(
     float eps,
     void* stream)
 {
-    if (T <= 0 || H <= 0 || I <= 0) return;
+    if (T <= 0 || H <= 0 || I <= 0) return 0u;
     uint32_t cube_blocks = static_cast<uint32_t>(g_max_aiv_cores / 2);
     if (cube_blocks == 0) cube_blocks = 20;
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_mix_w8a8_moe)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_mix_w8a8_moe)(
             cube_blocks,
             _xe_s,
             x,
@@ -3753,11 +3677,11 @@ void xengine_launch_qwen4_mix_w8a8_moe(
             has_shared,
             do_p2p_ar,
             use_mc_p2p,
-            eps);
-    });
+            eps));
+});
 }
 
-void xengine_launch_qwen4_mix_w8a8_moe_prefill(
+uint32_t xengine_launch_qwen4_mix_w8a8_moe_prefill(
     void* x,
     void* topk_ids,
     void* topk_w,
@@ -3791,11 +3715,11 @@ void xengine_launch_qwen4_mix_w8a8_moe_prefill(
     int32_t has_shared,
     void* stream)
 {
-    if (T <= 0 || H <= 0 || I <= 0) return;
+    if (T <= 0 || H <= 0 || I <= 0) return 0u;
     uint32_t cube_blocks = static_cast<uint32_t>(g_max_aiv_cores / 2);
     if (cube_blocks == 0) cube_blocks = 20;
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_pf", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_mix_w8a8_moe_prefill)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_pf", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_mix_w8a8_moe_prefill)(
             cube_blocks,
             _xe_s,
             x,
@@ -3828,11 +3752,11 @@ void xengine_launch_qwen4_mix_w8a8_moe_prefill(
             E_loc,
             top_k,
             max_slots,
-            has_shared);
-    });
+            has_shared));
+});
 }
 
-void xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm(
+uint32_t xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm(
     void* local_in,
     void* peer_ptrs,
     void* epoch,
@@ -3847,10 +3771,10 @@ void xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm(
     float eps,
     void* stream)
 {
-    if (T <= 0 || H <= 0 || world_size <= 1) return;
+    if (T <= 0 || H <= 0 || world_size <= 1) return 0u;
     uint32_t block_dim = static_cast<uint32_t>(world_size);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_p2p_hc", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_p2p_ar_hc_combine_rmsnorm)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_p2p_hc", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_p2p_ar_hc_combine_rmsnorm)(
             block_dim,
             _xe_s,
             local_in,
@@ -3864,11 +3788,11 @@ void xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm(
             H,
             rank,
             world_size,
-            eps);
-    });
+            eps));
+});
 }
 
-void xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc(
+uint32_t xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc(
     void* local_in,
     void* peer_ptrs,
     void* epoch,
@@ -3883,11 +3807,11 @@ void xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc(
     float eps,
     void* stream)
 {
-    if (local_rows <= 0 || H <= 0 || world_size <= 1) return;
+    if (local_rows <= 0 || H <= 0 || world_size <= 1) return 0u;
     int32_t k_sub = xengine_p2p_mc_k_sub(world_size);
     uint32_t block_dim = static_cast<uint32_t>(world_size * k_sub);
-    XENGINE_DISPATCH_STREAM(stream, "xe_q4_p2p_rshc", [=](aclrtStream _xe_s) {
-        ACLRT_LAUNCH_KERNEL(qwen4_p2p_rs_hc_combine_rmsnorm_mc)(
+    return XENGINE_DISPATCH_STREAM(stream, "xe_q4_p2p_rshc", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_p2p_rs_hc_combine_rmsnorm_mc)(
             block_dim,
             _xe_s,
             local_in,
@@ -3902,11 +3826,11 @@ void xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc(
             rank,
             world_size,
             k_sub,
-            eps);
-    });
+            eps));
+});
 }
 
-void xengine_launch_indexer_relu_wsum_bf16(
+uint32_t xengine_launch_indexer_relu_wsum_bf16(
     void* raw_sc,
     void* w_idx,
     void* out_scores,
@@ -3917,11 +3841,11 @@ void xengine_launch_indexer_relu_wsum_bf16(
     void* stream)
 {
     if (rows <= 0 || H_loc <= 0 || N_c <= 0) {
-        return;
+        return 0u;
     }
     int64_t n_tiles = (static_cast<int64_t>(N_c) + 4095) / 4096;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(rows) * n_tiles);
-    ACLRT_LAUNCH_KERNEL(dsv41_indexer_relu_wsum_bf16)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_indexer_relu_wsum_bf16)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         raw_sc,
@@ -3930,10 +3854,10 @@ void xengine_launch_indexer_relu_wsum_bf16(
         rows,
         H_loc,
         N_c,
-        weight_scale);
+        weight_scale));
 }
 
-void xengine_launch_indexer_topk_slots_f32(
+uint32_t xengine_launch_indexer_topk_slots_f32(
     void* scores,
     void* cand_mask,
     void* comp_lens,
@@ -3952,10 +3876,10 @@ void xengine_launch_indexer_topk_slots_f32(
     void* stream)
 {
     if (rows <= 0 || K <= 0 || lat_pp <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(rows));
-    ACLRT_LAUNCH_KERNEL(dsv41_indexer_topk_slots_f32)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_indexer_topk_slots_f32)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         scores,
@@ -3972,10 +3896,10 @@ void xengine_launch_indexer_topk_slots_f32(
         mla_arena_base,
         out_stride,
         out_col_off,
-        K);
+        K));
 }
 
-void xengine_launch_rmsnorm_bf16(
+uint32_t xengine_launch_rmsnorm_bf16(
     void* x,
     void* weight,
     void* out,
@@ -3985,10 +3909,10 @@ void xengine_launch_rmsnorm_bf16(
     void* stream)
 {
     if (M <= 0 || H <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(M);
-    ACLRT_LAUNCH_KERNEL(dsv41_rmsnorm_bf16)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_rmsnorm_bf16)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         x,
@@ -3996,10 +3920,10 @@ void xengine_launch_rmsnorm_bf16(
         out,
         M,
         H,
-        eps);
+        eps));
 }
 
-void xengine_launch_swiglu_limited_bf16(
+uint32_t xengine_launch_swiglu_limited_bf16(
     void* gate_up,
     void* out,
     int32_t M,
@@ -4008,21 +3932,21 @@ void xengine_launch_swiglu_limited_bf16(
     void* stream)
 {
     if (M <= 0 || I <= 0) {
-        return;
+        return 0u;
     }
     int64_t chunks = (static_cast<int64_t>(I) + 2047) / 2048;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(M) * chunks);
-    ACLRT_LAUNCH_KERNEL(dsv41_swiglu_limited_bf16)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_swiglu_limited_bf16)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         gate_up,
         out,
         M,
         I,
-        limit);
+        limit));
 }
 
-void xengine_launch_dynamic_quant_i8(
+uint32_t xengine_launch_dynamic_quant_i8(
     void* x,
     void* qx,
     void* scale,
@@ -4031,20 +3955,20 @@ void xengine_launch_dynamic_quant_i8(
     void* stream)
 {
     if (M <= 0 || K <= 0) {
-        return;
+        return 0u;
     }
     uint32_t block_dim = xengine_clamp_block_dim(M);
-    ACLRT_LAUNCH_KERNEL(dsv41_dynamic_quant_i8)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_dynamic_quant_i8)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         x,
         qx,
         scale,
         M,
-        K);
+        K));
 }
 
-void xengine_launch_cube_bf16_gemm(
+uint32_t xengine_launch_cube_bf16_gemm(
     void* a,
     void* b,
     void* c,
@@ -4057,7 +3981,7 @@ void xengine_launch_cube_bf16_gemm(
     void* stream)
 {
     if (batch <= 0 || M <= 0 || N <= 0 || K <= 0) {
-        return;
+        return 0u;
     }
     int64_t m_tiles = (static_cast<int64_t>(M) + 127) / 128;
     int64_t n_tiles = (static_cast<int64_t>(N) + 127) / 128;
@@ -4067,7 +3991,7 @@ void xengine_launch_cube_bf16_gemm(
         max_aic = 20;
     }
     uint32_t block_dim = static_cast<uint32_t>(total_tasks < max_aic ? total_tasks : max_aic);
-    ACLRT_LAUNCH_KERNEL(dsv41_cube_bf16_gemm)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_cube_bf16_gemm)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         a,
@@ -4078,10 +4002,10 @@ void xengine_launch_cube_bf16_gemm(
         N,
         K,
         trans_b,
-        out_f32);
+        out_f32));
 }
 
-void xengine_launch_mix_w8a8_gemm(
+uint32_t xengine_launch_mix_w8a8_gemm(
     void* x_i8,
     void* w_i8,
     void* x_sc,
@@ -4096,7 +4020,7 @@ void xengine_launch_mix_w8a8_gemm(
     void* stream)
 {
     if (M <= 0 || N <= 0 || K <= 0) {
-        return;
+        return 0u;
     }
     int64_t m_tiles = (static_cast<int64_t>(M) + 63) / 64;
     int64_t n_tiles = (static_cast<int64_t>(N) + 127) / 128;
@@ -4106,7 +4030,7 @@ void xengine_launch_mix_w8a8_gemm(
         max_aic = 20;
     }
     uint32_t block_dim = static_cast<uint32_t>(total_tasks < max_aic ? total_tasks : max_aic);
-    ACLRT_LAUNCH_KERNEL(dsv41_mix_w8a8_gemm)(
+    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_mix_w8a8_gemm)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
         x_i8,
@@ -4119,6 +4043,6 @@ void xengine_launch_mix_w8a8_gemm(
         N,
         K,
         trans_b,
-        w_sc_is_bf16);
+        w_sc_is_bf16));
 }
 } // extern "C"

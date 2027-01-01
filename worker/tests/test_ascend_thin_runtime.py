@@ -365,6 +365,12 @@ def _get_live_aot_so_or_skip() -> tuple[AscendCapabilities, str]:
 
 
 def _bind_standalone_ops(ops: ctypes.CDLL, aiv_cores: int) -> None:
+    from xengine_worker.kernels_ascend.cabi_status import (
+        bind_launch_restype,
+        detect_launch_status_abi,
+    )
+
+    abi_version = detect_launch_status_abi(ops)
     ops.xengine_set_max_aiv_cores.argtypes = [ctypes.c_int32]
     ops.xengine_set_max_aiv_cores(aiv_cores)
 
@@ -377,6 +383,9 @@ def _bind_standalone_ops(ops: ctypes.CDLL, aiv_cores: int) -> None:
         ctypes.c_float,
         ctypes.c_void_p,
     ]
+    bind_launch_restype(
+        ops.xengine_launch_rmsnorm_bf16, "xengine_launch_rmsnorm_bf16", abi_version=abi_version
+    )
     ops.xengine_launch_swiglu_limited_bf16.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -385,6 +394,11 @@ def _bind_standalone_ops(ops: ctypes.CDLL, aiv_cores: int) -> None:
         ctypes.c_float,
         ctypes.c_void_p,
     ]
+    bind_launch_restype(
+        ops.xengine_launch_swiglu_limited_bf16,
+        "xengine_launch_swiglu_limited_bf16",
+        abi_version=abi_version,
+    )
     ops.xengine_launch_dynamic_quant_i8.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -393,6 +407,11 @@ def _bind_standalone_ops(ops: ctypes.CDLL, aiv_cores: int) -> None:
         ctypes.c_int32,
         ctypes.c_void_p,
     ]
+    bind_launch_restype(
+        ops.xengine_launch_dynamic_quant_i8,
+        "xengine_launch_dynamic_quant_i8",
+        abi_version=abi_version,
+    )
     ops.xengine_launch_cube_bf16_gemm.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -405,6 +424,11 @@ def _bind_standalone_ops(ops: ctypes.CDLL, aiv_cores: int) -> None:
         ctypes.c_int32,
         ctypes.c_void_p,
     ]
+    bind_launch_restype(
+        ops.xengine_launch_cube_bf16_gemm,
+        "xengine_launch_cube_bf16_gemm",
+        abi_version=abi_version,
+    )
     ops.xengine_launch_mix_w8a8_gemm.argtypes = [
         ctypes.c_void_p,
         ctypes.c_void_p,
@@ -419,6 +443,11 @@ def _bind_standalone_ops(ops: ctypes.CDLL, aiv_cores: int) -> None:
         ctypes.c_int32,
         ctypes.c_void_p,
     ]
+    bind_launch_restype(
+        ops.xengine_launch_mix_w8a8_gemm,
+        "xengine_launch_mix_w8a8_gemm",
+        abi_version=abi_version,
+    )
 
 
 def test_thin_runtime_standalone_ops_and_aclgraph_on_npu() -> None:

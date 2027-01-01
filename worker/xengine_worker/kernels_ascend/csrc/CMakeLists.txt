@@ -79,3 +79,4 @@ target_link_libraries(xengine_ascend_ops PRIVATE
     ${CMAKE_DL_LIBS}
 )
 target_compile_options(xengine_ascend_ops PRIVATE -O3 -fPIC)
+target_link_options(xengine_ascend_ops PRIVATE "-Wl,--wrap=RegisterAscendBinary")
