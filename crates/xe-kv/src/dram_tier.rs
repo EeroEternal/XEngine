@@ -166,9 +166,9 @@ impl SharedL2Config {
         if backend.is_empty() {
             return Ok(());
         }
-        if !matches!(backend, "nebula_kv" | "mooncake" | "file_mock") {
+        if !matches!(backend, "mooncake" | "file_mock") {
             return Err(KvError::InvalidGeometry(format!(
-                "unsupported shared_l2 backend `{backend}` (expected `nebula_kv`, `mooncake`, or `file_mock`)"
+                "unsupported shared_l2 backend `{backend}` (expected `mooncake` or `file_mock`)"
             )));
         }
         if self.master_addr.trim().is_empty() {
@@ -915,21 +915,27 @@ mod tests {
         assert!(valid_mc.is_enabled());
         assert!(valid_mc.validate().is_ok());
 
-        let valid_nebula_kv = SharedL2Config {
+        let removed_nebula_kv = SharedL2Config {
             backend: "nebula_kv".to_owned(),
             master_addr: "http://127.0.0.1:9000".to_owned(),
             protocol: "http".to_owned(),
             ..SharedL2Config::default()
         };
-        assert!(valid_nebula_kv.is_enabled());
-        assert!(valid_nebula_kv.validate().is_ok());
+        assert!(removed_nebula_kv.validate().is_err());
 
-        let nebula_kv_missing_master = SharedL2Config {
-            backend: "nebula_kv".to_owned(),
-            protocol: "http".to_owned(),
+        let valid_file_mock = SharedL2Config {
+            backend: "file_mock".to_owned(),
+            master_addr: "/tmp/shared-l2-mock".to_owned(),
             ..SharedL2Config::default()
         };
-        assert!(nebula_kv_missing_master.validate().is_err());
+        assert!(valid_file_mock.is_enabled());
+        assert!(valid_file_mock.validate().is_ok());
+
+        let file_mock_missing_master = SharedL2Config {
+            backend: "file_mock".to_owned(),
+            ..SharedL2Config::default()
+        };
+        assert!(file_mock_missing_master.validate().is_err());
 
         let toks: Vec<i32> = (1..=10).collect();
         let h1 = chained_block_hashes("42", &toks, 4);
