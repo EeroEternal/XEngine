@@ -1351,10 +1351,14 @@ impl ServeArgs {
         };
         shared_l2.validate().map_err(|err| err.to_string())?;
         if shared_l2.is_xcache()
-            && !(is_dsv41 && is_sm120_or_cuda && enable_prefix_caching && attention_dp_width == 1)
+            && !(is_dsv41
+                && is_sm120_or_cuda
+                && matches!(world_size, 4 | 8)
+                && enable_prefix_caching
+                && attention_dp_width == 1)
         {
             return Err(
-                "xcache requires DeepSeek-V4.1 on SM120, prefix caching and --attention-dp-width 1"
+                "xcache requires DeepSeek-V4.1 on SM120 with TP4 or TP8, prefix caching and --attention-dp-width 1"
                     .to_owned(),
             );
         }

@@ -70,7 +70,7 @@ preserves the client's sampling settings. Omitting it keeps the backend default.
 
 Install the trusted `xcache-l2` 0.2 wheel in the worker Python environment.
 Add `--shared-l2-backend xcache --shared-l2-segment-mb 4096` to the DeepSeek
-command above. Keep prefix caching enabled and attention DP width at one.
+command above. Use TP4 or TP8 with prefix caching enabled and attention DP width one.
 No master address or metadata service is required. Omitting the backend
 leaves the plugin unloaded. Explicit selection fails at startup if the
 worker cannot import the plugin.
@@ -79,7 +79,9 @@ The owner rank reserves a process-local DRAM payload budget in MiB. Account
 separately for keys, the index and pinned transfer buffers. The worker derives
 block size from the actual MLA and indexer tensors. Replicated TP ranks receive
 restored pages via the existing broadcast path. The cache starts cold on
-restart. Keep one trust domain per deployment. This option provides neither
+restart. The put counter tracks blocks admitted to the async queue. Local
+puts do not advertise remote residency. Upgrade the master and worker
+together for Shared L2 transfer receipts. Keep one trust domain per deployment. This option provides neither
 cross-replica sharing nor per-request tenant isolation.
 
 ### 4. Send a Streaming Chat Completion Request

@@ -163,6 +163,7 @@ fn cli_parser_enforces_nebula_contract_flags_and_model_defaults() {
         &["--no-enable-prefix-caching"][..],
         &["--attention-dp-width", "2"],
         &["--shared-l2-segment-mb", "0"],
+        &["--world-size", "2"],
     ] {
         assert!(parse(&[&local[..], flags].concat()).is_err());
     }

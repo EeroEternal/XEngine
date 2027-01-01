@@ -278,3 +278,51 @@ def test_xcache_local_pool_roundtrip_and_republish(device_name: str) -> None:
             assert torch.all(layer[0] == i + 1)
     finally:
         client.close()
+
+
+@pytest.mark.parametrize("free_slots", [0, 1])
+def test_shared_l2_put_receipt_tracks_admitted_prefix(tmp_path: Path, free_slots: int) -> None:
+    from types import SimpleNamespace
+
+    torch = pytest.importorskip("torch")
+    if not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0):
+        pytest.skip("requires SM120 runner")
+    import numpy as np
+
+    from xengine_worker.models.deepseek_v41_sm120 import DeepSeekV41Sm120StepRunner
+    from xengine_worker.shared_l2 import KV_TRANSFER_DIR_L2_PUT, SharedL2Config, SharedL2KvClient
+
+    client = SharedL2KvClient(
+        [torch.ones((2, 32), device="cuda")],
+        total_hbm_blocks=2,
+        device=torch.device("cuda"),
+        rank=0,
+        world_size=1,
+        config=SharedL2Config(backend="file_mock", master_addr=str(tmp_path)),
+    )
+    manifest = tmp_path / "put.json"
+    manifest.write_text(json.dumps({"keys": ["a", "b"]}), encoding="utf-8")
+    runner = SimpleNamespace(
+        shared_l2_client=client,
+        is_result_rank=True,
+        start_events=[torch.cuda.Event(enable_timing=True)],
+        end_events=[torch.cuda.Event(enable_timing=True)],
+    )
+    plan = SimpleNamespace(
+        token_ids=lambda n: np.arange(n),
+        positions=lambda n: np.zeros(n),
+        req_slot_ids=lambda n: np.full(n, KV_TRANSFER_DIR_L2_PUT),
+        mm_manifest_path=lambda n: str(manifest),
+    )
+    header = SimpleNamespace(num_seqs=2, encoder_graph_bucket=len(str(manifest)))
+    try:
+        while client._free_put_slots.qsize() > free_slots:
+            client._free_put_slots.get_nowait()
+        _, outputs = DeepSeekV41Sm120StepRunner.execute_kv_transfer(runner, plan, header)
+        assert len(outputs) == 1
+        assert outputs[0].accepted_token == free_slots
+        client.flush_puts()
+        assert client.put_blocks == free_slots
+        assert client.dropped_put_blocks == 2 - free_slots
+    finally:
+        client.close()

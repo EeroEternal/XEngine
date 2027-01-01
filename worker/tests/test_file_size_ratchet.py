@@ -79,7 +79,7 @@ OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "worker/xengine_worker/models/_deepseek_v41_ascend_weights.py": 2486,
     "worker/xengine_worker/models/deepseek_v41_ascend_dspark.py": 1979,
     "worker/xengine_worker/models/deepseek_v41_sail.py": 3991,
-    "worker/xengine_worker/models/deepseek_v41_sm120.py": 3348,
+    "worker/xengine_worker/models/deepseek_v41_sm120.py": 3347,
     "worker/xengine_worker/models/hy4_flash_sm120.py": 3214,
     "worker/xengine_worker/models/qwen35_dense_dcu.py": 1691,
     "worker/xengine_worker/models/qwen35_dense_sm120.py": 3163,
