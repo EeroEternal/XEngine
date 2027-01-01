@@ -890,6 +890,12 @@ class WorkerRuntimeConfig:
     ) -> None:
         self.sm120.apply_flashinfer_attention_env(environ)
 
+    def apply_ascend_runtime_env_defaults(
+        self, environ: MutableMapping[str, str] | None = None
+    ) -> dict[str, str]:
+        """Apply safe bare-metal Ascend env defaults before `import torch_npu`."""
+        return self.ascend.apply_runtime_env_defaults(environ)
+
     def effective_shm_max_ar_numel(self, default_numel: int) -> int:
         return default_numel if self.shm_max_ar_numel is None else self.shm_max_ar_numel
 
@@ -916,7 +922,26 @@ class WorkerRuntimeConfig:
             sail=replace(self.sail, ar_blocks=eff_blocks, ar_threads=eff_threads),
         )
 
-    def format_log_line(self) -> str:
+    def format_log_line(
+        self,
+        *,
+        npu_available: bool | None = None,
+        environ: Mapping[str, str] | None = None,
+    ) -> str:
+        ascend_fragment = ""
+        if self.is_ascend_backend(npu_available=npu_available):
+            env = os.environ if environ is None else environ
+            hccl_buf = (env.get("HCCL_BUFFSIZE") or "").strip() or "128(default)"
+            task_queue = (env.get("TASK_QUEUE_ENABLE") or "").strip() or "1(default)"
+            npu_alloc = (
+                (env.get("PYTORCH_NPU_ALLOC_CONF") or "").strip()
+                or "expandable_segments:True(default)"
+            )
+            ascend_fragment = (
+                f" {self.ascend.format_log_fragment()} "
+                f"hccl_buffsize={hccl_buf} task_queue_enable={task_queue} "
+                f"npu_alloc_conf={npu_alloc}"
+            )
         return (
             f"xengine_worker_config spec={self.spec_method}:{self.num_spec_tokens} "
             f"max_model_len={self.max_model_len} "
@@ -945,4 +970,5 @@ class WorkerRuntimeConfig:
             f"ep_scope={self.ep_placement_scope}(extra={self.ep_active_extra_replicas}) "
             f"nvfp4_act={self.nvfp4_act_mode} "
             f"{self.sail.format_log_fragment(self.backend)}"
+            f"{ascend_fragment}"
         )
