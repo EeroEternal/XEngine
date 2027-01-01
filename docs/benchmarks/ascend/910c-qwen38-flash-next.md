@@ -1,7 +1,7 @@
 # Qwen3.8-Flash-Next on Huawei Ascend 910C: `xengine` vs `vllm-ascend 0.34.0` (Updated 2027-01-01)
 
-> **2027-01-01 `FULL_DECODE_ONLY` Graph-Mode Re-Benchmark (`EeroEternal/XEngine#175`)**:
-> The 2026-12-23 same-precision re-benchmark (`#139`) pinned `vllm-ascend 0.34.0` to `cudagraph_mode="PIECEWISE"` (with 9 capture buckets) to avoid the 61-bucket hardware Notify exhaustion (`EE1023`), while `xengine` ran full decode/verify `NPUGraph`s. Because `EE1023` is a bucket-count limit rather than a `FULL_DECODE_ONLY` incompatibility, `vllm-ascend 0.34.0` (`BF16`) has been re-benchmarked in **`FULL_DECODE_ONLY`** mode (`splitting_ops=[]`) with bounded capture sizes covering every workload concurrency (`[1,2,4,8,16,32,64]` for No-MTP; `[1,2,4,8,16,32,64,128]` for MTP-3 so `c=32 × 4` decode tokens stay inside graph capture). Section 2 now uses **`FULL_DECODE_ONLY`** as the primary `vllm-ascend` head-to-head baseline and preserves the 2026-12-23 `PIECEWISE` results in explicit graph-mode ablation tables.
+> **2027-01-01 `FULL_DECODE_ONLY` Re-Benchmark (`EeroEternal/XEngine#175`)**:
+> The 2026-12-23 same-precision re-benchmark (`#139`) pinned `vllm-ascend 0.34.0` to `cudagraph_mode="PIECEWISE"` (with 9 capture buckets) after the default 61-bucket capture hit hardware Notify exhaustion (`EE1023`), while `xengine` ran full decode/verify `NPUGraph`s. On `vllm-ascend:v0.34.0rc1-a3` (CANN `9.3.0.P257`), bounding capture sizes to cover the workload (`[1,2,4,8,16,32,64]` for No-MTP; `[1,2,4,8,16,32,64,128]` for MTP-3 so `c=32 × 4` decode tokens stay inside graph capture) captures **`FULL_DECODE_ONLY`** (`splitting_ops=[]`) cleanly with zero `EE1023`. Section 2 now uses **`FULL_DECODE_ONLY`** as the primary `vllm-ascend` head-to-head baseline and preserves the 2026-12-23 `PIECEWISE` results in side-by-side comparison tables (noting the combined runtime-stack differences between the two dates).
 >
 > **2026-12-23 Same-Precision Re-Benchmark (`EeroEternal/XEngine#139`)**:
 > The original 2026-12-08 Section 2 table compared `vllm-ascend 0.34.0` running **BF16** weights against `xengine` running **online-quantized `mix_w8a8` / `w8a8_gmm`** MoE weights (both loaded from the same 336 GiB BF16 checkpoint on the 910C node, where no pre-quantized Qwen3.8 W8A8 checkpoint is present). Because BF16 and W8A8 differ in weight footprint, matmul throughput, and numerical path, Section 2 reports **same-precision BF16 vs BF16** head-to-head results (both **No-MTP** and **MTP-3**) alongside an explicit **same-engine online `mix_w8a8` precision ablation** measured with the hardened streaming client (`scripts/bench_openai_stream.py --require-usage`). For a same-precision **INT8 W8A8 vs INT8 W8A8** comparison on a pre-quantized `Qwen3.8-Flash-Next-w8a8-mtp` checkpoint, see [`910b-qwen38-flash-next.md`](./910b-qwen38-flash-next.md).
@@ -10,16 +10,16 @@
 
 - **Hardware**: `16 × Huawei Ascend 910C` (`Ascend910_9392`, 24 AIC / 48 AIV cores, 64 GiB HBM / `65,536 MiB` per die)
 - **Runtime**: `HCCL_BUFFSIZE=512`, `TASK_QUEUE_ENABLE=1`, `PYTORCH_NPU_ALLOC_CONF=expandable_segments:True`.
-  - `xengine` (`bf16_gmm` & online `mix_w8a8`) and the 2026-12-23 `vllm-ascend` `PIECEWISE` ablation ran on CANN `9.3.0-beta.1` (dies `0..7`).
+  - `xengine` (`bf16_gmm` & online `mix_w8a8`) and the 2026-12-23 `vllm-ascend` `PIECEWISE` runs executed on CANN `9.3.0-beta.1` (dies `0..7`).
   - The 2027-01-01 `vllm-ascend` `FULL_DECODE_ONLY` re-benchmark ran on the same 16-Die 910C host (isolated dies `8..15`) inside `vllm-ascend:v0.34.0rc1-a3` bundling CANN `9.3.0.P257` (`enable_npugraph_ex=True`, native `LightningIndexerV2` + `GBSA`).
 - **Model & Checkpoint Precision**: `Qwen3.8-Flash-Next` (`Qwen4ExpForConditionalGeneration`, 48 layers: 36 GatedDeltaNet + 12 QSA, `H=2560`, `hc_hidden=10240`, `E=512`, `top_k=10`, `I=640`, PLE + MTP-3). **On-node checkpoint is 336 GiB `BF16` (`dtype=bfloat16`)**; no pre-quantized Qwen3.8 W8A8 checkpoint is present on the 910C host.
 - **Weight Precision & Graph Mode per Engine Configuration (Explicit)**:
   - **`vllm-ascend 0.34.0` (`BF16`, Primary Baseline — `FULL_DECODE_ONLY`)**: `vllm 0.34.0` + `vllm-ascend 0.34.0rc1` (`vllm-ascend:v0.34.0rc1-a3`, CANN `9.3.0.P257`, `torch 2.10.0`, `torch-npu 2.10.0.post7`). Runs **100% BF16** weights (`quantization=None`, dense + MoE + MTP in BF16), `LightningIndexerV2`, `GBSA`, and **`FULL_DECODE_ONLY` ACLGraph** (`splitting_ops=[]`, `enable_npugraph_ex=True`):
     - **No-MTP**: `cudagraph_capture_sizes=[1,2,4,8,16,32,64]` (`decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32,64]`, 7 full decode graphs captured in `95 s`, `0.25–0.26 GiB`, zero `EE1023`, zero `EZ1001`).
     - **MTP-3**: `cudagraph_capture_sizes=[1,2,4,8,16,32,64,128]` (`decode_cudagraph_capture_request_sizes=[1,2,4,8,16,32]`, covering up to `32 × (1+3) = 128` decode tokens; target + speculator full graphs captured in `117 s`, `0.28–0.29 GiB`, zero `EE1023`, zero `EZ1001`).
-    - *Bucket-count vs graph-mode distinction (`#175`)*: Default 61-bucket ACLGraph capture exhausts hardware Notify resources (`EE1023`) on bucket #48 regardless of mode. Reducing capture sizes to the concurrency buckets above avoids `EE1023` **without** dropping out of `FULL_DECODE_ONLY`. Note that under MTP-3, capping `cudagraph_capture_sizes` at `32` limits `decode_cudagraph_capture_request_sizes` to `[1,2,4,8]` (`32 / 4 = 8` requests) and forces `c=32` (`128` tokens) onto eager (`277.0 tok/s`, `89.74 ms` TPOT); setting the upper capture size to `128` keeps `c=32` inside `FULL_DECODE_ONLY` (`653.3 tok/s`, `31.10 ms` TPOT).
-    - *Checkpoint alignment-pad shim (`vllm-ascend:v0.34.0rc1-a3`)*: `Qwen4Exp`'s `MergedColumnParallelLinear` pads `input_mix_weight_down_block_inject` (`[320, 4]`) with 12 unused alignment rows (`.weight.2`) that are absent from the BF16 checkpoint and sliced out during forward (`hc_fused.py`). Loading the checkpoint in `vllm-ascend:v0.34.0rc1-a3` uses a read-only `PYTHONPATH` `sitecustomize.py` shim that zero-fills the 12 unused tail rows and marks `.weight.2` initialized in `DefaultModelLoader.track_weights_loading`. (No `gbsa_union` fallback shim was needed on CANN `9.3.0.P257`.)
-    - *2026-12-23 `PIECEWISE` ablation*: Kept in Section 2 for graph-mode attribution (`CANN 9.3.0-beta.1`, 9-bucket `PIECEWISE` `[1,2,4,8,16,32,64,128,256]`, plus a read-only `PYTHONPATH` fallback from experimental `gbsa_union` `blockShapeX=8` (`EZ1001`) to stock `qsa_gbsa_attention` `blockShapeX=1`).
+    - *Tested `EE1023` & capture-bucket scope (`#175`)*: In the 2026-12-23 CANN `9.3.0-beta.1` run, the default 61-bucket ACLGraph configuration exhausted hardware Notify resources (`EE1023`) on bucket #48. In the 2027-01-01 `vllm-ascend:v0.34.0rc1-a3` (CANN `9.3.0.P257`) runs, bounding capture sizes to the workload buckets above captured `FULL_DECODE_ONLY` cleanly with zero `EE1023`. Note that under MTP-3, capping `cudagraph_capture_sizes` at `32` limits `decode_cudagraph_capture_request_sizes` to `[1,2,4,8]` (`32 / 4 = 8` requests) and forces `c=32` (`128` tokens) onto eager (`277.0 tok/s`, `89.74 ms` TPOT); setting the upper capture size to `128` keeps `c=32` inside `FULL_DECODE_ONLY` (`653.3 tok/s`, `31.10 ms` TPOT).
+    - *Checkpoint alignment-pad shim (`vllm-ascend:v0.34.0rc1-a3`)*: `Qwen4Exp`'s `MergedColumnParallelLinear` pads `input_mix_weight_down_block_inject` (`[320, 4]`) with 12 unused alignment rows (`.weight.2`) that are absent from the BF16 checkpoint and sliced out during forward (`hc_fused.py`). Loading the checkpoint in `vllm-ascend:v0.34.0rc1-a3` uses the read-only `PYTHONPATH` `sitecustomize.py` shim reproduced in Section 8, which zero-fills the 12 unused tail rows and marks `.weight.2` initialized in `DefaultModelLoader.track_weights_loading`. (No `gbsa_union` fallback shim was needed on CANN `9.3.0.P257`.)
+    - *Historical 2026-12-23 `PIECEWISE` runs*: Preserved in Section 2 for reference (`CANN 9.3.0-beta.1`, dies `0..7`, 9-bucket `PIECEWISE` `[1,2,4,8,16,32,64,128,256]`, plus a read-only `PYTHONPATH` fallback from experimental `gbsa_union` `blockShapeX=8` (`EZ1001`) to stock `qsa_gbsa_attention` `blockShapeX=1`).
     - *W8A8 note*: `vllm-ascend 0.34.0` supports ModelSlim pre-quantized checkpoints (`--quantization ascend`), not online BF16→W8A8 MoE quantization from a BF16 checkpoint.
   - **`xengine` Pure `BF16` (`bf16_gmm`)**: `xengine` `main` (`XENGINE_ASCEND_MOE_BACKEND=grouped_matmul`, `npu_moe_init_routing_v2` + BF16 `npu_grouped_matmul`, `NPUGraph=1`, `fia_dec=1`, AOT Ascend C ops).
     - **No-MTP (`spec=none`)**: **100% BF16** across all 48 backbone layers, all 512 routed MoE experts, shared experts, PLE, and `lm_head` (zero W8A8 weights anywhere).
@@ -34,13 +34,13 @@
 
 ### 2.1 Same-Precision `BF16` vs `BF16` — No-MTP (100% Pure BF16 + Full Decode Graph on Both Engines)
 
-Matched configuration on both engines: `8-Die TP=8 / EP=8`, `max_model_len=4096`, `max_step_tokens / max_num_batched_tokens=4096`, `max_seqs / max_num_seqs=64`, `--no-enable-prefix-caching`, `spec=none`. Primary `vllm-ascend` baseline runs **`FULL_DECODE_ONLY`** (`[1,2,4,8,16,32,64]`). Right-hand column holds `xengine` fixed and switches only `bf16_gmm` → online `mix_w8a8` to isolate the quantization contribution.
+Matched workload configuration on both engines: `8-Die TP=8 / EP=8`, `max_model_len=4096`, `max_step_tokens / max_num_batched_tokens=4096`, `max_seqs / max_num_seqs=64`, `--no-enable-prefix-caching`, `spec=none`. Primary `vllm-ascend` baseline runs **`FULL_DECODE_ONLY`** (`[1,2,4,8,16,32,64]`, 2027-01-01, dies `8..15`, CANN `9.3.0.P257`); `xengine` columns ran on 2026-12-23 (dies `0..7`, CANN `9.3.0-beta.1`). Because CANN patch level and die subset differ between the cross-engine columns, treat the `xengine` vs `vllm-ascend` column as the **combined end-to-end difference between the two measured configurations** (not a single-variable isolation of engine architecture). The right-hand column holds `xengine`, CANN `9.3.0-beta.1`, and dies `0..7` fixed and switches only `bf16_gmm` → online `mix_w8a8`.
 
-| Concurrency / Metric | `vllm-ascend 0.34.0` (**Pure BF16**, `FULL_DECODE_ONLY`) | `xengine` `bf16_gmm` (**100% Pure BF16**, NPUGraph) | **Same-Precision BF16 (`xengine` vs `vllm-ascend`)** | `xengine` Online `mix_w8a8` *(Cross-Precision Ablation)* | Online `mix_w8a8` vs `xengine` BF16 *(Quant Delta)* |
+| Concurrency / Metric | `vllm-ascend 0.34.0` (**Pure BF16**, `FULL_DECODE_ONLY`) | `xengine` `bf16_gmm` (**100% Pure BF16**, NPUGraph) | **Measured BF16 Comparison (`xengine` vs `vllm-ascend`)** | `xengine` Online `mix_w8a8` *(Cross-Precision Ablation)* | Online `mix_w8a8` vs `xengine` BF16 *(Same-Stack Quant Delta)* |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **Weight Precision** | **BF16 (100%)** | **BF16 (100%)** | **Same precision (BF16)** | BF16 dense + **online INT8 MoE** | MoE BF16 → INT8 |
 | **Decode Graph Mode** | **`FULL_DECODE_ONLY`** (`7` buckets) | **Full `NPUGraph`** | **Full decode graph (both)** | Full `NPUGraph` | Same graph mode |
-| **Cold Startup** | `425.0 s` | **`64.6 s`** (`58.3 s` internal) | **`6.58×` faster** *(pure engine)* | `23.9 s` (`17.3 s` internal) | **`2.71×` faster** (`-40.7 s`) |
+| **Cold Startup** | `425.0 s` | **`64.6 s`** (`58.3 s` internal) | **`6.58×` faster** *(BF16 vs BF16)* | `23.9 s` (`17.3 s` internal) | **`2.71×` faster** (`-40.7 s`) |
 | **HBM Usage / Die (post-bench)** | **`57.6 GiB`** (`89.9%`, `58,933 MiB`) | `61.1 GiB` (`95.4%`, `62,540 MiB`) | **`+3.5 GiB/die`** (`+5.5 pp`) | **`46.5 GiB`** (`72.6%`, `47,565 MiB`) | **`-14.6 GiB/die`** (`-22.9 pp`) |
 | **`c=1` Steady (`out_tps` / `per_user`)** | `41.7` / `41.7 tok/s` | **`93.1`** / **`93.1 tok/s`** | **`2.23×`** | `99.3` / `99.3 tok/s` *(2.38× vs vLLM)* | **`+6.6%`** (`1.07×`) |
 | **`c=1` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `339ms` / `21.52ms` / `24.9ms` | **`73ms` / `10.25ms` / `10.7ms`** | TTFT **`-78.4%`**, TPOT **`-52.4%`** | `54ms` / `9.72ms` / `10.9ms` | TTFT `-26.0%`, TPOT `-5.2%` |
@@ -52,9 +52,11 @@ Matched configuration on both engines: `8-Die TP=8 / EP=8`, `max_model_len=4096`
 | **`c=64` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `2087ms` / `52.27ms` / `336.7ms` | **`1561ms` / `41.81ms` / `312.6ms`** | TTFT **`-25.2%`**, TPOT **`-20.0%`** | `1038ms` / `33.22ms` / `209.7ms` | TTFT `-33.5%`, TPOT `-20.5%` |
 | **Total Measured Requests (`ok/fail`)** | `210/0` (`usage`, `128.0` tok) | `210/0` (`usage`, `128.0` tok) | `0` failures | `210/0` (`usage`, `128.0` tok) | `0` failures |
 
-#### `vllm-ascend 0.34.0` Graph-Mode Ablation — No-MTP (`PIECEWISE` vs `FULL_DECODE_ONLY`, `#175`)
+#### `vllm-ascend 0.34.0` Historical `PIECEWISE` vs Current `FULL_DECODE_ONLY` — No-MTP (`#175`)
 
-| Concurrency / Metric | `vllm-ascend` `PIECEWISE` *(2026-12-23, 9 buckets)* | `vllm-ascend` `FULL_DECODE_ONLY` *(2027-01-01, 7 buckets)* | `FULL_DECODE_ONLY` vs `PIECEWISE` | Prior `xengine` BF16 vs `PIECEWISE` |
+*(Combined configuration comparison: between the 2026-12-23 and 2027-01-01 runs, `cudagraph_mode`, capture bucket list, CANN `9.3.0-beta.1` → `9.3.0.P257`, the `qsa_gbsa_attention` fallback shim, and die subset `0..7` → `8..15` all changed. The delta below reflects the combined upgrade between those two measured setups and does not isolate graph mode alone.)*
+
+| Concurrency / Metric | `vllm-ascend` `PIECEWISE` *(2026-12-23, CANN `beta.1`, 9 buckets)* | `vllm-ascend` `FULL_DECODE_ONLY` *(2027-01-01, CANN `P257`, 7 buckets)* | Combined Config Delta | Prior `xengine` BF16 vs `PIECEWISE` |
 | :--- | ---: | ---: | ---: | ---: |
 | **Cold Startup / Post-Bench HBM** | `224.6 s` / `57.8 GiB` (`59,215 MiB`) | `425.0 s` / `57.6 GiB` (`58,933 MiB`) | `+200.4 s` startup (`-0.2 GiB`) | `3.48×` startup |
 | **`c=1` Output TPS / Mean TPOT** | `20.1 tok/s` / `47.79 ms` | **`41.7 tok/s`** / **`21.52 ms`** | **`2.07×` TPS**, **`-55.0%` TPOT** | `4.64×` |
@@ -64,13 +66,13 @@ Matched configuration on both engines: `8-Die TP=8 / EP=8`, `max_model_len=4096`
 
 ### 2.2 Same-Precision `BF16` vs `BF16` — Strictly Matched `MTP-3` (`max_model_len=2048`, `max_seqs=32`)
 
-Because BF16 weights leave less HBM headroom alongside `xengine`'s `max_seqs × 4` FP32 GDN MTP save slots and pre-captured NPUGraphs, `xengine` `bf16_gmm` + MTP-3 OOMs 64 GiB/die at `max_seqs=64` (by ~17 MiB during prefill graph capture). To keep **all three MTP-3 columns strictly matched on `max_model_len`, `max_step_tokens / max_num_batched_tokens`, and `max_seqs`**, every engine below runs `8-Die TP=8 / EP=8`, `max_model_len=2048`, `max_step_tokens / max_num_batched_tokens=2048`, `max_seqs / max_num_seqs=32`, `--no-enable-prefix-caching`, `MTP-3` (with `kv_pages=2048` on both `xengine` columns, and `cudagraph_capture_sizes=[1,2,4,8,16,32,64,128]` on `vllm-ascend` so all `c=1..32` decode steps stay in `FULL_DECODE_ONLY`):
+Because BF16 weights leave less HBM headroom alongside `xengine`'s `max_seqs × 4` FP32 GDN MTP save slots and pre-captured NPUGraphs, `xengine` `bf16_gmm` + MTP-3 OOMs 64 GiB/die at `max_seqs=64` (by ~17 MiB during prefill graph capture). To keep **all three MTP-3 columns strictly matched on `max_model_len`, `max_step_tokens / max_num_batched_tokens`, and `max_seqs`**, every engine below runs `8-Die TP=8 / EP=8`, `max_model_len=2048`, `max_step_tokens / max_num_batched_tokens=2048`, `max_seqs / max_num_seqs=32`, `--no-enable-prefix-caching`, `MTP-3` (with `kv_pages=2048` on both `xengine` columns, and `cudagraph_capture_sizes=[1,2,4,8,16,32,64,128]` on `vllm-ascend` so all `c=1..32` decode steps stay in `FULL_DECODE_ONLY`). As in Section 2.1, the `xengine` columns ran on 2026-12-23 (dies `0..7`, CANN `9.3.0-beta.1`, with an internal online-W8A8 draft `lm_head` in `xengine`), whereas `vllm-ascend` `FULL_DECODE_ONLY` ran on 2027-01-01 (dies `8..15`, CANN `9.3.0.P257`, 100% BF16), so the cross-engine ratio reflects the **combined end-to-end difference between the two measured configurations** rather than a single-variable isolation of engine architecture.
 
-| Concurrency / Metric | `vllm-ascend 0.34.0` (**BF16** + MTP-3, `FULL_DECODE_ONLY`) | `xengine` `bf16_gmm` (**BF16 MoE** + MTP-3\*) | **Same-Precision BF16 (`xengine` vs `vllm-ascend`)** | `xengine` Online `mix_w8a8` + MTP-3 *(Strictly Matched Ablation)* | Online `mix_w8a8` vs `xengine` BF16 *(Quant Delta)* |
+| Concurrency / Metric | `vllm-ascend 0.34.0` (**BF16** + MTP-3, `FULL_DECODE_ONLY`) | `xengine` `bf16_gmm` (**BF16 MoE** + MTP-3\*) | **Measured BF16 Comparison (`xengine` vs `vllm-ascend`)** | `xengine` Online `mix_w8a8` + MTP-3 *(Strictly Matched Ablation)* | Online `mix_w8a8` vs `xengine` BF16 *(Same-Stack Quant Delta)* |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | **Weight Precision** | **BF16 (100%)** | **BF16 backbone/MoE** (\*draft `lm_head` W8A8) | **Same backbone & MoE precision (BF16)** | BF16 dense + **online INT8 MoE** | MoE BF16 → INT8 |
 | **Decode Graph Mode** | **`FULL_DECODE_ONLY`** (`max=128` tok) | **Full `NPUGraph`** | **Full decode graph (both)** | Full `NPUGraph` | Same graph mode |
-| **Cold Startup** | `467.6 s` | **`63.1 s`** (`56.8 s` internal) | **`7.41×` faster** *(pure engine)* | `24.9 s` (`18.0 s` internal) | **`2.53×` faster** (`-38.2 s`) |
+| **Cold Startup** | `467.6 s` | **`63.1 s`** (`56.8 s` internal) | **`7.41×` faster** *(BF16 vs BF16)* | `24.9 s` (`18.0 s` internal) | **`2.53×` faster** (`-38.2 s`) |
 | **HBM Usage / Die (post-bench)** | **`57.4 GiB`** (`89.6%`, `58,739 MiB`) | `62.7 GiB` (`97.9%`, `64,163 MiB`) | **`+5.3 GiB/die`** (`+8.3 pp`) | **`48.2 GiB`** (`75.2%`, `49,314 MiB`) | **`-14.5 GiB/die`** (`-22.7 pp`) |
 | **`c=1` Steady (`out_tps` / `per_user`)** | `75.7` / `75.7 tok/s` | **`162.8`** / **`162.8 tok/s`** | **`2.15×`** | `214.1` / `214.1 tok/s` *(2.83× vs vLLM)* | **`+31.5%`** (`1.32×`) |
 | **`c=1` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `344ms` / `10.64ms` / `36.2ms` | **`76ms` / `5.61ms` / `15.5ms`** | TTFT **`-77.9%`**, TPOT **`-47.3%`** | `57ms` / `4.32ms` / `13.1ms` | TTFT `-25.0%`, TPOT `-23.0%` |
@@ -80,9 +82,11 @@ Because BF16 weights leave less HBM headroom alongside `xengine`'s `max_seqs × 
 | **`c=32` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `1967ms` / `31.10ms` / `383.5ms` | **`1054ms` / `23.76ms` / `219.7ms`** | TTFT **`-46.4%`**, TPOT **`-23.6%`** | `756ms` / `18.78ms` / `159.0ms` | TTFT `-28.3%`, TPOT `-21.0%` |
 | **Total Measured Requests (`ok/fail`)** | `82/0` (`usage`, `44.9–47.5` SSE/req) | `82/0` (`usage`, `127.4` SSE/req) | `0` failures | `82/0` (`usage`, `127.3–128.0` SSE/req) | `0` failures |
 
-#### `vllm-ascend 0.34.0` Graph-Mode Ablation — MTP-3 (`PIECEWISE` vs `FULL_DECODE_ONLY`, `#175`)
+#### `vllm-ascend 0.34.0` Historical `PIECEWISE` vs Current `FULL_DECODE_ONLY` — MTP-3 (`#175`)
 
-| Concurrency / Metric | `vllm-ascend` `PIECEWISE` *(2026-12-23, 9 buckets)* | `vllm-ascend` `FULL_DECODE_ONLY` *(2027-01-01, `max=128` tok)* | `FULL_DECODE_ONLY` vs `PIECEWISE` | Prior `xengine` BF16 vs `PIECEWISE` |
+*(Combined configuration comparison: as in Section 2.1, `cudagraph_mode`, capture bucket list, CANN `9.3.0-beta.1` → `9.3.0.P257`, the `qsa_gbsa_attention` fallback shim, and die subset `0..7` → `8..15` all changed between the two dates, so the delta reflects the combined configuration upgrade rather than graph mode alone.)*
+
+| Concurrency / Metric | `vllm-ascend` `PIECEWISE` *(2026-12-23, CANN `beta.1`, 9 buckets)* | `vllm-ascend` `FULL_DECODE_ONLY` *(2027-01-01, CANN `P257`, `max=128` tok)* | Combined Config Delta | Prior `xengine` BF16 vs `PIECEWISE` |
 | :--- | ---: | ---: | ---: | ---: |
 | **Cold Startup / Post-Bench HBM** | `230.8 s` / `57.6 GiB` (`58,992 MiB`) | `467.6 s` / `57.4 GiB` (`58,739 MiB`) | `+236.8 s` startup (`-0.2 GiB`) | `3.66×` startup |
 | **`c=1` Output TPS / Mean TPOT** | `32.9 tok/s` / `27.50 ms` | **`75.7 tok/s`** / **`10.64 ms`** | **`2.30×` TPS**, **`-61.3%` TPOT** | `4.95×` |
@@ -99,17 +103,17 @@ At `16k` context and `max_seqs=128` (`c=64` active batching), `xengine` `bf16_gm
 | **`c=1` / `c=8` / `c=32` / `c=64` Output TPS** | `33.7` / `225.8` / `307.5` / `490.8 tok/s` | `184.4` / `738.6` / `1,313.0` / `1,785.3 tok/s` | `5.47×` / `3.27×` / `4.27×` / `3.64×` *(cross-precision)* |
 | **`c=64` Latency (`TTFT` / `TPOT` / `P99 ITL`)** | `2676ms` / `96.89ms` / `447.7ms` | `1148ms` / `24.00ms` / `243.3ms` | `210/0` vs `210/0` (`usage`, `0` failures) |
 
-### 2.3 Graph-Mode, Engine-Architecture & Quantization Attribution (`#139` + `#175`)
+### 2.3 Configuration Scope & Observed Differences (`#139` + `#175`)
 
-Holding hardware, checkpoint (336 GiB BF16), `max_model_len`, `max_step_tokens`, `max_seqs`, and `--require-usage` client identical in Sections 2.1 (`4k / max_seqs=64`, No-MTP) and 2.2 (`2k / max_seqs=32`, MTP-3) decomposes **vLLM graph mode**, **pure engine architecture**, and **online `mix_w8a8` quantization**:
+Sections 2.1 (`4k / max_seqs=64`, No-MTP) and 2.2 (`2k / max_seqs=32`, MTP-3) hold the 336 GiB BF16 checkpoint, `max_model_len`, `max_step_tokens`, `max_seqs`, and `--require-usage` client fixed across all columns. Within Section 2, only the same-engine `xengine` `bf16_gmm` → online `mix_w8a8` comparison (2026-12-23, dies `0..7`, CANN `9.3.0-beta.1`) is a strictly single-variable ablation; the cross-date `vllm-ascend` comparison and the cross-engine BF16 comparisons reflect **combined configuration differences** across runtime stack, capture bucket sets, die subsets (`0..7` vs `8..15`), and (for MTP-3) `xengine`'s W8A8 draft `lm_head`:
 
-1. **`vllm-ascend` Graph Mode (`PIECEWISE` → `FULL_DECODE_ONLY`, `#175`)**: **Major impact on `vllm-ascend` decode throughput (`1.37×–2.97×`).** Keeping `vllm-ascend` in `FULL_DECODE_ONLY` with bounded capture sizes (avoiding the 61-bucket `EE1023` Notify exhaustion without falling back to `PIECEWISE`) raises No-MTP Output TPS by **`2.07× / 1.71× / 1.37× / 2.97×`** (`c=1/8/32/64`, completely eliminating the `c=64` `PIECEWISE` cliff from `309.5 → 920.1 tok/s`, TPOT `-72.0%`) and raises MTP-3 Output TPS by **`2.30× / 1.62× / 2.26×`** (`c=1/8/32`, `289.5 → 653.3 tok/s` at `c=32`, TPOT `-63.4%`). The trade-off is roughly `2×` longer cold startup (`224.6 → 425.0 s` No-MTP; `230.8 → 467.6 s` MTP-3) from `AscendCompiler` (`enable_npugraph_ex=True`) + full decode graph capture, with essentially unchanged post-bench HBM (`57.4–57.6 GiB/die`). *(Note: the 2027-01-01 `FULL_DECODE_ONLY` runs also upgraded from CANN `9.3.0-beta.1` with the `qsa_gbsa_attention` fallback shim to `vllm-ascend:v0.34.0rc1-a3` bundling CANN `9.3.0.P257`, so the ablation table reflects the combined upgrade from the 2026-12-23 `PIECEWISE` setup to the current `FULL_DECODE_ONLY` runtime.)*
-2. **Pure Engine Architecture (Same-Precision BF16 + Full Decode Graph on Both Engines)**: Even after upgrading `vllm-ascend` to `FULL_DECODE_ONLY`, `xengine` Pure BF16 leads at every tested concurrency by **`1.26×–2.23×`** without MTP (`c=1/8/32/64`: `2.23× / 1.76× / 1.35× / 1.26×`, 100% pure BF16) and **`1.46×–2.15×`** with MTP-3 (`c=1/8/32`: `2.15× / 1.56× / 1.46×`, `2k / max_seqs=32`), with `24%–78%` lower TTFT and `20%–52%` lower TPOT.
-3. **Cold Startup**: **Both engine architecture and online quantization contribute (and `FULL_DECODE_ONLY` widens the cold-start gap).** Reading the exact same 336 GiB BF16 safetensors without MoE weight quantization (100% BF16 in No-MTP; BF16 backbone/MoE with a single W8A8 draft `lm_head` in MTP-3), `xengine` BF16 starts **`6.58×` faster** than `vllm-ascend` `FULL_DECODE_ONLY` in No-MTP (`64.6 s` vs `425.0 s`; `3.48×` vs `PIECEWISE`) and **`7.41×` faster** in MTP-3 (`63.1 s` vs `467.6 s`; `3.66×` vs `PIECEWISE`) due to parallel Rust/safetensors loading and zero Python/torch-compile overhead. Holding topology fixed, online `mix_w8a8` provides an additional **`2.53×–2.71×`** startup reduction (`64.6 s → 23.9 s` No-MTP; `63.1 s → 24.9 s` MTP-3) because INT8 packed weights reduce NZ format-conversion and HBM allocation pressure.
-4. **Per-Die HBM Usage**: **Entirely explained by weight precision, not BF16 memory layout.** In pure BF16, `xengine` uses slightly more HBM than `vllm-ascend` (`61.1` vs `57.6 GiB/die` in No-MTP `4k / max_seqs=64`; `62.7` vs `57.4 GiB/die` in MTP-3 `2k / max_seqs=32`), and BF16 + MTP-3 cannot fit `max_seqs=64` within 64 GiB/die. Switching `xengine` to online `mix_w8a8` at identical topology consistently reclaims **`-14.5` to `-14.6 GiB/die`** (`61.1 → 46.5 GiB` No-MTP; `62.7 → 48.2 GiB` MTP-3), which is what unlocks `max_seqs=128` + `16k` MTP-3 headroom.
-5. **Online `mix_w8a8` Quantization Throughput Delta**: Holding `xengine` and topology strictly fixed, switching from `bf16_gmm` to online `mix_w8a8` adds **`+6.6%`** (`c=1`) to **`+30.7%`** (`c=64`) without MTP (`4k / max_seqs=64`), and **`+26.7%`** (`c=32`) to **`+31.5%`** (`c=1`) with MTP-3 (`2k / max_seqs=32`), due to halved MoE weight bandwidth and higher Ascend INT8 Cube throughput. *(Note: Section 2.1 No-MTP is the strictest 100% pure-BF16 baseline because MTP-3 `bf16_gmm` retains a single online-W8A8 draft `lm_head` matrix.)*
+1. **`vllm-ascend` 2026-12-23 `PIECEWISE` → 2027-01-01 `FULL_DECODE_ONLY` Combined Upgrade (`#175`)**: Moving from the 2026-12-23 `PIECEWISE` setup (CANN `9.3.0-beta.1`, 9 capture buckets, `qsa_gbsa_attention` fallback shim, dies `0..7`) to the 2027-01-01 `FULL_DECODE_ONLY` setup (`vllm-ascend:v0.34.0rc1-a3`, CANN `9.3.0.P257`, bounded 7/8 buckets, native GBSA, dies `8..15`) raises No-MTP Output TPS by **`2.07× / 1.71× / 1.37× / 2.97×`** (`c=1/8/32/64`, lifting `c=64` from `309.5 → 920.1 tok/s`, TPOT `-72.0%`) and MTP-3 Output TPS by **`2.30× / 1.62× / 2.26×`** (`c=1/8/32`, lifting `c=32` from `289.5 → 653.3 tok/s`, TPOT `-63.4%`), while increasing cold startup by ~`2×` (`224.6 → 425.0 s` No-MTP; `230.8 → 467.6 s` MTP-3) and leaving post-bench HBM nearly unchanged (`57.4–57.6 GiB/die`). Because CANN version, GBSA path, capture buckets, and die subset also changed, these ratios measure the combined configuration upgrade rather than graph mode in isolation.
+2. **Cross-Engine BF16 Comparison (`xengine` NPUGraph vs `vllm-ascend` `FULL_DECODE_ONLY`)**: Across the two measured BF16 configurations with full decode graphs enabled on both engines, `xengine` `bf16_gmm` achieves **`1.26×–2.23×`** higher Output TPS without MTP (`c=1/8/32/64`: `2.23× / 1.76× / 1.35× / 1.26×`, 100% pure BF16 on both engines) and **`1.46×–2.15×`** higher Output TPS with MTP-3 (`c=1/8/32`: `2.15× / 1.56× / 1.46×`, `2k / max_seqs=32`, noting `xengine`'s W8A8 draft `lm_head`), with `24%–78%` lower TTFT and `20%–52%` lower TPOT. Because the two sets of runs also differ in CANN patch level (`9.3.0-beta.1` vs `9.3.0.P257`) and die subset (`0..7` vs `8..15`), this reflects the combined difference between the two measured stacks rather than engine architecture alone.
+3. **Cold Startup**: Across the measured BF16 setups, `xengine` `bf16_gmm` starts **`6.58×` faster** than `vllm-ascend` `FULL_DECODE_ONLY` in No-MTP (`64.6 s` vs `425.0 s`; `3.48×` vs the 2026-12-23 `PIECEWISE` run) and **`7.41×` faster** in MTP-3 (`63.1 s` vs `467.6 s`; `3.66×` vs `PIECEWISE`). On the same 2026-12-23 `xengine` stack, switching `bf16_gmm` → online `mix_w8a8` yields an additional **`2.53×–2.71×`** startup reduction (`64.6 s → 23.9 s` No-MTP; `63.1 s → 24.9 s` MTP-3) as INT8 packed weights reduce NZ format-conversion and HBM allocation pressure.
+4. **Per-Die HBM Usage**: In the strictly same-stack `xengine` comparison (2026-12-23, dies `0..7`, CANN `9.3.0-beta.1`), switching `bf16_gmm` → online `mix_w8a8` consistently reclaims **`-14.5` to `-14.6 GiB/die`** (`61.1 → 46.5 GiB` No-MTP; `62.7 → 48.2 GiB` MTP-3), which is what unlocks `max_seqs=128` + `16k` MTP-3 headroom. Across the BF16 comparisons, `xengine` `bf16_gmm` uses `3.5–5.3 GiB/die` more HBM than `vllm-ascend` (`61.1` vs `57.6 GiB/die` No-MTP; `62.7` vs `57.4 GiB/die` MTP-3) and BF16 + MTP-3 cannot fit `max_seqs=64` within 64 GiB/die.
+5. **Same-Engine Online `mix_w8a8` Quantization Delta (`xengine` `bf16_gmm` → `mix_w8a8`)**: Holding `xengine`, topology, dies `0..7`, and CANN `9.3.0-beta.1` strictly fixed, switching from `bf16_gmm` to online `mix_w8a8` adds **`+6.6%`** (`c=1`) to **`+30.7%`** (`c=64`) without MTP (`4k / max_seqs=64`), and **`+26.7%`** (`c=32`) to **`+31.5%`** (`c=1`) with MTP-3 (`2k / max_seqs=32`), due to halved MoE weight bandwidth and higher Ascend INT8 Cube throughput. *(Note: Section 2.1 No-MTP is the strictest 100% pure-BF16 baseline because MTP-3 `bf16_gmm` retains a single online-W8A8 draft `lm_head` matrix.)*
 6. **Numerical Path vs Accuracy Parity**: `mix_w8a8` and `BF16` take distinct numerical paths and are not bit-identical. In addition, the two engines tokenize the chat-formatted benchmark prompt slightly differently (`646` prompt tokens in `vllm-ascend` vs `616` in `xengine`), matching the tokenization difference noted in [`910b-qwen38-flash-next.md`](./910b-qwen38-flash-next.md). Note also that with MTP-3 enabled, `vllm-ascend 0.34.0` emits ~2.7–2.9 tokens per SSE event (`avg_sse_events = 44.9–47.5` for `128.0` `usage.completion_tokens`; `c=32` had `63` `length` + `1` `stop`, `avg_out_tokens=127.98`), confirming why `--require-usage` is mandatory for accurate token accounting.
-7. **Historical 2026-12-08 Cross-Precision Note**: The initial 2026-12-08 run (pre-`#138`/`#140`, different benchmark client) reported `vllm-ascend 0.34.0` BF16+MTP-3 (`232.0 s` startup, `91%` HBM, `c=1/8/32/64` = `68.8 / 76.1 / 644.7 / 878.3 tok/s`) against `xengine#207` online `mix_w8a8`+MTP-3 (`22.2 s` startup, `81%` HBM, `c=1/8/32/64` = `144.9 / 489.3 / 975.5 / 1160.5 tok/s`). Those cross-precision startup (`10.5×`) and HBM (`-6.5 GiB/die`) comparisons are superseded by the same-precision, matched-graph-mode tables in Sections 2.1–2.2 above.
+7. **Historical 2026-12-08 Cross-Precision Note**: The initial 2026-12-08 run (pre-`#138`/`#140`, different benchmark client) reported `vllm-ascend 0.34.0` BF16+MTP-3 (`232.0 s` startup, `91%` HBM, `c=1/8/32/64` = `68.8 / 76.1 / 644.7 / 878.3 tok/s`) against `xengine#207` online `mix_w8a8`+MTP-3 (`22.2 s` startup, `81%` HBM, `c=1/8/32/64` = `144.9 / 489.3 / 975.5 / 1160.5 tok/s`). Those cross-precision startup (`10.5×`) and HBM (`-6.5 GiB/die`) comparisons are superseded by the same-precision tables in Sections 2.1–2.2 above.
 
 ## 3. 16-Die Full-Node Scaling (`2 × TP=8`, `xengine` Online `mix_w8a8` + MTP-3)
 
@@ -201,15 +205,37 @@ xengine serve --host 127.0.0.1 --port 18920 \
 
 Same commands with `XENGINE_ASCEND_MOE_BACKEND=mix_w8a8` (No-MTP: `--max-model-len 4096 --max-step-tokens 4096 --max-seqs 64 --num-kv-pages 4096`; strictly matched MTP-3: `--max-model-len 2048 --max-step-tokens 2048 --max-seqs 32 --num-kv-pages 2048`; high-capacity MTP-3: `--max-model-len 16384 --max-step-tokens 4096 --max-seqs 128 --num-kv-pages 8192`).
 
-### `vllm-ascend 0.34.0` Pure BF16 (`FULL_DECODE_ONLY` Primary + `PIECEWISE` Ablation)
+### `vllm-ascend 0.34.0` Pure BF16 (`FULL_DECODE_ONLY` Primary + Historical `PIECEWISE`)
+
+On `vllm-ascend:v0.34.0rc1-a3` (CANN `9.3.0.P257`), place the following reusable `sitecustomize.py` in a read-only directory `<SHIM_DIR>` (mounted read-only into the container if running via Docker, e.g. `-v <SHIM_DIR>:/shim:ro -e PYTHONPATH=/shim`) so Python loads it automatically on startup and zero-fills the 12 unused alignment-pad rows of `input_mix_weight_down_block_inject.weight.2`:
+
+```python
+# <SHIM_DIR>/sitecustomize.py
+try:
+    from vllm.model_executor.model_loader.default_loader import DefaultModelLoader
+
+    _orig_track = DefaultModelLoader.track_weights_loading
+
+    def _patched_track(self, model, loaded_weights, quantized=False):
+        if loaded_weights is not None:
+            for name, module in model.named_modules():
+                if name.endswith("input_mix_weight_down_block_inject"):
+                    w = getattr(module, "weight", None)
+                    if w is not None and w.ndim == 2 and w.shape[0] > 324:
+                        w.data[324:].zero_()
+                    loaded_weights.add(f"{name}.weight.2")
+        return _orig_track(self, model, loaded_weights, quantized=quantized)
+
+    DefaultModelLoader.track_weights_loading = _patched_track
+except Exception:
+    pass
+```
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
 export HCCL_BUFFSIZE=512 TASK_QUEUE_ENABLE=1
 export PYTORCH_NPU_ALLOC_CONF=expandable_segments:True
-# On vllm-ascend:v0.34.0rc1-a3 (CANN 9.3.0.P257), mount a read-only PYTHONPATH
-# sitecustomize.py shim zero-filling the 12 unused alignment-pad rows of
-# input_mix_weight_down_block_inject.weight.2 and marking them initialized.
+export PYTHONPATH="<SHIM_DIR>${PYTHONPATH:+:$PYTHONPATH}"
 
 # Primary: Pure BF16, No-MTP, FULL_DECODE_ONLY (c=1/8/32/64)
 vllm serve <MODEL_DIR>/Qwen3.8-Flash-Next --served-model-name qwen38 \
@@ -229,7 +255,7 @@ vllm serve <MODEL_DIR>/Qwen3.8-Flash-Next --served-model-name qwen38 \
   --speculative-config '{"method":"mtp","num_speculative_tokens":3}' \
   --compilation-config '{"cudagraph_mode":"FULL_DECODE_ONLY","cudagraph_capture_sizes":[1,2,4,8,16,32,64,128]}'
 
-# Graph-mode ablation (2026-12-23, CANN 9.3.0-beta.1 + stock qsa_gbsa_attention fallback):
+# Historical 2026-12-23 PIECEWISE reference (CANN 9.3.0-beta.1 + stock qsa_gbsa_attention fallback):
 #   Replace --compilation-config with:
 #   '{"cudagraph_mode":"PIECEWISE","cudagraph_capture_sizes":[1,2,4,8,16,32,64,128,256]}'
 # High-capacity cross-precision reference (2026-12-23, PIECEWISE):
@@ -240,6 +266,8 @@ vllm serve <MODEL_DIR>/Qwen3.8-Flash-Next --served-model-name qwen38 \
 ### Benchmark Client (`--require-usage`)
 
 ```bash
+# Section 2.1 No-MTP (4k / max_seqs=64, 210 measured requests) and
+# Section 2.2 high-capacity MTP-3 (16k / max_seqs=128, 210 measured requests):
 python3 scripts/bench_openai_stream.py \
   --base-url http://127.0.0.1:<PORT> \
   --model qwen38 \
@@ -247,4 +275,7 @@ python3 scripts/bench_openai_stream.py \
   --max-tokens 128 \
   --rounds 2 \
   --require-usage
+
+# Section 2.2 strictly matched MTP-3 (2k / max_seqs=32, 82 measured requests):
+#   Replace `--concurrency 1 8 32 64` with `--concurrency 1 8 32`.
 ```
