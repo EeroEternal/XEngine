@@ -870,11 +870,12 @@ pub(super) async fn completions(
     body: Body,
 ) -> Response {
     let request_id = extract_completion_request_id(&headers, &state);
-    if let Some(response) = authorize_bearer(&headers, &state) {
-        return with_request_id(response, &request_id);
-    }
+    let cache_scope = match authorize_inference_request(&headers, &state) {
+        Ok(scope) => scope,
+        Err(response) => return with_request_id(*response, &request_id),
+    };
     let identity = state.identity.clone();
-    let response = completions_authorized(state, headers, body, request_id).await;
+    let response = completions_authorized(state, headers, body, request_id, cache_scope).await;
     with_identity_headers(response, &identity)
 }
 
@@ -883,6 +884,7 @@ async fn completions_authorized(
     headers: HeaderMap,
     body: Body,
     request_id: String,
+    cache_scope: xe_kv::CacheScope,
 ) -> Response {
     let received_unix_ns = crate::otlp::now_unix_ns();
     let traceparent = extract_traceparent(&headers).map(str::to_owned);
@@ -1085,7 +1087,7 @@ async fn completions_authorized(
             SubmitRequest {
                 prompt_tokens: item.token_ids,
                 cache_key_tokens: None,
-                cache_scope: xe_kv::CacheScope::default(),
+                cache_scope,
                 multimodal: None,
                 max_new_tokens,
                 sampling,
@@ -1167,7 +1169,7 @@ async fn completions_authorized(
             SubmitRequest {
                 prompt_tokens: item.token_ids,
                 cache_key_tokens: None,
-                cache_scope: xe_kv::CacheScope::default(),
+                cache_scope,
                 multimodal: None,
                 max_new_tokens,
                 sampling,
