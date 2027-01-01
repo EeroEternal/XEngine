@@ -303,6 +303,8 @@ class SharedL2KvClient:
         self._backend: SharedL2Backend | None = None
         self._put_ring: torch.Tensor | None = None
         self._pull_stage: torch.Tensor | None = None
+        self._pull_lock = threading.Lock()
+        self._pull_done: torch.cuda.Event | None = None
         self._free_put_slots: queue.SimpleQueue[int] = queue.SimpleQueue()
         self._put_queue: queue.Queue[tuple[list[str], list[int], Any] | None] = queue.Queue()
         self._writer_thread: threading.Thread | None = None
@@ -331,6 +333,8 @@ class SharedL2KvClient:
                 dtype=torch.uint8,
                 pin_memory=self._is_cuda,
             )
+            if self._copy_stream is not None:
+                self._pull_done = torch.cuda.Event()
             self._pull_stage = torch.empty(
                 (pull_slots, self.bytes_per_block),
                 dtype=torch.uint8,
@@ -452,6 +456,26 @@ class SharedL2KvClient:
         swa_skip_replay_blocks: int = 0,
     ) -> int:
         """Probe Shared L2 for longest contiguous prefix, pull over RDMA, and broadcast across TP."""
+        with self._pull_lock:
+            if self._closed:
+                raise RuntimeError("Shared L2 client is closed")
+            return self._pull_prefix(
+                hbm_page_ids, hex_keys, hbm_matched_blocks, swa_skip_replay_blocks
+            )
+
+    def _wait_for_pull_stage(self) -> None:
+        # Stream waits order GPU consumers only. The backend writes pinned
+        # memory from the host and must wait for the previous DMA reader.
+        if self._pull_done is not None and not self._pull_done.query():
+            self._pull_done.synchronize()
+
+    def _pull_prefix(
+        self,
+        hbm_page_ids: Sequence[int],
+        hex_keys: Sequence[str],
+        hbm_matched_blocks: int,
+        swa_skip_replay_blocks: int,
+    ) -> int:
         count = min(len(hbm_page_ids), len(hex_keys))
         if count <= 0 or not self._layers:
             return 0
@@ -481,6 +505,7 @@ class SharedL2KvClient:
                     chunk_keys = full_keys[start : start + chunk_len]
                     ptrs = [base_ptr + j * bpb for j in range(chunk_len)]
                     sizes = [bpb] * chunk_len
+                    self._wait_for_pull_stage()
                     ok_flags = self._backend.get_batch_into_ptrs(chunk_keys, ptrs, sizes)
                     contig = 0
                     for ok in ok_flags:
@@ -492,16 +517,23 @@ class SharedL2KvClient:
                         if self._copy_stream is not None:
                             compute_stream = torch.cuda.current_stream(self.device)
                             self._copy_stream.wait_stream(compute_stream)
-                            with torch.cuda.stream(self._copy_stream):
-                                for j in range(contig):
-                                    pid = int(hbm_page_ids[start + j])
-                                    src_row = stage[j]
-                                    for layer in self._layers:
-                                        layer.gpu_flat[pid].copy_(
-                                            src_row[layer.offset : layer.offset + layer.bytes_per_block],
-                                            non_blocking=True,
-                                        )
-                            compute_stream.wait_stream(self._copy_stream)
+                            assert self._pull_done is not None
+                            try:
+                                with torch.cuda.stream(self._copy_stream):
+                                    for j in range(contig):
+                                        pid = int(hbm_page_ids[start + j])
+                                        src_row = stage[j]
+                                        for layer in self._layers:
+                                            layer.gpu_flat[pid].copy_(
+                                                src_row[
+                                                    layer.offset : layer.offset
+                                                    + layer.bytes_per_block
+                                                ],
+                                                non_blocking=True,
+                                            )
+                            finally:
+                                self._pull_done.record(self._copy_stream)
+                                compute_stream.wait_event(self._pull_done)
                         else:
                             for j in range(contig):
                                 pid = int(hbm_page_ids[start + j])
@@ -576,9 +608,11 @@ class SharedL2KvClient:
         raise ValueError(f"Unsupported SharedL2 direction={direction}")
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._pull_lock:
+            if self._closed:
+                return
+            self._wait_for_pull_stage()
+            self._closed = True
         if self._writer_thread is not None:
             self._put_queue.put(None)
             self._writer_thread.join(timeout=5.0)
