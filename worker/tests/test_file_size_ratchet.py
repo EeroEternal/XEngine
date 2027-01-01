@@ -65,8 +65,6 @@ OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "worker/xengine_worker/kernels_sail/csrc/kernels/40_gen4_ozaki_dspark.cu": 1906,
     "worker/xengine_worker/kernels_sail/csrc/kernels/50_launchers.cu": 1655,
     "worker/xengine_worker/kernels_sail/csrc/sail_ops.cpp": 2365,
-    "worker/xengine_worker/kernels_sail/dsv41_sail_ops.py": 2110,
-    "worker/xengine_worker/kernels_sail/qwen4_exp_ops.py": 7758,
     "worker/xengine_worker/kernels_sm120/csrc/qwen35_ops.cpp": 1847,
     "worker/xengine_worker/kernels_sm120/csrc/qwen35_ops_kernels.cu": 4283,
     "worker/xengine_worker/kernels_sm120/csrc/shm_allreduce_kernels.cu": 5269,
