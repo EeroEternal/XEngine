@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use super::{OnlineState, ServingEngine};
+use crate::serving::outstanding_reserved_pages;
 
 /// Prometheus histogram bucket upper bounds (seconds) for TTFT.
 pub const TTFT_BUCKET_BOUNDS_SECS: [f64; 10] =
@@ -440,6 +441,18 @@ pub struct OnlineMetrics {
     pub running: AtomicU64,
     pub kv_pages_used: AtomicU64,
     pub kv_pages_capacity: AtomicU64,
+    pub kv_pages_free: AtomicU64,
+    pub kv_pages_evictable: AtomicU64,
+    pub kv_pages_reserved: AtomicU64,
+    pub kv_loading_area_pages: AtomicU64,
+    pub kv_allocatable_tokens: AtomicU64,
+    pub swa_pages_capacity: AtomicU64,
+    pub sequence_slots_capacity: AtomicU64,
+    pub sequence_slots_free: AtomicU64,
+    pub dram_kv_blocks_capacity: AtomicU64,
+    pub dram_kv_blocks_free: AtomicU64,
+    pub dram_kv_blocks_occupied: AtomicU64,
+    pub dram_kv_blocks_reserved: AtomicU64,
     pub kv_ledger_free: AtomicU64,
     pub kv_ledger_private: AtomicU64,
     pub kv_ledger_shared: AtomicU64,
@@ -840,6 +853,66 @@ impl OnlineMetrics {
     }
 }
 
+pub(super) fn update_capacity_gauges(
+    engine: &ServingEngine,
+    reserved: usize,
+    metrics: &OnlineMetrics,
+) {
+    let (capacity, swa) = engine.kv_page_counts();
+    let (free, evictable) = engine.kv_page_availability();
+    let reclaimable = free + evictable;
+    let loading = engine.loading_area_pages();
+    let budget = reclaimable.saturating_sub(reserved.saturating_add(loading));
+    let geometry = &engine.coordinator.config().geometry;
+    let dram = engine.dram_cache.as_ref();
+    metrics.kv_pages_used.store(
+        capacity.saturating_sub(reclaimable) as u64,
+        Ordering::Relaxed,
+    );
+    metrics
+        .kv_pages_capacity
+        .store(capacity as u64, Ordering::Relaxed);
+    metrics.kv_pages_free.store(free as u64, Ordering::Relaxed);
+    metrics
+        .kv_pages_evictable
+        .store(evictable as u64, Ordering::Relaxed);
+    metrics
+        .kv_pages_reserved
+        .store(reserved as u64, Ordering::Relaxed);
+    metrics
+        .kv_loading_area_pages
+        .store(loading as u64, Ordering::Relaxed);
+    metrics.kv_allocatable_tokens.store(
+        budget.saturating_mul(geometry.page_block_tokens as usize) as u64,
+        Ordering::Relaxed,
+    );
+    metrics
+        .swa_pages_capacity
+        .store(swa as u64, Ordering::Relaxed);
+    metrics
+        .sequence_slots_capacity
+        .store(geometry.max_seqs as u64, Ordering::Relaxed);
+    metrics
+        .sequence_slots_free
+        .store(engine.slot_pool.available() as u64, Ordering::Relaxed);
+    metrics.dram_kv_blocks_capacity.store(
+        dram.map_or(0, |d| d.capacity_blocks()) as u64,
+        Ordering::Relaxed,
+    );
+    metrics.dram_kv_blocks_free.store(
+        dram.map_or(0, |d| d.free_slot_count()) as u64,
+        Ordering::Relaxed,
+    );
+    metrics.dram_kv_blocks_occupied.store(
+        dram.map_or(0, |d| d.occupied_blocks()) as u64,
+        Ordering::Relaxed,
+    );
+    metrics.dram_kv_blocks_reserved.store(
+        dram.map_or(0, |d| d.reserved_external_slot_count()) as u64,
+        Ordering::Relaxed,
+    );
+}
+
 pub(super) fn update_gauges(engine: &ServingEngine, online: &OnlineState, metrics: &OnlineMetrics) {
     metrics.waiting.store(
         (online.waiting.len() + engine.retracted_snapshot_count()) as u64,
@@ -849,14 +922,7 @@ pub(super) fn update_gauges(engine: &ServingEngine, online: &OnlineState, metric
         .running
         .store(online.active.len() as u64, Ordering::Relaxed);
     metrics.update_queued_workload(online.queued_tally.summary());
-    let capacity = engine.kv_pool.capacity();
-    metrics
-        .kv_pages_capacity
-        .store(capacity as u64, Ordering::Relaxed);
-    metrics.kv_pages_used.store(
-        capacity.saturating_sub(engine.reclaimable_kv_pages()) as u64,
-        Ordering::Relaxed,
-    );
+    update_capacity_gauges(engine, outstanding_reserved_pages(&online.active), metrics);
     let lc = engine.ledger_counts();
     metrics
         .kv_ledger_free

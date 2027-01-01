@@ -1452,6 +1452,8 @@ async fn overload_returns_429_not_503() {
 async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
     let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
     let metrics = handle.metrics();
+    metrics.sequence_slots_capacity.store(4, Ordering::Relaxed);
+    metrics.kv_allocatable_tokens.store(176, Ordering::Relaxed);
     metrics.prefix_cache_queries.store(1024, Ordering::Relaxed);
     metrics.prefix_cache_hits.store(768, Ordering::Relaxed);
     metrics.prefix_cache_evictions.store(16, Ordering::Relaxed);
@@ -1514,6 +1516,9 @@ async fn metrics_exposes_apc_counters_iff_prefix_caching_is_enabled() {
         prom.contains("xengine:prefix_cache_evictions_total 16\n"),
         "{prom}"
     );
+    assert!(prom.contains("xengine:apc_recurrent_checkpoints_free 213\n"));
+    assert!(prom.contains("xengine:kv_allocatable_tokens 176\n"));
+    assert!(prom.contains("xengine:sequence_slots_capacity 4\n"));
     assert!(
         prom.contains("xengine:apc_recurrent_checkpoints_used 42\n"),
         "{prom}"

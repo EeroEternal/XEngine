@@ -1067,3 +1067,52 @@ fn per_position_spec_metrics_record_proposed_and_accepted_counts() {
         );
     }
 }
+
+#[test]
+fn capacity_gauges_distinguish_pinned_evictable_and_reserved_pages() {
+    let cfg = make_in_memory_engine_config("kv_capacity", SpeculativeConfig::default(), 16, 4);
+    let mut engine = ServingEngine::new_for_in_memory_test(cfg).expect("engine");
+    let m = OnlineMetrics::default();
+    let read = |v: &AtomicU64| v.load(Ordering::Relaxed);
+    update_capacity_gauges(&engine, 0, &m);
+    assert_eq!(read(&m.kv_allocatable_tokens), 256);
+    assert_eq!(read(&m.dram_kv_blocks_capacity), 0);
+    engine.enable_prefix_caching(1, 0).expect("apc");
+    engine
+        .enable_dram_kv_cache(xe_kv::DramTierConfig::enabled(4, 0.25).expect("config"))
+        .expect("dram");
+    engine
+        .dram_cache
+        .as_mut()
+        .expect("cache")
+        .replace_exclusive_slots(&[], &[0, 1])
+        .expect("reserve");
+    let tree = engine.prefix_tree.as_ref().expect("tree");
+    let lease = tree
+        .extend_prefix(
+            tree.match_prefix(&[]),
+            &[1; 16],
+            vec![engine.kv_pool.allocate(1).expect("page")],
+        )
+        .expect("extend");
+    let slot = engine.slot_pool.allocate().expect("slot");
+    update_capacity_gauges(&engine, 2, &m);
+    assert_eq!(read(&m.kv_pages_free), 15);
+    assert_eq!(read(&m.kv_pages_evictable), 0);
+    assert_eq!(read(&m.kv_loading_area_pages), 4);
+    assert_eq!(read(&m.kv_allocatable_tokens), 9 * 16);
+    assert_eq!(read(&m.sequence_slots_free), 3);
+    assert_eq!(read(&m.dram_kv_blocks_free), 2);
+    assert_eq!(read(&m.dram_kv_blocks_reserved), 2);
+    assert_eq!(m.kv_cache_usage(), 1.0 / 16.0);
+    drop(lease);
+    drop(slot);
+    update_capacity_gauges(&engine, 2, &m);
+    assert_eq!(read(&m.sequence_slots_free), 4);
+    assert_eq!(read(&m.kv_pages_free), 15);
+    assert_eq!(read(&m.kv_pages_evictable), 1);
+    assert_eq!(read(&m.kv_allocatable_tokens), 10 * 16);
+    assert_eq!(m.kv_cache_usage(), 0.0);
+    update_capacity_gauges(&engine, usize::MAX, &m);
+    assert_eq!(read(&m.kv_allocatable_tokens), 0);
+}

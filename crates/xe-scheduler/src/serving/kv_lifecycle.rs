@@ -637,11 +637,17 @@ impl ServingEngine {
 
     /// Free physical KV pages plus unpinned `PrefixTree` pages reclaimable via LRU eviction.
     pub fn reclaimable_kv_pages(&self) -> usize {
-        self.kv_pool.available()
-            + self
-                .prefix_tree
+        let (free, evictable) = self.kv_page_availability();
+        free + evictable
+    }
+
+    pub(super) fn kv_page_availability(&self) -> (usize, usize) {
+        (
+            self.kv_pool.available(),
+            self.prefix_tree
                 .as_ref()
-                .map_or(0, PrefixTree::evictable_kv_pages)
+                .map_or(0, PrefixTree::evictable_kv_pages),
+        )
     }
 
     /// Cumulative `(queries_tokens, hits_tokens, evicted_kv_pages)` counters.
