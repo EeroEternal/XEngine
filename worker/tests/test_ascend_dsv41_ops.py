@@ -258,12 +258,10 @@ def test_ascend_950_dp_size_and_sparse_attn_defaults() -> None:
 
     from pathlib import Path
 
-    qwen4_ops_src = (
-        Path(__file__).resolve().parents[1]
-        / "xengine_worker"
-        / "kernels_ascend"
-        / "qwen4_ascend_ops.py"
-    ).read_text(encoding="utf-8")
+    qwen4_ops_src = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend" / "qwen4_ascend_ops").glob("*.py"))
+    )
     assert "def build_qwen4_contig_kv_slots_i64(" in qwen4_ops_src
     assert '"build_qwen4_contig_kv_slots_i64"' in qwen4_ops_src
     assert "use_contig_kv: bool = False" in qwen4_ops_src
@@ -3569,7 +3567,7 @@ def test_triton_attn_sink_softmax_and_inv_rope_exports() -> None:
     assert "triton_attn_sink_softmax_bf16" in triton_funcs
     assert "triton_inv_rope_64_inplace" in triton_funcs
 
-    ops_src = (root / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+    ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((root / "dsv41_ascend_ops").glob("*.py")))
     assert "triton_attn_sink_softmax_bf16(" in ops_src
     assert "triton_inv_rope_64_inplace(" in ops_src
 
@@ -3593,12 +3591,10 @@ def test_sparse_mla_eager_npu_sfa_prefill_guard() -> None:
     """Verify Wave 13 gather-free npu_sparse_flash_attention fast path is wired."""
     from pathlib import Path
 
-    ops_src = (
-        Path(__file__).resolve().parents[1]
-        / "xengine_worker"
-        / "kernels_ascend"
-        / "dsv41_ascend_ops.py"
-    ).read_text(encoding="utf-8")
+    ops_src = "\n".join(
+        p.read_text(encoding="utf-8")
+        for p in sorted((Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend" / "dsv41_ascend_ops").glob("*.py"))
+    )
     assert "npu_sparse_flash_attention(" in ops_src
     assert "all_topk_valid" in ops_src
     assert "topk_idxs.min().item()" not in ops_src
@@ -3819,7 +3815,7 @@ def test_ascend_950pr_wave19_dyn_spec_blockdiag_woa_and_aux_mhc() -> None:
     assert np.allclose(bd_out, ref_cat, atol=1e-4, rtol=1e-4)
 
     root = Path(__file__).resolve().parents[1] / "xengine_worker"
-    ops_src = (root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+    ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((root / "kernels_ascend" / "dsv41_ascend_ops").glob("*.py")))
     backbone_src = (root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
     dspark_src = (root / "models" / "deepseek_v41_ascend_dspark.py").read_text(encoding="utf-8")
     assert "num_seqs >= 1" in ops_src
@@ -3882,7 +3878,7 @@ def test_ascend_950pr_wave20_qkv1280_1pass_router_and_native_moe_scale_contract(
 
     root = Path(__file__).resolve().parents[1] / "xengine_worker"
     triton_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((root / "kernels_ascend" / "triton_mhc").glob("*.py")))
-    ops_src = (root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+    ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((root / "kernels_ascend" / "dsv41_ascend_ops").glob("*.py")))
     backbone_src = (root / "models" / "deepseek_v41_ascend.py").read_text(encoding="utf-8")
     dspark_src = (root / "models" / "deepseek_v41_ascend_dspark.py").read_text(encoding="utf-8")
     assert "def _dsv41_router_fused_topk_kernel(" in triton_src
@@ -4822,7 +4818,7 @@ def test_ascend_950pr_wave22_hier_sys_shared_reduction_and_fallback_contracts() 
 
     import ast
 
-    ops_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+    ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "dsv41_ascend_ops").glob("*.py")))
     ops_tree = ast.parse(ops_src)
     dense_fn = next(
         node
@@ -5399,7 +5395,7 @@ def test_ascend_950pr_wave26_dp2_sampling_prefill_graph_and_fp8_sfa_guards() -> 
     dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
         encoding="utf-8"
     )
-    ops_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+    ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "dsv41_ascend_ops").glob("*.py")))
 
     for spec_str in (
         "(1, 168)",
@@ -5564,7 +5560,7 @@ def test_ascend_950pr_wave27_subtiled_prefill_fp8_chunk0_and_64k_indexer() -> No
     dspark_src = (worker_root / "models" / "deepseek_v41_ascend_dspark.py").read_text(
         encoding="utf-8"
     )
-    ops_src = (worker_root / "kernels_ascend" / "dsv41_ascend_ops.py").read_text(encoding="utf-8")
+    ops_src = "\n".join(p.read_text(encoding="utf-8") for p in sorted((worker_root / "kernels_ascend" / "dsv41_ascend_ops").glob("*.py")))
     sampler_src = (worker_root / "sampler.py").read_text(encoding="utf-8")
 
     assert "pf_tile_w = 256 if eff_max_c_l <= 384 else 128" in model_src, (

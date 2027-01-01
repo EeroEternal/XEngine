@@ -32,3 +32,16 @@ def test_aclrt_runtime_pkg_dir_resolves_to_kernels_ascend(tmp_path: Path, monkey
     monkeypatch.setattr(backends, "__file__", str(fake_backends_file))
     resolved = aclrt_runtime.resolve_aot_ops_library(soc_version="", cann_version="")
     assert resolved == fake_so
+
+
+def test_dsv41_ascend_ops_csrc_dir_resolves_to_kernels_ascend_csrc() -> None:
+    """Subpackage ext_and_gemm must resolve csrc_dir to kernels_ascend/csrc (parents[1])."""
+    kernels_ascend = Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend"
+    ext_file = (kernels_ascend / "dsv41_ascend_ops" / "ext_and_gemm.py").resolve()
+    assert ext_file.is_file()
+    expected_csrc = (kernels_ascend / "csrc").resolve()
+    resolved_csrc = ext_file.parents[1] / "csrc"
+    assert resolved_csrc == expected_csrc
+    assert (resolved_csrc / "CMakeLists.txt").is_file()
+    src = ext_file.read_text(encoding="utf-8")
+    assert 'csrc_dir = Path(__file__).resolve().parents[1] / "csrc"' in src

@@ -49,8 +49,8 @@ GOVERNED_EXTENSIONS: frozenset[str] = frozenset(
 # Values MUST match exact line counts and may only shrink or be removed.
 OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "worker/tests/phase3/bench_sm120_qwen35_route_a_ops.py": 4117,
-    "worker/tests/test_ascend_dsv41_ops.py": 6218,
-    "worker/tests/test_ascend_qwen4_ops.py": 3772,
+    "worker/tests/test_ascend_dsv41_ops.py": 6214,
+    "worker/tests/test_ascend_qwen4_ops.py": 3754,
     "worker/xengine_worker/kernels_ascend/csrc/dsv41_ascend_kernels.cpp": 7498,
     "worker/xengine_worker/kernels_ascend/csrc/dsv41_mix_kernels.cpp": 2920,
     "worker/xengine_worker/kernels_ascend/csrc/dsv41_mix_mla_kernels.cpp": 1838,
@@ -58,8 +58,6 @@ OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "worker/xengine_worker/kernels_ascend/csrc/qwen4_mix_kernels.cpp": 2712,
     "worker/xengine_worker/kernels_ascend/csrc/qwen4_mix_prefill_kernels.cpp": 1647,
     "worker/xengine_worker/kernels_ascend/csrc/torch_bridge.cpp": 4124,
-    "worker/xengine_worker/kernels_ascend/dsv41_ascend_ops.py": 7001,
-    "worker/xengine_worker/kernels_ascend/qwen4_ascend_ops.py": 5247,
     "worker/xengine_worker/kernels_dcu/csrc/dcu_qwen35_kernels.hip": 2627,
     "worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip": 4747,
     "worker/xengine_worker/kernels_sail/csrc/kernels/10_icn_collectives.cu": 1595,
