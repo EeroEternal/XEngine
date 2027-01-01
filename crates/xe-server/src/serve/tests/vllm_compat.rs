@@ -174,8 +174,8 @@ fn vllm_speculative_config_fails_closed_on_unknown_keys_and_bad_types() {
     let model_path = model.0.to_string_lossy().into_owned();
 
     let cases: &[(&str, &str)] = &[
-        ("{not-json", "invalid JSON"),
-        ("[1,2,3]", "must be a JSON object"),
+        ("{not-json", "invalid `--speculative-config`"),
+        ("[1,2,3]", "a JSON object for --speculative-config"),
         ("{}", "must specify at least `method`"),
         (r#"{"num_speculative_tokens":3}"#, "requires a `method` key"),
         (r#"{"method":""}"#, "must not be empty"),
@@ -187,6 +187,14 @@ fn vllm_speculative_config_fails_closed_on_unknown_keys_and_bad_types() {
         (
             r#"{"method":"mtp","model":"/some/draft"}"#,
             "unsupported key `model` in --speculative-config",
+        ),
+        (
+            r#"{"method":"mtp","method":"none"}"#,
+            "duplicate key `method` in --speculative-config",
+        ),
+        (
+            r#"{"method":"mtp","num_speculative_tokens":3,"num_speculative_tokens":1}"#,
+            "duplicate key `num_speculative_tokens` in --speculative-config",
         ),
     ];
     for (json_raw, expected) in cases {
@@ -262,6 +270,70 @@ fn vllm_unsupported_flags_fail_closed_with_actionable_migration_hints() {
         assert!(
             err.contains(expected_hint),
             "expected `{expected_hint}` in `{err}` for {raw_args:?}"
+        );
+    }
+}
+
+#[test]
+fn inline_next_flags_are_not_swallowed_or_echoed_with_values_and_blank_model_dirs_fail() {
+    let model = make_temp_model_dir("inline_next", r#"{"model_type":"qwen4_exp"}"#);
+    let model_path = model.0.to_string_lossy().into_owned();
+
+    // Dash-allowing secret flags must not swallow a following inline known flag or echo its value.
+    for next_tok in [
+        "--world-size=8",
+        "--enable-prefix-caching=true",
+        "-tp=4",
+        "--trusted-proxy-secret=top-secret-val",
+    ] {
+        let argv = vec_strings(&[&model_path, "--api-key", next_tok]);
+        let err = ServeArgs::parse_with_env(&argv, None, None).expect_err(&format!(
+            "expected missing value error for --api-key {next_tok}"
+        ));
+        assert!(
+            err.contains("missing value for `--api-key`"),
+            "unexpected error for {next_tok}: {err}"
+        );
+        assert!(
+            !err.contains('='),
+            "error must not echo inline value for {next_tok}: {err}"
+        );
+        assert!(
+            !err.contains("top-secret-val"),
+            "error must not leak inline secret: {err}"
+        );
+    }
+
+    // Normal value flags followed by an inline flag must only echo the flag name, never its value.
+    let err_secret = ServeArgs::parse_with_env(
+        &vec_strings(&[&model_path, "--port", "--api-key=super-secret-token"]),
+        None,
+        None,
+    )
+    .expect_err("expected missing value for --port");
+    assert!(
+        err_secret.contains("missing value for `--port` (got `--api-key`)"),
+        "unexpected error: {err_secret}"
+    );
+    assert!(
+        !err_secret.contains("super-secret-token"),
+        "error must not leak inline secret: {err_secret}"
+    );
+
+    // Empty / whitespace-only --model and --model-dir values fail consistently with empty positional.
+    for raw_args in [
+        vec_strings(&["--model", ""]),
+        vec_strings(&["--model", "   "]),
+        vec_strings(&["--model=   "]),
+        vec_strings(&["--model-dir", ""]),
+        vec_strings(&["--model-dir", "   "]),
+        vec_strings(&["--model-dir=   "]),
+    ] {
+        let err = ServeArgs::parse_with_env(&raw_args, None, None)
+            .expect_err(&format!("expected empty model dir error for {raw_args:?}"));
+        assert!(
+            err.contains("--model-dir must not be empty"),
+            "unexpected error for {raw_args:?}: {err}"
         );
     }
 }

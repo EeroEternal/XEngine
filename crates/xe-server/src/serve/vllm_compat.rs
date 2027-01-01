@@ -9,8 +9,10 @@
 //! - Reject conflicting alias/canonical pairs explicitly instead of silently overwriting.
 //! - Fail closed with actionable migration hints for flags without a clean semantic equivalent.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 
+use serde::de::{self, Deserializer, MapAccess, Visitor};
 use serde_json::Value;
 use xe_scheduler::SpeculativeMethod;
 
@@ -141,6 +143,114 @@ pub(super) fn insert_with_alias_check(
     Ok(())
 }
 
+struct ParsedSpeculativeConfig {
+    method: String,
+    num_speculative_tokens: Option<u64>,
+    prompt_lookup_max: Option<u64>,
+    prompt_lookup_min: Option<u64>,
+}
+
+impl<'de> serde::Deserialize<'de> for ParsedSpeculativeConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        struct SpecConfigVisitor;
+
+        impl<'de> Visitor<'de> for SpecConfigVisitor {
+            type Value = ParsedSpeculativeConfig;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object for --speculative-config")
+            }
+
+            fn visit_map<M>(self, mut map: M) -> Result<Self::Value, M::Error>
+            where
+                M: MapAccess<'de>,
+            {
+                let mut seen: BTreeSet<String> = BTreeSet::new();
+                let mut method_value: Option<String> = None;
+                let mut num_tokens_value: Option<u64> = None;
+                let mut lookup_max_value: Option<u64> = None;
+                let mut lookup_min_value: Option<u64> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(de::Error::custom(format!(
+                            "duplicate key `{key}` in --speculative-config"
+                        )));
+                    }
+                    let val: Value = map.next_value()?;
+                    match key.as_str() {
+                        "method" => {
+                            let Some(method_str) = val.as_str() else {
+                                return Err(de::Error::custom(
+                                    "`method` in --speculative-config must be a string",
+                                ));
+                            };
+                            let normalized = method_str.trim().to_ascii_lowercase();
+                            if normalized.is_empty() {
+                                return Err(de::Error::custom(
+                                    "`method` in --speculative-config must not be empty",
+                                ));
+                            }
+                            method_value = Some(normalized);
+                        }
+                        "num_speculative_tokens" => {
+                            let Some(n) = val.as_u64() else {
+                                return Err(de::Error::custom(
+                                    "`num_speculative_tokens` in --speculative-config must be a non-negative integer",
+                                ));
+                            };
+                            num_tokens_value = Some(n);
+                        }
+                        "prompt_lookup_max" => {
+                            let Some(n) = val.as_u64() else {
+                                return Err(de::Error::custom(
+                                    "`prompt_lookup_max` in --speculative-config must be a non-negative integer",
+                                ));
+                            };
+                            lookup_max_value = Some(n);
+                        }
+                        "prompt_lookup_min" => {
+                            let Some(n) = val.as_u64() else {
+                                return Err(de::Error::custom(
+                                    "`prompt_lookup_min` in --speculative-config must be a non-negative integer",
+                                ));
+                            };
+                            lookup_min_value = Some(n);
+                        }
+                        other => {
+                            return Err(de::Error::custom(format!(
+                                "unsupported key `{other}` in --speculative-config; supported keys are: {SPECULATIVE_CONFIG_SUPPORTED_KEYS}"
+                            )));
+                        }
+                    }
+                }
+
+                if seen.is_empty() {
+                    return Err(de::Error::custom(format!(
+                        "--speculative-config must specify at least `method` (supported keys: {SPECULATIVE_CONFIG_SUPPORTED_KEYS})"
+                    )));
+                }
+                let Some(method) = method_value else {
+                    return Err(de::Error::custom(format!(
+                        "--speculative-config requires a `method` key (supported keys: {SPECULATIVE_CONFIG_SUPPORTED_KEYS})"
+                    )));
+                };
+                Ok(ParsedSpeculativeConfig {
+                    method,
+                    num_speculative_tokens: num_tokens_value,
+                    prompt_lookup_max: lookup_max_value,
+                    prompt_lookup_min: lookup_min_value,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(SpecConfigVisitor)
+    }
+}
+
 /// Parse vLLM `--speculative-config '<JSON>'` into canonical XEngine speculative flags.
 pub(super) fn apply_speculative_config_json(
     raw: &str,
@@ -150,107 +260,41 @@ pub(super) fn apply_speculative_config_json(
     if sources.values().any(|src| src == "--speculative-config") {
         return Err("duplicate option `--speculative-config`; pass only one".to_owned());
     }
-    let parsed: Value = serde_json::from_str(raw)
-        .map_err(|err| format!("invalid JSON for `--speculative-config`: {err}"))?;
-    let Some(obj) = parsed.as_object() else {
-        return Err("--speculative-config must be a JSON object".to_owned());
-    };
-    if obj.is_empty() {
-        return Err(format!(
-            "--speculative-config must specify at least `method` (supported keys: {SPECULATIVE_CONFIG_SUPPORTED_KEYS})"
-        ));
-    }
-
-    let mut method_value: Option<String> = None;
-    let mut num_tokens_value: Option<String> = None;
-    let mut lookup_max_value: Option<String> = None;
-    let mut lookup_min_value: Option<String> = None;
-
-    for (key, val) in obj {
-        match key.as_str() {
-            "method" => {
-                let Some(method_str) = val.as_str() else {
-                    return Err("`method` in --speculative-config must be a string".to_owned());
-                };
-                let normalized = method_str.trim().to_ascii_lowercase();
-                if normalized.is_empty() {
-                    return Err("`method` in --speculative-config must not be empty".to_owned());
-                }
-                method_value = Some(normalized);
-            }
-            "num_speculative_tokens" => {
-                let Some(n) = val.as_u64() else {
-                    return Err(
-                        "`num_speculative_tokens` in --speculative-config must be a non-negative integer"
-                            .to_owned(),
-                    );
-                };
-                num_tokens_value = Some(n.to_string());
-            }
-            "prompt_lookup_max" => {
-                let Some(n) = val.as_u64() else {
-                    return Err(
-                        "`prompt_lookup_max` in --speculative-config must be a non-negative integer"
-                            .to_owned(),
-                    );
-                };
-                lookup_max_value = Some(n.to_string());
-            }
-            "prompt_lookup_min" => {
-                let Some(n) = val.as_u64() else {
-                    return Err(
-                        "`prompt_lookup_min` in --speculative-config must be a non-negative integer"
-                            .to_owned(),
-                    );
-                };
-                lookup_min_value = Some(n.to_string());
-            }
-            other => {
-                return Err(format!(
-                    "unsupported key `{other}` in --speculative-config; supported keys are: {SPECULATIVE_CONFIG_SUPPORTED_KEYS}"
-                ));
-            }
-        }
-    }
-
-    let Some(method) = method_value else {
-        return Err(format!(
-            "--speculative-config requires a `method` key (supported keys: {SPECULATIVE_CONFIG_SUPPORTED_KEYS})"
-        ));
-    };
+    let parsed: ParsedSpeculativeConfig = serde_json::from_str(raw)
+        .map_err(|err| format!("invalid `--speculative-config`: {err}"))?;
 
     insert_with_alias_check(
         values,
         sources,
         "--speculative-method",
         "--speculative-config",
-        method,
+        parsed.method,
     )?;
-    if let Some(tokens) = num_tokens_value {
+    if let Some(tokens) = parsed.num_speculative_tokens {
         insert_with_alias_check(
             values,
             sources,
             "--num-speculative-tokens",
             "--speculative-config",
-            tokens,
+            tokens.to_string(),
         )?;
     }
-    if let Some(max_n) = lookup_max_value {
+    if let Some(max_n) = parsed.prompt_lookup_max {
         insert_with_alias_check(
             values,
             sources,
             "--prompt-lookup-max",
             "--speculative-config",
-            max_n,
+            max_n.to_string(),
         )?;
     }
-    if let Some(min_n) = lookup_min_value {
+    if let Some(min_n) = parsed.prompt_lookup_min {
         insert_with_alias_check(
             values,
             sources,
             "--prompt-lookup-min",
             "--speculative-config",
-            min_n,
+            min_n.to_string(),
         )?;
     }
     Ok(())

@@ -313,16 +313,20 @@ pub fn validate_known_flags(argv: &[String]) -> Result<BTreeMap<String, String>,
                 let Some(next) = argv.get(index + 1) else {
                     return Err(format!("missing value for `{flag}`"));
                 };
-                let is_known_flag = VALUE_FLAGS.contains(&next.as_str())
-                    || super::vllm_compat::canonical_bool_flag(next.as_str()).is_some()
-                    || super::vllm_compat::is_vllm_compat_flag(next.as_str())
-                    || matches!(next.as_str(), "--help" | "-h");
+                let next_flag_name = super::vllm_compat::split_inline_flag(next.as_str())
+                    .map_or(next.as_str(), |(name, _)| name);
+                let is_known_flag = VALUE_FLAGS.contains(&next_flag_name)
+                    || super::vllm_compat::canonical_bool_flag(next_flag_name).is_some()
+                    || super::vllm_compat::is_vllm_compat_flag(next_flag_name)
+                    || matches!(next_flag_name, "--help" | "-h");
                 let allows_dash_value = matches!(
                     canonical_flag,
                     Some("--api-key" | "--trusted-proxy-secret" | "--tenant-api-keys")
                 );
-                if is_known_flag || (!allows_dash_value && next.starts_with("--")) {
-                    return Err(format!("missing value for `{flag}` (got `{next}`)"));
+                if is_known_flag || (!allows_dash_value && next_flag_name.starts_with("--")) {
+                    return Err(format!(
+                        "missing value for `{flag}` (got `{next_flag_name}`)"
+                    ));
                 }
                 (next.clone(), 2usize)
             }
@@ -574,6 +578,9 @@ impl ServeArgs {
         let model_dir_raw = values
             .get("--model-dir")
             .ok_or_else(|| "--model-dir is required for `serve`".to_owned())?;
+        if model_dir_raw.trim().is_empty() {
+            return Err("--model-dir must not be empty".to_owned());
+        }
         let model_dir = PathBuf::from(model_dir_raw);
         let served_model_name = values
             .get("--served-model-name")
