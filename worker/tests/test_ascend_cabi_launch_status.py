@@ -23,10 +23,12 @@ Verifies:
 from __future__ import annotations
 
 import ctypes
+import fnmatch
 from pathlib import Path
 import re
 import shutil
 import subprocess
+import tomllib
 from types import SimpleNamespace
 
 import pytest
@@ -399,3 +401,54 @@ def test_torch_bridge_status_wrap_register_ascend_binary_link_behavior(tmp_path:
     assert build.returncode == 0, build.stderr
     run = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
     assert run.returncode == 0, run.stderr
+
+
+def test_ascend_csrc_local_includes_covered_by_pyproject_package_data() -> None:
+    pyproject_path = REPO_ROOT / "worker" / "pyproject.toml"
+    pyproject = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    pkg_data = pyproject["tool"]["setuptools"]["package-data"]
+    patterns: list[str] = list(pkg_data.get("xengine_worker.kernels_ascend", []))
+    assert patterns, "missing package-data for xengine_worker.kernels_ascend in worker/pyproject.toml"
+
+    def _is_packaged(rel_to_ascend_pkg: str) -> bool:
+        return any(fnmatch.fnmatch(rel_to_ascend_pkg, pat) for pat in patterns)
+
+    # 1. Every tracked source/header/CMake file under kernels_ascend/csrc/ must match package-data.
+    required_files: set[Path] = set()
+    for p in sorted(CSRC_DIR.rglob("*")):
+        if not p.is_file():
+            continue
+        if "build" in p.relative_to(CSRC_DIR).parts:
+            continue
+        if p.name == "CMakeLists.txt" or p.suffix in {".cpp", ".cc", ".c", ".hpp", ".h"}:
+            required_files.add(p)
+
+    # 2. Every local `#include "..."` that resolves inside kernels_ascend/csrc/ must be packaged.
+    local_includes: list[tuple[Path, Path]] = []
+    for src_path in sorted(required_files):
+        if src_path.suffix not in {".cpp", ".cc", ".c", ".hpp", ".h"}:
+            continue
+        text = src_path.read_text(encoding="utf-8")
+        for inc in re.findall(r'^\s*#include\s+"([^"]+)"', text, re.M):
+            candidate = (src_path.parent / inc).resolve()
+            if candidate.is_file() and CSRC_DIR.resolve() in candidate.parents:
+                local_includes.append((src_path, candidate))
+                required_files.add(candidate)
+
+    assert any(dst.name == "torch_bridge_status.hpp" for _, dst in local_includes), (
+        "expected torch_bridge.cpp to locally include torch_bridge_status.hpp"
+    )
+
+    missing: list[str] = []
+    for req_path in sorted(required_files):
+        rel = req_path.relative_to(ASCEND_DIR).as_posix()
+        if not _is_packaged(rel):
+            missing.append(rel)
+
+    assert not missing, (
+        f"[XEngine-AscendCABI-07] Ascend csrc files/local headers missing from "
+        f"worker/pyproject.toml package-data (`xengine_worker.kernels_ascend`): {missing} "
+        "| wheel installs fail Ascend JIT compilation when local headers are omitted "
+        "| Fix: add matching globs (e.g. `csrc/*.hpp`) to "
+        '`[tool.setuptools.package-data]."xengine_worker.kernels_ascend"`.'
+    )
