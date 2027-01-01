@@ -145,4 +145,5 @@ mod auth_sampling_and_tools;
 mod cli_and_http_probes;
 mod completions_and_tokenize;
 mod identity_and_adaptive_cli;
+mod multi_tenant_auth;
 mod structured_and_vision;

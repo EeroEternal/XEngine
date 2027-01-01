@@ -3,8 +3,11 @@
 
 use std::collections::{BTreeMap, HashSet};
 
-use sha2::{Digest, Sha256};
+use hmac::{Hmac, Mac};
+use sha2::Sha256;
 use xe_kv::CacheScope;
+
+type HmacSha256 = Hmac<Sha256>;
 
 use super::*;
 use crate::serve::cli::SecretToken;
@@ -166,30 +169,11 @@ pub(super) fn parse_tenant_auth_config(
 }
 
 fn hmac_sha256(secret: &[u8], message: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut key_block = [0u8; BLOCK_SIZE];
-    if secret.len() > BLOCK_SIZE {
-        let digest = Sha256::digest(secret);
-        key_block[..32].copy_from_slice(&digest);
-    } else {
-        key_block[..secret.len()].copy_from_slice(secret);
-    }
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(message);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
+    let mut mac = HmacSha256::new_from_slice(secret).expect("HMAC accepts keys of any length");
+    mac.update(message);
+    let bytes = mac.finalize().into_bytes();
     let mut out = [0u8; 32];
-    out.copy_from_slice(&outer.finalize());
+    out.copy_from_slice(&bytes);
     out
 }
 
@@ -276,7 +260,9 @@ pub(super) fn authorize_bearer(headers: &HeaderMap, state: &AppState) -> Option<
 /// Security invariants:
 /// - Arbitrary unsigned `x-nebula-tenant-id` headers are NEVER trusted.
 /// - When `--trusted-proxy-secret` is configured and `x-nebula-tenant-id` is present, a valid
-///   HMAC-SHA256 `x-nebula-tenant-sig` is mandatory (tampered/missing signature -> 403).
+///   HMAC-SHA256 `x-nebula-tenant-sig` is mandatory (tampered/missing signature -> 403), even if
+///   a per-tenant Bearer key is also presented; when both are present they MUST match (403 on
+///   mismatch).
 /// - When `--multi-tenant` is enabled and no authenticated tenant identity is resolved, fails
 ///   closed with 401 (`missing_tenant_identity`) and never falls back to default scope `0`.
 pub(super) fn authorize_inference_request(
@@ -300,12 +286,18 @@ pub(super) fn authorize_inference_request(
         return Err(Box::new(unauthorized_response()));
     }
 
-    let mut authenticated_tenant: Option<String> = matched_tenant_key.map(ToOwned::to_owned);
-    if authenticated_tenant.is_none()
-        && let Some(ref secret) = state.tenant_auth.trusted_proxy_secret
+    let mut verified_proxy_tenant: Option<String> = None;
+    if let Some(ref secret) = state.tenant_auth.trusted_proxy_secret
         && let Some(raw_tenant) = headers.get(HEADER_TENANT_ID)
     {
-        let tenant = raw_tenant.to_str().map(str::trim).unwrap_or("");
+        let Ok(tenant) = std::str::from_utf8(raw_tenant.as_bytes()).map(str::trim) else {
+            return Err(Box::new(error_response(
+                StatusCode::FORBIDDEN,
+                "permission_error",
+                "invalid_tenant_signature",
+                "trusted proxy tenant header is not valid UTF-8",
+            )));
+        };
         let sig = headers
             .get(HEADER_TENANT_SIG)
             .and_then(|v| v.to_str().ok())
@@ -318,8 +310,25 @@ pub(super) fn authorize_inference_request(
                 "missing or invalid trusted proxy tenant signature",
             )));
         }
-        authenticated_tenant = Some(tenant.to_owned());
+        verified_proxy_tenant = Some(tenant.to_owned());
     }
+
+    let authenticated_tenant = match (matched_tenant_key, verified_proxy_tenant) {
+        (Some(key_tenant), Some(proxy_tenant)) => {
+            if key_tenant != proxy_tenant {
+                return Err(Box::new(error_response(
+                    StatusCode::FORBIDDEN,
+                    "permission_error",
+                    "tenant_identity_mismatch",
+                    "bearer token tenant does not match trusted proxy tenant",
+                )));
+            }
+            Some(proxy_tenant)
+        }
+        (Some(key_tenant), None) => Some(key_tenant.to_owned()),
+        (None, Some(proxy_tenant)) => Some(proxy_tenant),
+        (None, None) => None,
+    };
 
     if let Some(tenant_id) = authenticated_tenant {
         return state
