@@ -32,3 +32,132 @@ def test_aclrt_runtime_pkg_dir_resolves_to_kernels_ascend(tmp_path: Path, monkey
     monkeypatch.setattr(backends, "__file__", str(fake_backends_file))
     resolved = aclrt_runtime.resolve_aot_ops_library(soc_version="", cann_version="")
     assert resolved == fake_so
+
+
+def test_dsv41_ascend_ops_csrc_dir_resolves_to_kernels_ascend_csrc() -> None:
+    """Subpackage ext_and_gemm must resolve csrc_dir to kernels_ascend/csrc (parents[1])."""
+    kernels_ascend = Path(__file__).resolve().parents[1] / "xengine_worker" / "kernels_ascend"
+    ext_file = (kernels_ascend / "dsv41_ascend_ops" / "ext_and_gemm.py").resolve()
+    assert ext_file.is_file()
+    expected_csrc = (kernels_ascend / "csrc").resolve()
+    resolved_csrc = ext_file.parents[1] / "csrc"
+    assert resolved_csrc == expected_csrc
+    assert (resolved_csrc / "CMakeLists.txt").is_file()
+    src = ext_file.read_text(encoding="utf-8")
+    assert 'csrc_dir = Path(__file__).resolve().parents[1] / "csrc"' in src
+
+
+def _collect_top_level_bindings(
+    stmts: list[object],
+    bound: set[str],
+    declared_all: list[str],
+) -> None:
+    import ast
+
+    for node in stmts:
+        if isinstance(node, ast.ImportFrom):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name)
+        elif isinstance(node, ast.Import):
+            for alias in node.names:
+                bound.add(alias.asname or alias.name.split(".", 1)[0])
+        elif isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+            bound.add(node.name)
+        elif isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    if target.id == "__all__":
+                        declared_all.extend(str(x) for x in ast.literal_eval(node.value))
+                    else:
+                        bound.add(target.id)
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            if node.target.id != "__all__":
+                bound.add(node.target.id)
+        elif isinstance(node, ast.If):
+            _collect_top_level_bindings(node.body, bound, declared_all)
+            _collect_top_level_bindings(node.orelse, bound, declared_all)
+
+
+def _scan_subpackage_exports(
+    worker_root: Path,
+    subpackages: dict[str, Path],
+) -> list[str]:
+    """Check both runtime bindings (`__init__.py` imports/defs + sibling modules) and `__all__` integrity."""
+    import ast
+
+    bound_exports: dict[str, set[str]] = {}
+    violations: list[str] = []
+
+    for mod, init_path in subpackages.items():
+        tree = ast.parse(init_path.read_text(encoding="utf-8"), filename=str(init_path))
+        bound: set[str] = set()
+        declared_all: list[str] = []
+        _collect_top_level_bindings(tree.body, bound, declared_all)
+
+        # Python also resolves direct sibling submodule files under the package directory.
+        bound.update(p.stem for p in init_path.parent.glob("*.py") if p.stem != "__init__")
+        bound_exports[mod] = bound
+
+        for sym in declared_all:
+            if sym not in bound:
+                violations.append(
+                    f"[Ascend-PkgExport-02] `{mod}/__init__.py` lists `{sym}` in `__all__` "
+                    "without binding it | `__all__` alone does not bind a runtime attribute | "
+                    f"Fix: import/define `{sym}` in `{mod}/__init__.py` or remove it from `__all__`."
+                )
+
+    for py_path in sorted(worker_root.rglob("*.py")):
+        if ".venv" in py_path.parts or "__pycache__" in py_path.parts:
+            continue
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        rel = py_path.relative_to(worker_root).as_posix()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.ImportFrom):
+                continue
+            mod = node.module or ""
+            for target_mod, allowed in bound_exports.items():
+                short = target_mod.rsplit(".", 1)[1]
+                if mod == target_mod or (node.level > 0 and mod == short):
+                    for alias in node.names:
+                        if alias.name != "*" and alias.name not in allowed:
+                            violations.append(
+                                f"[Ascend-PkgExport-01] {rel}:{node.lineno} imports `{alias.name}` "
+                                f"from `{target_mod}` which is not bound in `__init__.py` | "
+                                "missing runtime binding causes ImportError at model load time | "
+                                f"Fix: bind `{alias.name}` and list it in `__all__` in `{target_mod}/__init__.py`."
+                            )
+    return violations
+
+
+def test_ascend_ops_subpackage_cross_module_imports_all_exported() -> None:
+    """Every symbol imported from modularized kernels_ascend subpackages must be actually bound in __init__.py."""
+    worker_root = Path(__file__).resolve().parents[1]
+    ascend_root = worker_root / "xengine_worker" / "kernels_ascend"
+    subpackages = {
+        f"xengine_worker.kernels_ascend.{name}": ascend_root / name / "__init__.py"
+        for name in ("aclrt_runtime", "triton_mhc", "dsv41_ascend_ops", "qwen4_ascend_ops")
+    }
+    violations = _scan_subpackage_exports(worker_root, subpackages)
+    assert not violations, "\n".join(violations)
+
+
+def test_ascend_ops_subpackage_guard_rejects_unbound_all_entry(tmp_path: Path) -> None:
+    """Negative control: keeping a name in `__all__` after deleting its import MUST still fail."""
+    pkg_dir = tmp_path / "xengine_worker" / "kernels_ascend" / "qwen4_ascend_ops"
+    pkg_dir.mkdir(parents=True)
+    init_path = pkg_dir / "__init__.py"
+    init_path.write_text('__all__ = ["cast_weight_nz"]\n', encoding="utf-8")
+
+    caller_dir = tmp_path / "xengine_worker" / "models"
+    caller_dir.mkdir(parents=True)
+    (caller_dir / "qwen4_ascend.py").write_text(
+        "from xengine_worker.kernels_ascend.qwen4_ascend_ops import cast_weight_nz\n",
+        encoding="utf-8",
+    )
+
+    violations = _scan_subpackage_exports(
+        tmp_path,
+        {"xengine_worker.kernels_ascend.qwen4_ascend_ops": init_path},
+    )
+    assert any("[Ascend-PkgExport-01]" in v and "cast_weight_nz" in v for v in violations)
+    assert any("[Ascend-PkgExport-02]" in v and "cast_weight_nz" in v for v in violations)
