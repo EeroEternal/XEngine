@@ -57,7 +57,7 @@ OVERSIZED_FILE_HIGH_WATER_MARKS: dict[str, int] = {
     "worker/xengine_worker/kernels_ascend/csrc/qwen4_ascend_kernels.cpp": 12437,
     "worker/xengine_worker/kernels_ascend/csrc/qwen4_mix_kernels.cpp": 2712,
     "worker/xengine_worker/kernels_ascend/csrc/qwen4_mix_prefill_kernels.cpp": 1647,
-    "worker/xengine_worker/kernels_ascend/csrc/torch_bridge.cpp": 4124,
+    "worker/xengine_worker/kernels_ascend/csrc/torch_bridge.cpp": 4048,
     "worker/xengine_worker/kernels_dcu/csrc/dcu_qwen35_kernels.hip": 2627,
     "worker/xengine_worker/kernels_dcu/csrc/dcu_qwen4_kernels.hip": 4747,
     "worker/xengine_worker/kernels_sail/csrc/kernels/10_icn_collectives.cu": 1595,

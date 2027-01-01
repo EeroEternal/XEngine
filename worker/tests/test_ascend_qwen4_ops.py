@@ -2782,9 +2782,9 @@ def test_qwen4_async_taskq_dispatch_policy_and_contracts() -> None:
         "xengine_launch_tp_top1_reduce",
         "xengine_launch_tp_top2_reduce",
     ]
-    q4_fns = re.findall(r"^void (xengine_launch_qwen4_[a-zA-Z0-9_]+)\(", bridge_src, re.M)
+    q4_fns = re.findall(r"^uint32_t (xengine_launch_qwen4_[a-zA-Z0-9_]+)\(", bridge_src, re.M)
     assert len(q4_fns) >= 35
-    all_fn_matches = list(re.finditer(r"^void (xengine_launch_[a-zA-Z0-9_]+)\(", bridge_src, re.M))
+    all_fn_matches = list(re.finditer(r"^uint32_t (xengine_launch_[a-zA-Z0-9_]+)\(", bridge_src, re.M))
     fn_bodies: dict[str, str] = {}
     for idx, m in enumerate(all_fn_matches):
         end = all_fn_matches[idx + 1].start() if idx + 1 < len(all_fn_matches) else len(bridge_src)
@@ -3592,7 +3592,7 @@ def test_qwen4_moe_unpermute_add_shared_wiring_and_ratchet() -> None:
 
     assert 'extern "C" __global__ __aicore__ void qwen4_moe_unpermute_add_shared(' in k_src
     assert '#include "aclrtlaunch_qwen4_moe_unpermute_add_shared.h"' in bridge_src
-    assert "void xengine_launch_qwen4_moe_unpermute_add_shared(" in bridge_src
+    assert "uint32_t xengine_launch_qwen4_moe_unpermute_add_shared(" in bridge_src
     assert 'XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_unp", [=](aclrtStream _xe_s)' in bridge_src
     assert "self.has_moe_unpermute_add_shared = hasattr(" in ops_src
     assert "def moe_unpermute_add_shared(" in ops_src

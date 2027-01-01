@@ -24,6 +24,11 @@ from typing import Any
 
 import torch
 
+from xengine_worker.kernels_ascend.cabi_status import (
+    bind_launch_restype,
+    detect_launch_status_abi,
+    get_registration_status,
+)
 from xengine_worker.kernels_ascend.dsv41_ascend_ops import (
     get_npu_vector_core_num,
     is_ascend_no_aclnn_mode,
@@ -249,6 +254,8 @@ class _Qwen4OpsInitMixin:
 
     def __init__(self, lib: ctypes.CDLL) -> None:
         self._lib = lib
+        abi_version = detect_launch_status_abi(lib)
+        self._launch_status_abi: int = abi_version
         self._aiv_cores = get_npu_vector_core_num()
 
         lib.xengine_launch_qwen4_grouped_gemma_rmsnorm.argtypes = [
@@ -260,7 +267,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_float,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_grouped_gemma_rmsnorm.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_grouped_gemma_rmsnorm, "xengine_launch_qwen4_grouped_gemma_rmsnorm", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_ungrouped_gemma_rmsnorm.argtypes = [
             ctypes.c_void_p,
@@ -271,7 +278,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_float,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_ungrouped_gemma_rmsnorm.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_ungrouped_gemma_rmsnorm, "xengine_launch_qwen4_ungrouped_gemma_rmsnorm", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_hc_down_act.argtypes = [
             ctypes.c_void_p,
@@ -282,7 +289,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_hc_down_act.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_hc_down_act, "xengine_launch_qwen4_hc_down_act", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_hc_up_mix_mean.argtypes = [
             ctypes.c_void_p,
@@ -292,7 +299,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_hc_up_mix_mean.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_hc_up_mix_mean, "xengine_launch_qwen4_hc_up_mix_mean", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_hc_combine_and_rmsnorm.argtypes = [
             ctypes.c_void_p,
@@ -305,7 +312,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_float,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_hc_combine_and_rmsnorm.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_hc_combine_and_rmsnorm, "xengine_launch_qwen4_hc_combine_and_rmsnorm", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_ple_ngram_lookup.argtypes = [
             ctypes.c_void_p,
@@ -330,7 +337,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_ple_ngram_lookup.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_ple_ngram_lookup, "xengine_launch_qwen4_ple_ngram_lookup", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_ple_signed_sqrt_gate_norm.argtypes = [
             ctypes.c_void_p,
@@ -346,7 +353,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_float,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_ple_signed_sqrt_gate_norm.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_ple_signed_sqrt_gate_norm, "xengine_launch_qwen4_ple_signed_sqrt_gate_norm", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_ple_dilated_conv1d_add.argtypes = [
             ctypes.c_void_p,
@@ -364,7 +371,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_ple_dilated_conv1d_add.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_ple_dilated_conv1d_add, "xengine_launch_qwen4_ple_dilated_conv1d_add", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_qwen4_ple_dilated_conv1d_add_prefill"):
             lib.xengine_launch_qwen4_ple_dilated_conv1d_add_prefill.argtypes = [
@@ -381,7 +388,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_ple_dilated_conv1d_add_prefill.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_ple_dilated_conv1d_add_prefill, "xengine_launch_qwen4_ple_dilated_conv1d_add_prefill", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_gdn_conv1d.argtypes = [
             ctypes.c_void_p,
@@ -399,7 +406,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_gdn_conv1d.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_gdn_conv1d, "xengine_launch_qwen4_gdn_conv1d", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_qwen4_gdn_conv1d_prefill"):
             lib.xengine_launch_qwen4_gdn_conv1d_prefill.argtypes = [
@@ -416,7 +423,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_gdn_conv1d_prefill.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_conv1d_prefill, "xengine_launch_qwen4_gdn_conv1d_prefill", abi_version=abi_version)
 
         self.has_gdn_conv1d_prefill_apc: bool = hasattr(
             lib, "xengine_launch_qwen4_gdn_conv1d_prefill_apc"
@@ -440,7 +447,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_gdn_conv1d_prefill_apc.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_conv1d_prefill_apc, "xengine_launch_qwen4_gdn_conv1d_prefill_apc", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_gdn_delta_recurrence_gated_norm.argtypes = [
             ctypes.c_void_p,
@@ -465,7 +472,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_gdn_delta_recurrence_gated_norm.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_gdn_delta_recurrence_gated_norm, "xengine_launch_qwen4_gdn_delta_recurrence_gated_norm", abi_version=abi_version)
 
         self.has_gdn_delta_recurrence_delta = hasattr(
             lib, "xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm"
@@ -495,7 +502,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm, "xengine_launch_qwen4_gdn_delta_recurrence_delta_gated_norm", abi_version=abi_version)
 
         self.has_gdn_delta_recurrence_splitv = hasattr(
             lib, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm"
@@ -527,7 +534,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm", abi_version=abi_version)
 
         self.has_gdn_delta_recurrence_splitv_delta = hasattr(
             lib, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm"
@@ -560,7 +567,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_delta_gated_norm", abi_version=abi_version)
 
         self.has_gdn_delta_recurrence_splitv_apc = hasattr(
             lib, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm"
@@ -595,7 +602,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_gated_norm", abi_version=abi_version)
 
         self.has_gdn_delta_recurrence_splitv_apc_delta = hasattr(
             lib, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm"
@@ -631,7 +638,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm, "xengine_launch_qwen4_gdn_delta_recurrence_splitv_apc_delta_gated_norm", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_gdn_prefill_prep.argtypes = [
             ctypes.c_void_p,
@@ -650,7 +657,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_gdn_prefill_prep.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_gdn_prefill_prep, "xengine_launch_qwen4_gdn_prefill_prep", abi_version=abi_version)
 
         self.has_gdn_wy_kernels = (
             hasattr(lib, "xengine_launch_qwen4_gdn_wy_pack")
@@ -700,7 +707,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_gdn_wy_pack.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_wy_pack, "xengine_launch_qwen4_gdn_wy_pack", abi_version=abi_version)
 
             lib.xengine_launch_qwen4_gdn_wy128_prep_schur.argtypes = [
                 ctypes.c_void_p,
@@ -720,7 +727,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_gdn_wy128_prep_schur.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_wy128_prep_schur, "xengine_launch_qwen4_gdn_wy128_prep_schur", abi_version=abi_version)
 
             lib.xengine_launch_qwen4_gdn_wy_pack_2x2_tril.argtypes = [
                 ctypes.c_void_p,
@@ -732,7 +739,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_gdn_wy_pack_2x2_tril.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_wy_pack_2x2_tril, "xengine_launch_qwen4_gdn_wy_pack_2x2_tril", abi_version=abi_version)
 
             lib.xengine_launch_qwen4_gdn_wy_unpack_add.argtypes = [
                 ctypes.c_void_p,
@@ -742,7 +749,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_gdn_wy_unpack_add.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_wy_unpack_add, "xengine_launch_qwen4_gdn_wy_unpack_add", abi_version=abi_version)
 
         if self.has_gdn_wy_fused_kernels:
             lib.xengine_launch_qwen4_gdn_wy_pack_from_conv.argtypes = (
@@ -750,7 +757,7 @@ class _Qwen4OpsInitMixin:
                 + [ctypes.c_int32] * 6
                 + [ctypes.c_float, ctypes.c_int32, ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_gdn_wy_pack_from_conv.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_wy_pack_from_conv, "xengine_launch_qwen4_gdn_wy_pack_from_conv", abi_version=abi_version)
 
             lib.xengine_launch_qwen4_gdn_wy_neg_add_diag.argtypes = [
                 ctypes.c_void_p,
@@ -758,7 +765,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_gdn_wy_neg_add_diag.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_wy_neg_add_diag, "xengine_launch_qwen4_gdn_wy_neg_add_diag", abi_version=abi_version)
 
             if self.has_gdn_wy_neg_add_diag_masked:
                 lib.xengine_launch_qwen4_gdn_wy_neg_add_diag_masked.argtypes = [
@@ -769,21 +776,21 @@ class _Qwen4OpsInitMixin:
                     ctypes.c_int32,
                     ctypes.c_void_p,
                 ]
-                lib.xengine_launch_qwen4_gdn_wy_neg_add_diag_masked.restype = None
+                bind_launch_restype(lib.xengine_launch_qwen4_gdn_wy_neg_add_diag_masked, "xengine_launch_qwen4_gdn_wy_neg_add_diag_masked", abi_version=abi_version)
 
             lib.xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated.argtypes = (
                 [ctypes.c_void_p] * 6
                 + [ctypes.c_int32] * 5
                 + [ctypes.c_float, ctypes.c_int32, ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated, "xengine_launch_qwen4_gdn_wy_unpack_add_rmsnorm_gated", abi_version=abi_version)
 
         if self.has_gdn_wy_cube_schur_wu:
             lib.xengine_launch_qwen4_gdn_wy128_schur_wu_cube.argtypes = (
                 [ctypes.c_void_p] * 10
                 + [ctypes.c_int32, ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_gdn_wy128_schur_wu_cube.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_wy128_schur_wu_cube, "xengine_launch_qwen4_gdn_wy128_schur_wu_cube", abi_version=abi_version)
 
         if self.has_gdn_wy_cube_scan:
             lib.xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube.argtypes = (
@@ -791,21 +798,21 @@ class _Qwen4OpsInitMixin:
                 + [ctypes.c_int32] * 3
                 + [ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube, "xengine_launch_qwen4_gdn_wy128_mb_blk_reduce_cube", abi_version=abi_version)
 
             lib.xengine_launch_qwen4_gdn_wy128_blk_scan_cube.argtypes = (
                 [ctypes.c_void_p] * 4
                 + [ctypes.c_int32] * 3
                 + [ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_gdn_wy128_blk_scan_cube.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_wy128_blk_scan_cube, "xengine_launch_qwen4_gdn_wy128_blk_scan_cube", abi_version=abi_version)
 
             lib.xengine_launch_qwen4_gdn_wy128_prop_vny_cube.argtypes = (
                 [ctypes.c_void_p] * 8
                 + [ctypes.c_int32] * 3
                 + [ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_gdn_wy128_prop_vny_cube.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_gdn_wy128_prop_vny_cube, "xengine_launch_qwen4_gdn_wy128_prop_vny_cube", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_gdn_rmsnorm_gated.argtypes = [
             ctypes.c_void_p,
@@ -820,7 +827,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_gdn_rmsnorm_gated.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_gdn_rmsnorm_gated, "xengine_launch_qwen4_gdn_rmsnorm_gated", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_qsa_prologue.argtypes = [
             ctypes.c_void_p,
@@ -852,7 +859,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_qsa_prologue.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_qsa_prologue, "xengine_launch_qwen4_qsa_prologue", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_qsa_idx_score.argtypes = [
             ctypes.c_void_p,
@@ -868,7 +875,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_qsa_idx_score.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_qsa_idx_score, "xengine_launch_qwen4_qsa_idx_score", abi_version=abi_version)
 
         self.has_qsa_tile_mean_and_sort = hasattr(
             lib, "xengine_launch_qwen4_qsa_tile_mean_idx_q"
@@ -882,7 +889,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_qsa_tile_mean_idx_q.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_qsa_tile_mean_idx_q, "xengine_launch_qwen4_qsa_tile_mean_idx_q", abi_version=abi_version)
             lib.xengine_launch_qwen4_qsa_sort_int32_rows.argtypes = [
                 ctypes.c_void_p,
                 ctypes.c_void_p,
@@ -890,7 +897,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_qsa_sort_int32_rows.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_qsa_sort_int32_rows, "xengine_launch_qwen4_qsa_sort_int32_rows", abi_version=abi_version)
 
         self.has_qsa_cube_idx_score_epilogue = hasattr(
             lib, "xengine_launch_qwen4_qsa_cube_idx_score_epilogue"
@@ -906,7 +913,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_qsa_cube_idx_score_epilogue.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_qsa_cube_idx_score_epilogue, "xengine_launch_qwen4_qsa_cube_idx_score_epilogue", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_qsa_gather_sparse_kv.argtypes = [
             ctypes.c_void_p,
@@ -923,7 +930,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_qsa_gather_sparse_kv.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_qsa_gather_sparse_kv, "xengine_launch_qwen4_qsa_gather_sparse_kv", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_qsa_paged_gqa_fwd.argtypes = [
             ctypes.c_void_p,
@@ -942,7 +949,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_float,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_qsa_paged_gqa_fwd.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_qsa_paged_gqa_fwd, "xengine_launch_qwen4_qsa_paged_gqa_fwd", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_qsa_paged_gqa_splitk.argtypes = [
             ctypes.c_void_p,
@@ -965,7 +972,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_float,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_qsa_paged_gqa_splitk.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_qsa_paged_gqa_splitk, "xengine_launch_qwen4_qsa_paged_gqa_splitk", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_qsa_sigmoid_gate_mul.argtypes = [
             ctypes.c_void_p,
@@ -974,7 +981,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_qsa_sigmoid_gate_mul.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_qsa_sigmoid_gate_mul, "xengine_launch_qwen4_qsa_sigmoid_gate_mul", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_router_softmax_topk8_shared.argtypes = [
             ctypes.c_void_p,
@@ -989,7 +996,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_router_softmax_topk8_shared.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_router_softmax_topk8_shared, "xengine_launch_qwen4_router_softmax_topk8_shared", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_batch_rollback_states.argtypes = [
             ctypes.c_void_p,
@@ -1014,7 +1021,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_batch_rollback_states.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_batch_rollback_states, "xengine_launch_qwen4_batch_rollback_states", abi_version=abi_version)
 
         self.has_batch_rollback_states_delta = hasattr(
             lib, "xengine_launch_qwen4_batch_rollback_states_delta"
@@ -1045,7 +1052,7 @@ class _Qwen4OpsInitMixin:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qwen4_batch_rollback_states_delta.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_batch_rollback_states_delta, "xengine_launch_qwen4_batch_rollback_states_delta", abi_version=abi_version)
 
         self.has_gdn_delta_rollback = (
             self.has_gdn_delta_recurrence_delta
@@ -1061,7 +1068,7 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_mtp_fuse_streams.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_mtp_fuse_streams, "xengine_launch_qwen4_mtp_fuse_streams", abi_version=abi_version)
 
         lib.xengine_launch_qwen4_mtp_idx_k_tail_copy.argtypes = [
             ctypes.c_void_p,
@@ -1071,31 +1078,31 @@ class _Qwen4OpsInitMixin:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_qwen4_mtp_idx_k_tail_copy.restype = None
+        bind_launch_restype(lib.xengine_launch_qwen4_mtp_idx_k_tail_copy, "xengine_launch_qwen4_mtp_idx_k_tail_copy", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_qwen4_stage_verify_rollback_mtp"):
             lib.xengine_launch_qwen4_stage_verify_rollback_mtp.argtypes = (
                 [ctypes.c_void_p] * 20 + [ctypes.c_int32] * 10 + [ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_stage_verify_rollback_mtp.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_stage_verify_rollback_mtp, "xengine_launch_qwen4_stage_verify_rollback_mtp", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_qwen4_unpack_step_inputs"):
             lib.xengine_launch_qwen4_unpack_step_inputs.argtypes = (
                 [ctypes.c_void_p] * 11 + [ctypes.c_int32] * 19 + [ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_unpack_step_inputs.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_unpack_step_inputs, "xengine_launch_qwen4_unpack_step_inputs", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_qwen4_stage_prefill_mtp"):
             lib.xengine_launch_qwen4_stage_prefill_mtp.argtypes = (
                 [ctypes.c_void_p] * 20 + [ctypes.c_int32] * 11 + [ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_stage_prefill_mtp.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_stage_prefill_mtp, "xengine_launch_qwen4_stage_prefill_mtp", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_qwen4_pack_step_outputs"):
             lib.xengine_launch_qwen4_pack_step_outputs.argtypes = (
                 [ctypes.c_void_p] * 5 + [ctypes.c_int32] * 4 + [ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_pack_step_outputs.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_pack_step_outputs, "xengine_launch_qwen4_pack_step_outputs", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_qwen4_mix_w8a8_moe"):
             lib.xengine_launch_qwen4_mix_w8a8_moe.argtypes = (
@@ -1103,7 +1110,7 @@ class _Qwen4OpsInitMixin:
                 + [ctypes.c_int32] * 12
                 + [ctypes.c_float, ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_mix_w8a8_moe.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_mix_w8a8_moe, "xengine_launch_qwen4_mix_w8a8_moe", abi_version=abi_version)
 
         self.has_moe_unpermute_add_shared = hasattr(
             lib, "xengine_launch_qwen4_moe_unpermute_add_shared"
@@ -1112,7 +1119,7 @@ class _Qwen4OpsInitMixin:
             lib.xengine_launch_qwen4_moe_unpermute_add_shared.argtypes = (
                 [ctypes.c_void_p] * 6 + [ctypes.c_int32] * 5 + [ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_moe_unpermute_add_shared.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_moe_unpermute_add_shared, "xengine_launch_qwen4_moe_unpermute_add_shared", abi_version=abi_version)
 
         self.has_qsa_gather_contig_kv = hasattr(
             lib, "xengine_launch_qwen4_qsa_gather_contig_kv"
@@ -1121,7 +1128,7 @@ class _Qwen4OpsInitMixin:
             lib.xengine_launch_qwen4_qsa_gather_contig_kv.argtypes = (
                 [ctypes.c_void_p] * 7 + [ctypes.c_int32] * 5 + [ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_qsa_gather_contig_kv.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_qsa_gather_contig_kv, "xengine_launch_qwen4_qsa_gather_contig_kv", abi_version=abi_version)
 
         self.has_mix_w8a8_moe_prefill = hasattr(
             lib, "xengine_launch_qwen4_mix_w8a8_moe_prefill"
@@ -1130,7 +1137,7 @@ class _Qwen4OpsInitMixin:
             lib.xengine_launch_qwen4_mix_w8a8_moe_prefill.argtypes = (
                 [ctypes.c_void_p] * 23 + [ctypes.c_int32] * 8 + [ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_mix_w8a8_moe_prefill.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_mix_w8a8_moe_prefill, "xengine_launch_qwen4_mix_w8a8_moe_prefill", abi_version=abi_version)
 
         self.has_p2p_ar_hc_combine_rmsnorm = hasattr(
             lib, "xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm"
@@ -1141,7 +1148,7 @@ class _Qwen4OpsInitMixin:
                 + [ctypes.c_int32] * 4
                 + [ctypes.c_float, ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm, "xengine_launch_qwen4_p2p_ar_hc_combine_rmsnorm", abi_version=abi_version)
 
         self.has_p2p_rs_hc_combine_rmsnorm_mc = hasattr(
             lib, "xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc"
@@ -1152,7 +1159,7 @@ class _Qwen4OpsInitMixin:
                 + [ctypes.c_int32] * 4
                 + [ctypes.c_float, ctypes.c_void_p]
             )
-            lib.xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc.restype = None
+            bind_launch_restype(lib.xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc, "xengine_launch_qwen4_p2p_rs_hc_combine_rmsnorm_mc", abi_version=abi_version)
 
         has_tq_sym = hasattr(lib, "xengine_has_torch_npu_async_taskq")
         tq_ready = False
@@ -1168,6 +1175,12 @@ class _Qwen4OpsInitMixin:
         # Opt into async TaskQueue strictly inside eager prefill/draft scopes so captured
         # NPUGraphs and graph-replay launch() tails stay bit-for-bit identical to direct dispatch.
         self._use_async_taskq = False
+
+    def launch_status_abi(self) -> int:
+        return self._launch_status_abi
+
+    def registration_status(self) -> int | None:
+        return get_registration_status(self._lib)
 
     @property
     def has_async_taskq(self) -> bool:

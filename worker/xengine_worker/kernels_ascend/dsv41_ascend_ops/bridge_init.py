@@ -20,12 +20,20 @@ from pathlib import Path
 
 import torch
 
+from xengine_worker.kernels_ascend.cabi_status import (
+    bind_launch_restype,
+    detect_launch_status_abi,
+    get_registration_status,
+)
+
 
 class _AscendCOpsBridgeInit:
     """Thin ctypes wrapper around `libxengine_ascend_ops.so` (pure C ABI, NPUGraph-safe)."""
 
     def __init__(self, so_path: Path) -> None:
         lib = ctypes.CDLL(str(so_path))
+        abi_version = detect_launch_status_abi(lib)
+        self._launch_status_abi: int = abi_version
         lib.xengine_launch_sparse_mla_fwd.argtypes = [
             ctypes.c_void_p,
             ctypes.c_void_p,
@@ -38,7 +46,7 @@ class _AscendCOpsBridgeInit:
             ctypes.c_float,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_sparse_mla_fwd.restype = None
+        bind_launch_restype(lib.xengine_launch_sparse_mla_fwd, "xengine_launch_sparse_mla_fwd", abi_version=abi_version)
 
         lib.xengine_launch_sparse_mla_splitk.argtypes = [
             ctypes.c_void_p,
@@ -56,7 +64,7 @@ class _AscendCOpsBridgeInit:
             ctypes.c_float,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_sparse_mla_splitk.restype = None
+        bind_launch_restype(lib.xengine_launch_sparse_mla_splitk, "xengine_launch_sparse_mla_splitk", abi_version=abi_version)
 
         lib.xengine_launch_mhc_post_add.argtypes = [
             ctypes.c_void_p,
@@ -68,7 +76,7 @@ class _AscendCOpsBridgeInit:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_mhc_post_add.restype = None
+        bind_launch_restype(lib.xengine_launch_mhc_post_add, "xengine_launch_mhc_post_add", abi_version=abi_version)
 
         lib.xengine_launch_mhc_pre_rmsnorm.argtypes = [
             ctypes.c_void_p,
@@ -81,7 +89,7 @@ class _AscendCOpsBridgeInit:
             ctypes.c_float,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_mhc_pre_rmsnorm.restype = None
+        bind_launch_restype(lib.xengine_launch_mhc_pre_rmsnorm, "xengine_launch_mhc_pre_rmsnorm", abi_version=abi_version)
 
         lib.xengine_launch_mhc_post_pre_rmsnorm.argtypes = [
             ctypes.c_void_p,
@@ -98,7 +106,7 @@ class _AscendCOpsBridgeInit:
             ctypes.c_float,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_mhc_post_pre_rmsnorm.restype = None
+        bind_launch_restype(lib.xengine_launch_mhc_post_pre_rmsnorm, "xengine_launch_mhc_post_pre_rmsnorm", abi_version=abi_version)
 
         lib.xengine_launch_rope_inplace.argtypes = [
             ctypes.c_void_p,
@@ -110,7 +118,7 @@ class _AscendCOpsBridgeInit:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_rope_inplace.restype = None
+        bind_launch_restype(lib.xengine_launch_rope_inplace, "xengine_launch_rope_inplace", abi_version=abi_version)
 
         lib.xengine_launch_mla_sink_inv_rope.argtypes = [
             ctypes.c_void_p,
@@ -125,7 +133,7 @@ class _AscendCOpsBridgeInit:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_mla_sink_inv_rope.restype = None
+        bind_launch_restype(lib.xengine_launch_mla_sink_inv_rope, "xengine_launch_mla_sink_inv_rope", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_mla_sink_inv_rope_quant"):
             lib.xengine_launch_mla_sink_inv_rope_quant.argtypes = [
@@ -144,7 +152,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_mla_sink_inv_rope_quant.restype = None
+            bind_launch_restype(lib.xengine_launch_mla_sink_inv_rope_quant, "xengine_launch_mla_sink_inv_rope_quant", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_inv_rope_quant"):
             lib.xengine_launch_inv_rope_quant.argtypes = [
@@ -159,7 +167,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_inv_rope_quant.restype = None
+            bind_launch_restype(lib.xengine_launch_inv_rope_quant, "xengine_launch_inv_rope_quant", abi_version=abi_version)
 
         lib.xengine_launch_mhc_sinkhorn.argtypes = [
             ctypes.c_void_p,
@@ -173,7 +181,7 @@ class _AscendCOpsBridgeInit:
             ctypes.c_float,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_mhc_sinkhorn.restype = None
+        bind_launch_restype(lib.xengine_launch_mhc_sinkhorn, "xengine_launch_mhc_sinkhorn", abi_version=abi_version)
 
         lib.xengine_launch_mhc_sinkhorn_bf16_rstd.argtypes = [
             ctypes.c_void_p,
@@ -188,7 +196,7 @@ class _AscendCOpsBridgeInit:
             ctypes.c_float,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_mhc_sinkhorn_bf16_rstd.restype = None
+        bind_launch_restype(lib.xengine_launch_mhc_sinkhorn_bf16_rstd, "xengine_launch_mhc_sinkhorn_bf16_rstd", abi_version=abi_version)
 
         lib.xengine_launch_mxfp4_gather_dequant.argtypes = [
             ctypes.c_void_p,
@@ -200,7 +208,7 @@ class _AscendCOpsBridgeInit:
             ctypes.c_int32,
             ctypes.c_void_p,
         ]
-        lib.xengine_launch_mxfp4_gather_dequant.restype = None
+        bind_launch_restype(lib.xengine_launch_mxfp4_gather_dequant, "xengine_launch_mxfp4_gather_dequant", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_qkv_norm_rope_scatter"):
             lib.xengine_launch_qkv_norm_rope_scatter.argtypes = [
@@ -219,7 +227,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qkv_norm_rope_scatter.restype = None
+            bind_launch_restype(lib.xengine_launch_qkv_norm_rope_scatter, "xengine_launch_qkv_norm_rope_scatter", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_qkv_norm_rope_scatter_v2"):
             lib.xengine_launch_qkv_norm_rope_scatter_v2.argtypes = [
@@ -240,7 +248,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_qkv_norm_rope_scatter_v2.restype = None
+            bind_launch_restype(lib.xengine_launch_qkv_norm_rope_scatter_v2, "xengine_launch_qkv_norm_rope_scatter_v2", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_kv_norm_rope_scatter"):
             lib.xengine_launch_kv_norm_rope_scatter.argtypes = [
@@ -256,7 +264,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_kv_norm_rope_scatter.restype = None
+            bind_launch_restype(lib.xengine_launch_kv_norm_rope_scatter, "xengine_launch_kv_norm_rope_scatter", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_comp_cr2_pool_norm_rope_scatter"):
             lib.xengine_launch_comp_cr2_pool_norm_rope_scatter.argtypes = [
@@ -278,7 +286,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_comp_cr2_pool_norm_rope_scatter.restype = None
+            bind_launch_restype(lib.xengine_launch_comp_cr2_pool_norm_rope_scatter, "xengine_launch_comp_cr2_pool_norm_rope_scatter", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_mhc_gemv_bf16_f32"):
             lib.xengine_launch_mhc_gemv_bf16_f32.argtypes = [
@@ -291,7 +299,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_mhc_gemv_bf16_f32.restype = None
+            bind_launch_restype(lib.xengine_launch_mhc_gemv_bf16_f32, "xengine_launch_mhc_gemv_bf16_f32", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_router_topk_bf16"):
             lib.xengine_launch_router_topk_bf16.argtypes = [
@@ -305,7 +313,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_router_topk_bf16.restype = None
+            bind_launch_restype(lib.xengine_launch_router_topk_bf16, "xengine_launch_router_topk_bf16", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_cube_w8a8_gmm"):
             lib.xengine_launch_cube_w8a8_gmm.argtypes = [
@@ -318,7 +326,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_cube_w8a8_gmm.restype = None
+            bind_launch_restype(lib.xengine_launch_cube_w8a8_gmm, "xengine_launch_cube_w8a8_gmm", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_cube_moe_quant_pack_meta"):
             lib.xengine_launch_cube_moe_quant_pack_meta.argtypes = [
@@ -331,7 +339,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_cube_moe_quant_pack_meta.restype = None
+            bind_launch_restype(lib.xengine_launch_cube_moe_quant_pack_meta, "xengine_launch_cube_moe_quant_pack_meta", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_cube_moe_route_plan"):
             lib.xengine_launch_cube_moe_route_plan.argtypes = [
@@ -351,7 +359,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_cube_moe_route_plan.restype = None
+            bind_launch_restype(lib.xengine_launch_cube_moe_route_plan, "xengine_launch_cube_moe_route_plan", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_cube_moe_gather_a_zz"):
             lib.xengine_launch_cube_moe_gather_a_zz.argtypes = [
@@ -363,7 +371,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_cube_moe_gather_a_zz.restype = None
+            bind_launch_restype(lib.xengine_launch_cube_moe_gather_a_zz, "xengine_launch_cube_moe_gather_a_zz", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_cube_moe_swiglu_quant_a2_zz"):
             lib.xengine_launch_cube_moe_swiglu_quant_a2_zz.argtypes = [
@@ -379,7 +387,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_cube_moe_swiglu_quant_a2_zz.restype = None
+            bind_launch_restype(lib.xengine_launch_cube_moe_swiglu_quant_a2_zz, "xengine_launch_cube_moe_swiglu_quant_a2_zz", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_cube_moe_dequant_reduce"):
             lib.xengine_launch_cube_moe_dequant_reduce.argtypes = [
@@ -395,7 +403,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_cube_moe_dequant_reduce.restype = None
+            bind_launch_restype(lib.xengine_launch_cube_moe_dequant_reduce, "xengine_launch_cube_moe_dequant_reduce", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_hccs_p2p_allgather"):
             lib.xengine_launch_hccs_p2p_allgather.argtypes = [
@@ -408,7 +416,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_hccs_p2p_allgather.restype = None
+            bind_launch_restype(lib.xengine_launch_hccs_p2p_allgather, "xengine_launch_hccs_p2p_allgather", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_hccs_p2p_reducescatter_bf16"):
             lib.xengine_launch_hccs_p2p_reducescatter_bf16.argtypes = [
@@ -421,7 +429,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_hccs_p2p_reducescatter_bf16.restype = None
+            bind_launch_restype(lib.xengine_launch_hccs_p2p_reducescatter_bf16, "xengine_launch_hccs_p2p_reducescatter_bf16", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_hccs_p2p_allreduce_bf16"):
             lib.xengine_launch_hccs_p2p_allreduce_bf16.argtypes = [
@@ -434,7 +442,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_hccs_p2p_allreduce_bf16.restype = None
+            bind_launch_restype(lib.xengine_launch_hccs_p2p_allreduce_bf16, "xengine_launch_hccs_p2p_allreduce_bf16", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_hccs_p2p_allgather_mc"):
             lib.xengine_launch_hccs_p2p_allgather_mc.argtypes = [
@@ -447,7 +455,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_hccs_p2p_allgather_mc.restype = None
+            bind_launch_restype(lib.xengine_launch_hccs_p2p_allgather_mc, "xengine_launch_hccs_p2p_allgather_mc", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_hccs_p2p_reducescatter_bf16_mc"):
             lib.xengine_launch_hccs_p2p_reducescatter_bf16_mc.argtypes = [
@@ -460,7 +468,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_hccs_p2p_reducescatter_bf16_mc.restype = None
+            bind_launch_restype(lib.xengine_launch_hccs_p2p_reducescatter_bf16_mc, "xengine_launch_hccs_p2p_reducescatter_bf16_mc", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_hccs_p2p_allgather_qx_sx"):
             lib.xengine_launch_hccs_p2p_allgather_qx_sx.argtypes = [
@@ -477,13 +485,13 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_hccs_p2p_allgather_qx_sx.restype = None
+            bind_launch_restype(lib.xengine_launch_hccs_p2p_allgather_qx_sx, "xengine_launch_hccs_p2p_allgather_qx_sx", abi_version=abi_version)
 
         if hasattr(lib, "xengine_launch_mix_w8a8_moe"):
             lib.xengine_launch_mix_w8a8_moe.argtypes = (
                 [ctypes.c_void_p] * 25 + [ctypes.c_int32] * 9 + [ctypes.c_float, ctypes.c_void_p]
             )
-            lib.xengine_launch_mix_w8a8_moe.restype = None
+            bind_launch_restype(lib.xengine_launch_mix_w8a8_moe, "xengine_launch_mix_w8a8_moe", abi_version=abi_version)
         self._mix_w4a8 = getattr(lib, "xengine_launch_mix_w4a8_moe_v2", None)
         self.has_w4a8_bias = self._mix_w4a8 is not None
         if not self.has_w4a8_bias:
@@ -494,7 +502,13 @@ class _AscendCOpsBridgeInit:
                 + [ctypes.c_int32] * (10 if self.has_w4a8_bias else 9)
                 + [ctypes.c_float, ctypes.c_void_p]
             )
-            self._mix_w4a8.restype = None
+            bind_launch_restype(
+                self._mix_w4a8,
+                "xengine_launch_mix_w4a8_moe_v2"
+                if self.has_w4a8_bias
+                else "xengine_launch_mix_w4a8_moe",
+                abi_version=abi_version,
+            )
         _max_e_fn = getattr(lib, "xengine_mix_w4a8_moe_max_e_loc", None)
         if _max_e_fn is not None:
             _max_e_fn.argtypes = []
@@ -515,7 +529,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int64,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_swa_mla_kv_gather.restype = None
+            bind_launch_restype(lib.xengine_launch_swa_mla_kv_gather, "xengine_launch_swa_mla_kv_gather", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_bf16_top2_pack"):
             lib.xengine_launch_bf16_top2_pack.argtypes = [
                 ctypes.c_void_p,
@@ -525,7 +539,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_bf16_top2_pack.restype = None
+            bind_launch_restype(lib.xengine_launch_bf16_top2_pack, "xengine_launch_bf16_top2_pack", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_mhc_post_pre_rmsnorm_v2"):
             lib.xengine_launch_mhc_post_pre_rmsnorm_v2.argtypes = [
                 ctypes.c_void_p,
@@ -546,7 +560,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_mhc_post_pre_rmsnorm_v2.restype = None
+            bind_launch_restype(lib.xengine_launch_mhc_post_pre_rmsnorm_v2, "xengine_launch_mhc_post_pre_rmsnorm_v2", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_mhc_gemv_sinkhorn"):
             lib.xengine_launch_mhc_gemv_sinkhorn.argtypes = [
                 ctypes.c_void_p,
@@ -564,7 +578,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_mhc_gemv_sinkhorn.restype = None
+            bind_launch_restype(lib.xengine_launch_mhc_gemv_sinkhorn, "xengine_launch_mhc_gemv_sinkhorn", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_swiglu_quant_router_topk"):
             lib.xengine_launch_swiglu_quant_router_topk.argtypes = [
                 ctypes.c_void_p,
@@ -586,7 +600,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_swiglu_quant_router_topk.restype = None
+            bind_launch_restype(lib.xengine_launch_swiglu_quant_router_topk, "xengine_launch_swiglu_quant_router_topk", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_bf16_add_top1_pack"):
             lib.xengine_launch_bf16_add_top1_pack.argtypes = [
                 ctypes.c_void_p,
@@ -599,7 +613,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_bf16_add_top1_pack.restype = None
+            bind_launch_restype(lib.xengine_launch_bf16_add_top1_pack, "xengine_launch_bf16_add_top1_pack", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_attn_sink_softmax_bf16"):
             lib.xengine_launch_attn_sink_softmax_bf16.argtypes = [
                 ctypes.c_void_p,
@@ -612,7 +626,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_attn_sink_softmax_bf16.restype = None
+            bind_launch_restype(lib.xengine_launch_attn_sink_softmax_bf16, "xengine_launch_attn_sink_softmax_bf16", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_mix_seq_shared_mla"):
             lib.xengine_launch_mix_seq_shared_mla.argtypes = [
                 ctypes.c_void_p,  # q
@@ -634,7 +648,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,  # sm_scale
                 ctypes.c_void_p,  # stream
             ]
-            lib.xengine_launch_mix_seq_shared_mla.restype = None
+            bind_launch_restype(lib.xengine_launch_mix_seq_shared_mla, "xengine_launch_mix_seq_shared_mla", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_mix_seq_shared_mla_v2"):
             lib.xengine_launch_mix_seq_shared_mla_v2.argtypes = [
                 ctypes.c_void_p,  # q
@@ -657,7 +671,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,  # apply_q_rope
                 ctypes.c_void_p,  # stream
             ]
-            lib.xengine_launch_mix_seq_shared_mla_v2.restype = None
+            bind_launch_restype(lib.xengine_launch_mix_seq_shared_mla_v2, "xengine_launch_mix_seq_shared_mla_v2", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_mix_sparse_prefill_mla"):
             lib.xengine_launch_mix_sparse_prefill_mla.argtypes = [
                 ctypes.c_void_p,  # q
@@ -674,7 +688,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,  # sm_scale
                 ctypes.c_void_p,  # stream
             ]
-            lib.xengine_launch_mix_sparse_prefill_mla.restype = None
+            bind_launch_restype(lib.xengine_launch_mix_sparse_prefill_mla, "xengine_launch_mix_sparse_prefill_mla", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_mix_sparse_prefill_mla_v2"):
             lib.xengine_launch_mix_sparse_prefill_mla_v2.argtypes = [
                 ctypes.c_void_p,  # q
@@ -696,7 +710,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,  # apply_q_rope
                 ctypes.c_void_p,  # stream
             ]
-            lib.xengine_launch_mix_sparse_prefill_mla_v2.restype = None
+            bind_launch_restype(lib.xengine_launch_mix_sparse_prefill_mla_v2, "xengine_launch_mix_sparse_prefill_mla_v2", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_indexer_relu_wsum_bf16"):
             lib.xengine_launch_indexer_relu_wsum_bf16.argtypes = [
                 ctypes.c_void_p,  # raw_sc
@@ -708,7 +722,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,  # weight_scale
                 ctypes.c_void_p,  # stream
             ]
-            lib.xengine_launch_indexer_relu_wsum_bf16.restype = None
+            bind_launch_restype(lib.xengine_launch_indexer_relu_wsum_bf16, "xengine_launch_indexer_relu_wsum_bf16", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_indexer_topk_slots_f32"):
             lib.xengine_launch_indexer_topk_slots_f32.argtypes = [
                 ctypes.c_void_p,  # scores
@@ -728,7 +742,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,  # K
                 ctypes.c_void_p,  # stream
             ]
-            lib.xengine_launch_indexer_topk_slots_f32.restype = None
+            bind_launch_restype(lib.xengine_launch_indexer_topk_slots_f32, "xengine_launch_indexer_topk_slots_f32", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_tp_top1_reduce"):
             lib.xengine_launch_tp_top1_reduce.argtypes = [
                 ctypes.c_void_p,
@@ -738,7 +752,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_tp_top1_reduce.restype = None
+            bind_launch_restype(lib.xengine_launch_tp_top1_reduce, "xengine_launch_tp_top1_reduce", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_tp_top2_reduce"):
             lib.xengine_launch_tp_top2_reduce.argtypes = [
                 ctypes.c_void_p,
@@ -750,7 +764,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_tp_top2_reduce.restype = None
+            bind_launch_restype(lib.xengine_launch_tp_top2_reduce, "xengine_launch_tp_top2_reduce", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_engram_lookup_dequant"):
             lib.xengine_launch_engram_lookup_dequant.argtypes = [
                 ctypes.c_void_p,
@@ -775,7 +789,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int64,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_engram_lookup_dequant.restype = None
+            bind_launch_restype(lib.xengine_launch_engram_lookup_dequant, "xengine_launch_engram_lookup_dequant", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_engram_gated_residual"):
             lib.xengine_launch_engram_gated_residual.argtypes = [
                 ctypes.c_void_p,
@@ -787,7 +801,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_engram_gated_residual.restype = None
+            bind_launch_restype(lib.xengine_launch_engram_gated_residual, "xengine_launch_engram_gated_residual", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_rmsnorm_bf16"):
             lib.xengine_launch_rmsnorm_bf16.argtypes = [
                 ctypes.c_void_p,
@@ -798,7 +812,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_rmsnorm_bf16.restype = None
+            bind_launch_restype(lib.xengine_launch_rmsnorm_bf16, "xengine_launch_rmsnorm_bf16", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_swiglu_limited_bf16"):
             lib.xengine_launch_swiglu_limited_bf16.argtypes = [
                 ctypes.c_void_p,
@@ -808,7 +822,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_float,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_swiglu_limited_bf16.restype = None
+            bind_launch_restype(lib.xengine_launch_swiglu_limited_bf16, "xengine_launch_swiglu_limited_bf16", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_dynamic_quant_i8"):
             lib.xengine_launch_dynamic_quant_i8.argtypes = [
                 ctypes.c_void_p,
@@ -818,7 +832,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_dynamic_quant_i8.restype = None
+            bind_launch_restype(lib.xengine_launch_dynamic_quant_i8, "xengine_launch_dynamic_quant_i8", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_cube_bf16_gemm"):
             lib.xengine_launch_cube_bf16_gemm.argtypes = [
                 ctypes.c_void_p,
@@ -832,7 +846,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_cube_bf16_gemm.restype = None
+            bind_launch_restype(lib.xengine_launch_cube_bf16_gemm, "xengine_launch_cube_bf16_gemm", abi_version=abi_version)
         if hasattr(lib, "xengine_launch_mix_w8a8_gemm"):
             lib.xengine_launch_mix_w8a8_gemm.argtypes = [
                 ctypes.c_void_p,
@@ -848,7 +862,7 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_int32,
                 ctypes.c_void_p,
             ]
-            lib.xengine_launch_mix_w8a8_gemm.restype = None
+            bind_launch_restype(lib.xengine_launch_mix_w8a8_gemm, "xengine_launch_mix_w8a8_gemm", abi_version=abi_version)
         self._aiv_cores: int = 40
         if hasattr(lib, "xengine_set_max_aiv_cores"):
             lib.xengine_set_max_aiv_cores.argtypes = [ctypes.c_int32]
@@ -974,3 +988,9 @@ class _AscendCOpsBridgeInit:
 
     def has_thin_runtime(self) -> bool:
         return hasattr(self._lib, "xengine_rt_probe_caps")
+
+    def launch_status_abi(self) -> int:
+        return self._launch_status_abi
+
+    def registration_status(self) -> int | None:
+        return get_registration_status(self._lib)
