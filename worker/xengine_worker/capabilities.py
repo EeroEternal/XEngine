@@ -18,7 +18,22 @@ import argparse
 from dataclasses import asdict, dataclass
 import json
 from pathlib import Path
+import math
 from typing import TYPE_CHECKING, Any
+
+from xengine_worker.weight_footprint import (
+    _PREQUANTIZED_PRECISIONS,
+    WeightFootprint as WeightFootprint,
+    _detect_modelslim_precision,
+    _format_weight_footprint_line,
+    _non_negative_int,
+    _normalize_precision,
+    _positive_int,
+    _weight_footprint_capacity_warnings,
+    _weight_footprint_warnings,
+    estimate_weight_bytes as estimate_weight_bytes,
+    estimate_weight_footprint as estimate_weight_footprint,
+)
 
 if TYPE_CHECKING:
     from xengine_worker.env_config import WorkerRuntimeConfig
@@ -370,26 +385,30 @@ def inspect_model_config(model_dir: Path) -> dict[str, Any]:
     text_cfg = raw.get("text_config") if isinstance(raw.get("text_config"), dict) else {}
     model_type = str(raw.get("model_type") or text_cfg.get("model_type") or "").strip()
     quant_cfg = raw.get("quantization_config") or text_cfg.get("quantization_config")
+    declared_precision = ""
     if isinstance(quant_cfg, dict):
-        precision = str(
-            quant_cfg.get("quant_method") or quant_cfg.get("format") or "quantized"
-        ).lower()
+        declared_precision = _normalize_precision(
+            quant_cfg.get("quant_method")
+            or quant_cfg.get("format")
+            or quant_cfg.get("quant_algo")
+            or ""
+        )
+    if declared_precision in _PREQUANTIZED_PRECISIONS or declared_precision in ("bf16", "fp16"):
+        precision = declared_precision
     else:
-        precision = str(
-            raw.get("torch_dtype")
-            or raw.get("dtype")
-            or text_cfg.get("torch_dtype")
-            or text_cfg.get("dtype")
-            or "bf16"
-        ).lower()
-    if precision in ("bfloat16", "bf16"):
-        precision = "bf16"
-    elif precision in ("float16", "fp16"):
-        precision = "fp16"
-    elif "mxfp4" in precision:
-        precision = "mxfp4"
-    elif "fp8" in precision:
-        precision = "fp8"
+        # Generic framework markers such as `quant_method="ascend"` do not describe
+        # the stored scheme; ModelSlim metadata (when present) is authoritative.
+        modelslim_precision = _detect_modelslim_precision(model_dir)
+        if modelslim_precision is not None:
+            precision = modelslim_precision
+        else:
+            precision = _normalize_precision(
+                raw.get("torch_dtype")
+                or raw.get("dtype")
+                or text_cfg.get("torch_dtype")
+                or text_cfg.get("dtype")
+                or "bf16"
+            )
     return {
         "model_type": model_type,
         "architectures": raw.get("architectures") or [],
@@ -421,6 +440,7 @@ class StartupDiagnostics:
     page_block_tokens: int | None
     errors: tuple[str, ...]
     warnings: tuple[str, ...]
+    weight_footprint: WeightFootprint | None = None
 
     @property
     def ok(self) -> bool:
@@ -429,6 +449,9 @@ class StartupDiagnostics:
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["ok"] = self.ok
+        payload["weight_footprint"] = (
+            self.weight_footprint.to_dict() if self.weight_footprint is not None else None
+        )
         return payload
 
     def format_report(self) -> str:
@@ -456,11 +479,38 @@ class StartupDiagnostics:
                 f"({total_kv_toks} tokens), max_pages_per_seq={self.max_pages_per_seq} "
                 f"(max_ctx={max_ctx} tokens, block={self.page_block_tokens})"
             )
+        if self.weight_footprint is not None:
+            lines.append(
+                "[xengine-preflight] weight_footprint: "
+                + _format_weight_footprint_line(self.weight_footprint.to_dict())
+            )
         for warn in self.warnings:
             lines.append(f"[xengine-preflight] WARNING: {warn}")
         for err in self.errors:
             lines.append(f"[xengine-preflight] ERROR: {err}")
         return "\n".join(lines)
+
+    def format_rank_capacity_warnings(self, rank: int) -> str:
+        """Format rank-local HBM capacity warnings for non-zero ranks without repeating full preflight."""
+        if self.weight_footprint is None:
+            return ""
+        cap_warnings = _weight_footprint_capacity_warnings(self.weight_footprint)
+        if not cap_warnings:
+            return ""
+        return "\n".join(
+            f"[xengine-preflight] [rank {rank}] WARNING: {warn}" for warn in cap_warnings
+        )
+
+
+def _gib_to_bytes(value: float | None) -> int | None:
+    if value is None or isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if not math.isfinite(value) or value <= 0:
+        return None
+    scaled = float(value) * float(1 << 30)
+    if not math.isfinite(scaled):
+        return None
+    return int(round(scaled))
 
 
 def run_startup_diagnostics(
@@ -477,10 +527,19 @@ def run_startup_diagnostics(
     num_kv_pages: int | None = None,
     max_pages_per_seq: int | None = None,
     page_block_tokens: int | None = None,
+    device_total_bytes: int | None = None,
+    device_free_bytes: int | None = None,
+    device_hbm_gib: float | None = None,
 ) -> StartupDiagnostics:
-    """Validate `(backend, model_type, precision, topology, spec)` before weight load."""
+    """Validate `(backend, model_type, precision, topology, spec)` before weight load.
+
+    `device_total_bytes` and `device_free_bytes` come from the live device
+    (`mem_get_info`), while `device_hbm_gib` lets the offline CLI supply a total HBM size.
+    Weight-footprint findings are always advisory warnings; they never fail preflight.
+    """
     errors: list[str] = []
     warnings: list[str] = []
+    weight_footprint: WeightFootprint | None = None
 
     resolved_model_type = (model_type or "").strip()
     resolved_precision = (precision or "unknown").strip().lower()
@@ -566,6 +625,36 @@ def run_startup_diagnostics(
                 f"precision={resolved_precision!r} is outside verified set {cap.supported_precisions} "
                 f"for ({cap.backend}, {resolved_model_type})"
             )
+        if model_dir is not None:
+            total_bytes = _positive_int(device_total_bytes)
+            free_bytes = _non_negative_int(device_free_bytes)
+            if total_bytes is None and device_hbm_gib is not None and free_bytes is None:
+                converted = _gib_to_bytes(device_hbm_gib)
+                if converted is not None:
+                    total_bytes = converted
+                else:
+                    warnings.append(
+                        f"ignoring invalid device_hbm_gib={device_hbm_gib!r}; "
+                        "expected a finite positive number"
+                    )
+            try:
+                weight_footprint = estimate_weight_footprint(
+                    model_dir,
+                    backend=resolved_backend,
+                    model_type=resolved_model_type,
+                    precision=resolved_precision,
+                    runtime_config=runtime_config,
+                    world_size=world_size,
+                    pp_size=pp_size,
+                    spec_method=norm_spec,
+                    device_total_bytes=total_bytes,
+                    device_free_bytes=free_bytes,
+                )
+            except Exception as exc:  # pragma: no cover - defensive guard
+                weight_footprint = None
+                warnings.append(f"weight footprint estimate skipped: {exc}")
+            if weight_footprint is not None:
+                warnings.extend(_weight_footprint_warnings(weight_footprint))
         if device_capability is not None:
             if cap.backend == "sm120" and device_capability[0] < 12:
                 warnings.append(
@@ -591,6 +680,7 @@ def run_startup_diagnostics(
         page_block_tokens=page_block_tokens,
         errors=tuple(errors),
         warnings=tuple(warnings),
+        weight_footprint=weight_footprint,
     )
 
 
@@ -610,6 +700,15 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--pp-size", type=int, default=1)
     parser.add_argument("--spec-method", type=str, default="none")
     parser.add_argument("--page-block-tokens", type=int, default=None)
+    parser.add_argument(
+        "--device-hbm-gib",
+        type=float,
+        default=None,
+        help=(
+            "Offline mode: total HBM per device in GiB used for the advisory weight "
+            "footprint estimate (default: no capacity check)"
+        ),
+    )
     parser.add_argument("--json", action="store_true", help="Emit JSON report")
     parser.add_argument(
         "--render-markdown",
@@ -630,6 +729,7 @@ def _main(argv: list[str] | None = None) -> int:
         pp_size=args.pp_size,
         spec_method=args.spec_method,
         page_block_tokens=args.page_block_tokens,
+        device_hbm_gib=args.device_hbm_gib,
     )
     if args.json:
         print(json.dumps(diag.to_dict(), indent=2))

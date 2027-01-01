@@ -58,6 +58,54 @@ python -m xengine_worker.capabilities \
 Pass `--json` for machine-readable output. The command exits `0` when all checks pass and `1`
 when an unsupported combination or missing required runtime dependency is detected.
 
+### Weight Footprint
+
+Preflight estimates the per-device weight footprint before any tensor data is read and reports
+it on the `[xengine-preflight] weight_footprint:` line (also available as
+`weight_footprint` in `--json` output). The estimate is advisory: every finding is written to
+`warnings`, and it never blocks startup.
+
+Capacity comes from the live device: `runtime_loop.py` passes the `total` and `free` bytes
+returned by `torch.npu.mem_get_info` / `torch.cuda.mem_get_info` into
+`run_startup_diagnostics`. When free HBM is known, thresholds are evaluated against free HBM;
+otherwise against total HBM. For offline checks, pass an explicit capacity with
+`--device-hbm-gib <GiB>`; without live memory and without that flag no capacity verdict is
+emitted.
+
+The per-tensor estimate reads only safetensors shard headers (the JSON header; no tensor data
+I/O) and bills tensors in seven roles:
+
+- `replicated`: embeddings, norms, gates and biases that every device holds in full;
+- `tp_sharded`: dense linear weights divided by the tensor-parallel width;
+- `experts`: routed-expert weights divided by the expert-parallel/TP width;
+- `engram`, `ple`: Engram tables and positional look-up embeddings, divided by the shard width;
+- `vision`, `spec_draft`: multimodal and speculative-draft weights, excluded when
+  `disable_vision` is set or the configured `spec_method` does not load them.
+
+The estimate also applies the runtime offload settings that move weights off device HBM
+(`XENGINE_ASCEND_ENGRAM_CPU_OFFLOAD`, Engram `max_hbm_engram_rows`, Qwen4 PLE and per-layer
+expert offload, DeepSeek-V4.1 host-expert layers and host embedding, Hy4 Engram host offload)
+and records each excluded role in `excluded_gib`.
+
+If the shard headers or weight map are unavailable, the estimate falls back to
+`metadata.total_size / world_size` from `model.safetensors.index.json` or
+`quant_model_weights.safetensors.index.json`, marks the result `(coarse)`, and warns that the
+per-role breakdown and offload accounting were skipped. When neither headers nor an index exist,
+no footprint is estimated.
+
+Two thresholds are expressed as percentages of available HBM:
+
+- above **90%** of available HBM the checkpoint is expected to leave no room for KV cache and
+  activations and preflight warns;
+- above **81%** of available HBM (90% of the 90% capacity budget) but within the budget,
+  preflight still warns as a headroom advisory.
+
+All findings are warnings, including for pre-quantized checkpoints (`int8`, `int4`, `w8a8`,
+`w4a8`, `fp8`, `mxfp4`, `nvfp4`, `modelopt`, and ModelSlim checkpoints detected through
+`quant_model_description.json` or `quant_model_weights.safetensors.index.json`), because the
+estimate covers weights only and does not model activations or KV cache. When free HBM is below
+total HBM the warning notes that another process may be holding HBM on the device.
+
 ---
 
 ## 3. vLLM Compatibility & Dependency Boundary
