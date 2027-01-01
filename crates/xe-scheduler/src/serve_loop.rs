@@ -263,10 +263,12 @@ fn run_loop(
                         || sleep_pending
                         || cur_state != EngineState::Ready
                     {
-                        let unavailable = if sleeping || sleep_pending {
-                            EngineState::Sleeping
-                        } else if cur_state == EngineState::Ready {
+                        let unavailable = if cur_state == EngineState::Faulted {
+                            EngineState::Faulted
+                        } else if draining || shutting_down || cur_state == EngineState::Draining {
                             EngineState::Draining
+                        } else if sleeping || sleep_pending {
+                            EngineState::Sleeping
                         } else {
                             cur_state
                         };
@@ -328,6 +330,7 @@ fn run_loop(
                 }
                 Ok(LoopCommand::Drain) => {
                     draining = true;
+                    transition_to_draining(&state);
                     metrics.transition_activity(EngineActivityState::Draining);
                 }
                 Ok(LoopCommand::HotReload {
@@ -412,6 +415,7 @@ fn run_loop(
                 Ok(LoopCommand::Shutdown) => {
                     draining = true;
                     shutting_down = true;
+                    transition_to_draining(&state);
                     metrics.transition_activity(EngineActivityState::Draining);
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -420,6 +424,14 @@ fn run_loop(
                     shutting_down = true;
                     break;
                 }
+            }
+        }
+
+        if draining && !shutting_down {
+            while let Some(item) = pending_power_ops.pop_front() {
+                let _ = item
+                    .reply
+                    .send(Err("engine is draining or shutting down".to_owned()));
             }
         }
 
@@ -611,8 +623,24 @@ fn run_loop(
         {
             online.pre_staged = None;
             while let Some(item) = pending_power_ops.pop_front() {
+                let cur_state = EngineState::from_u8(state.load(Ordering::Acquire));
+                if draining
+                    || shutting_down
+                    || matches!(cur_state, EngineState::Draining | EngineState::Faulted)
+                {
+                    let _ = item
+                        .reply
+                        .send(Err("engine is draining or shutting down".to_owned()));
+                    continue;
+                }
                 match item.kind {
                     PowerOpKind::Sleep(level) => {
+                        if level != 1 {
+                            let _ = item.reply.send(Err(format!(
+                                "unsupported sleep level {level}: only level 1 is supported"
+                            )));
+                            continue;
+                        }
                         if sleeping {
                             let _ = item.reply.send(Ok(()));
                             continue;
@@ -620,20 +648,29 @@ fn run_loop(
                         match engine.execute_sleep(level) {
                             Ok(()) => {
                                 sleeping = true;
-                                state.store(EngineState::Sleeping as u8, Ordering::Release);
+                                let _ = transition_ready_to_sleeping(&state);
                                 let _ = item.reply.send(Ok(()));
                             }
                             Err(err) => {
+                                // Any failure once a level-1 sleep control step is published
+                                // (including a live-worker wait_all timeout after signal_abort)
+                                // leaves per-rank VMM mappings indeterminate and must fault.
                                 let msg = err.to_string();
+                                engine.poisoned = true;
+                                state.store(EngineState::Faulted as u8, Ordering::Release);
                                 let _ = item.reply.send(Err(msg.clone()));
-                                if engine.coordinator.check_workers_healthy().is_err() {
-                                    fault = Some(msg);
-                                    break;
-                                }
+                                fault = Some(msg);
+                                break;
                             }
                         }
                     }
                     PowerOpKind::Wake(level) => {
+                        if level != 1 {
+                            let _ = item.reply.send(Err(format!(
+                                "unsupported wake level {level}: only level 1 is supported"
+                            )));
+                            continue;
+                        }
                         if !sleeping {
                             let _ = item.reply.send(Ok(()));
                             continue;
@@ -641,16 +678,18 @@ fn run_loop(
                         match engine.execute_wake(level) {
                             Ok(()) => {
                                 sleeping = false;
-                                state.store(EngineState::Ready as u8, Ordering::Release);
+                                let _ = transition_sleeping_to_ready(&state);
                                 let _ = item.reply.send(Ok(()));
                             }
                             Err(err) => {
+                                // Any failure once a level-1 wake control step is published
+                                // leaves per-rank VMM mappings indeterminate and must fault.
                                 let msg = err.to_string();
+                                engine.poisoned = true;
+                                state.store(EngineState::Faulted as u8, Ordering::Release);
                                 let _ = item.reply.send(Err(msg.clone()));
-                                if engine.coordinator.check_workers_healthy().is_err() {
-                                    fault = Some(msg);
-                                    break;
-                                }
+                                fault = Some(msg);
+                                break;
                             }
                         }
                     }

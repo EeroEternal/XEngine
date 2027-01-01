@@ -838,3 +838,514 @@ fn fault_matrix_rapid_slot_reuse_isolation_across_64_cycles() {
     assert!(online.queued_tally.is_empty());
     assert_eq!(online.queued_tally.summary(), QueuedWorkload::default());
 }
+
+fn dummy_submit_request() -> SubmitRequest {
+    SubmitRequest {
+        prompt_tokens: vec![1, 2],
+        cache_key_tokens: None,
+        multimodal: None,
+        max_new_tokens: 1,
+        sampling: SamplingParams::default(),
+        constraint: None,
+        kv_pull_hint_tokens: 0,
+        sink: Arc::new(|_| {}),
+    }
+}
+
+fn write_fresh_heartbeat(worker: &crate::coordinator::InMemoryTestWorker) {
+    if let Ok(st) = worker.arena.worker_state(0) {
+        let now_ns = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(1, |d| d.as_nanos() as u64);
+        st.heartbeat_ns.store(now_ns, Ordering::Release);
+    }
+}
+
+fn complete_control_step(worker: &mut crate::coordinator::InMemoryTestWorker, sid: u64) {
+    let slot_idx = (sid & 1) as usize;
+    let mut rslot = worker
+        .arena
+        .result_slot_mut(&worker.layout, slot_idx)
+        .expect("res slot");
+    let rhdr = rslot.header_mut().expect("rhdr");
+    rhdr.num_seq_results = 0;
+    rhdr.status_code = 0;
+    rhdr.completed_step_id.store(sid, Ordering::Release);
+    let st = worker.arena.worker_state(0).expect("st");
+    st.ready_step_id.store(sid, Ordering::Release);
+    st.status_code
+        .store(xe_wire::WORKER_STATUS_READY, Ordering::Release);
+    st.error_code.store(0, Ordering::Release);
+    worker.done_event.write(1).expect("done");
+}
+
+#[test]
+fn wake_and_sleep_blocked_during_concurrent_drain_preserve_draining_state() {
+    use xe_wire::StepOpcode;
+
+    // 1) Wake blocked in worker -> concurrent `drain()` -> release Wake:
+    //    state MUST stay `Draining` (never clobbered back to `Ready`) and reject new submits.
+    {
+        let cfg =
+            make_in_memory_engine_config("drain_during_wake", SpeculativeConfig::default(), 8, 0);
+        let (engine, mut worker) =
+            ServingEngine::new_for_in_memory_worker_test(cfg).expect("in-memory worker");
+        let (entered_wake_tx, entered_wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_wake_tx, release_wake_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let worker_thread = std::thread::spawn(move || {
+            let mut expected_step = 1u64;
+            loop {
+                if worker.arena.is_aborted().unwrap_or(true) {
+                    break;
+                }
+                write_fresh_heartbeat(&worker);
+                if worker.plan_event.wait(Duration::from_millis(20)).is_err() {
+                    continue;
+                }
+                let _ = worker.plan_event.read();
+                loop {
+                    let slot_idx = (expected_step & 1) as usize;
+                    let sid = {
+                        let s = worker
+                            .arena
+                            .plan_slot(&worker.layout, slot_idx)
+                            .expect("plan ro");
+                        s.published_step_id().expect("sid")
+                    };
+                    if sid < expected_step {
+                        break;
+                    }
+                    let opcode = {
+                        let s = worker
+                            .arena
+                            .plan_slot(&worker.layout, slot_idx)
+                            .expect("plan ro");
+                        s.header().expect("hdr").opcode
+                    };
+                    if opcode == StepOpcode::Wake as u32 {
+                        let _ = entered_wake_tx.send(());
+                        while release_wake_rx
+                            .recv_timeout(Duration::from_millis(20))
+                            .is_err()
+                        {
+                            write_fresh_heartbeat(&worker);
+                            if worker.arena.is_aborted().unwrap_or(true) {
+                                return;
+                            }
+                        }
+                    }
+                    complete_control_step(&mut worker, sid);
+                    expected_step += 1;
+                    if opcode == StepOpcode::Shutdown as u32 {
+                        return;
+                    }
+                }
+            }
+        });
+
+        let handle = spawn(
+            engine,
+            OnlineConfig {
+                eos_token_ids: Vec::new(),
+                max_waiting_requests: 8,
+            },
+        );
+        handle.sleep(1).expect("initial sleep ok");
+        assert_eq!(handle.state(), EngineState::Sleeping);
+
+        let h_wake = handle.clone();
+        let wake_thread = std::thread::spawn(move || h_wake.wake(1));
+        entered_wake_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker entered blocked Wake step");
+
+        handle.drain();
+        assert_eq!(handle.state(), EngineState::Draining);
+
+        release_wake_tx.send(()).expect("release wake");
+        wake_thread
+            .join()
+            .expect("join wake thread")
+            .expect("in-flight wake completes cleanly");
+
+        assert_eq!(
+            handle.state(),
+            EngineState::Draining,
+            "completing Wake after concurrent drain() must preserve Draining instead of clobbering to Ready"
+        );
+        assert_eq!(
+            handle.submit(dummy_submit_request()),
+            Err(SubmitError::Unavailable(EngineState::Draining))
+        );
+        assert!(
+            handle.sleep(1).is_err(),
+            "subsequent sleep must be rejected while Draining"
+        );
+
+        handle.shutdown();
+        assert!(handle.join(Duration::from_secs(5)), "join loop");
+        worker_thread.join().expect("join worker");
+    }
+
+    // 2) Sleep blocked in worker -> concurrent `drain()` -> release Sleep:
+    //    state MUST stay `Draining` (never clobbered to `Sleeping`) and reject new submits/wakes.
+    {
+        let cfg =
+            make_in_memory_engine_config("drain_during_sleep", SpeculativeConfig::default(), 8, 0);
+        let (engine, mut worker) =
+            ServingEngine::new_for_in_memory_worker_test(cfg).expect("in-memory worker");
+        let (entered_sleep_tx, entered_sleep_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (release_sleep_tx, release_sleep_rx) = std::sync::mpsc::sync_channel::<()>(1);
+
+        let worker_thread = std::thread::spawn(move || {
+            let mut expected_step = 1u64;
+            loop {
+                if worker.arena.is_aborted().unwrap_or(true) {
+                    break;
+                }
+                write_fresh_heartbeat(&worker);
+                if worker.plan_event.wait(Duration::from_millis(20)).is_err() {
+                    continue;
+                }
+                let _ = worker.plan_event.read();
+                loop {
+                    let slot_idx = (expected_step & 1) as usize;
+                    let sid = {
+                        let s = worker
+                            .arena
+                            .plan_slot(&worker.layout, slot_idx)
+                            .expect("plan ro");
+                        s.published_step_id().expect("sid")
+                    };
+                    if sid < expected_step {
+                        break;
+                    }
+                    let opcode = {
+                        let s = worker
+                            .arena
+                            .plan_slot(&worker.layout, slot_idx)
+                            .expect("plan ro");
+                        s.header().expect("hdr").opcode
+                    };
+                    if opcode == StepOpcode::Sleep as u32 {
+                        let _ = entered_sleep_tx.send(());
+                        while release_sleep_rx
+                            .recv_timeout(Duration::from_millis(20))
+                            .is_err()
+                        {
+                            write_fresh_heartbeat(&worker);
+                            if worker.arena.is_aborted().unwrap_or(true) {
+                                return;
+                            }
+                        }
+                    }
+                    complete_control_step(&mut worker, sid);
+                    expected_step += 1;
+                    if opcode == StepOpcode::Shutdown as u32 {
+                        return;
+                    }
+                }
+            }
+        });
+
+        let handle = spawn(
+            engine,
+            OnlineConfig {
+                eos_token_ids: Vec::new(),
+                max_waiting_requests: 8,
+            },
+        );
+        let h_sleep = handle.clone();
+        let sleep_thread = std::thread::spawn(move || h_sleep.sleep(1));
+        entered_sleep_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker entered blocked Sleep step");
+
+        handle.drain();
+        assert_eq!(handle.state(), EngineState::Draining);
+
+        release_sleep_tx.send(()).expect("release sleep");
+        sleep_thread
+            .join()
+            .expect("join sleep thread")
+            .expect("in-flight sleep completes cleanly");
+
+        assert_eq!(
+            handle.state(),
+            EngineState::Draining,
+            "completing Sleep after concurrent drain() must preserve Draining instead of clobbering to Sleeping"
+        );
+        assert_eq!(
+            handle.submit(dummy_submit_request()),
+            Err(SubmitError::Unavailable(EngineState::Draining))
+        );
+        assert!(
+            handle.wake(1).is_err(),
+            "subsequent wake must be rejected while Draining"
+        );
+
+        handle.shutdown();
+        assert!(handle.join(Duration::from_secs(5)), "join loop");
+        worker_thread.join().expect("join worker");
+    }
+}
+
+#[test]
+fn sleep_and_wake_timeout_with_live_healthy_worker_fault_and_stop_subsequent_ops() {
+    use std::sync::atomic::AtomicBool;
+    use xe_wire::StepOpcode;
+
+    // 1) Sleep timeout while worker stays alive, healthy (READY / error_code=0), and heartbeating:
+    //    `wait_all` signals abort, loop MUST transition directly to `Faulted` (never stay `Ready`),
+    //    abort follow-up power ops without publishing them, and exit the serve loop.
+    {
+        let mut cfg = make_in_memory_engine_config(
+            "sleep_timeout_live_worker",
+            SpeculativeConfig::default(),
+            8,
+            0,
+        );
+        cfg.step_timeout = Duration::from_millis(150);
+        cfg.heartbeat_timeout = Duration::from_secs(5);
+        let (engine, mut worker) =
+            ServingEngine::new_for_in_memory_worker_test(cfg).expect("in-memory worker");
+        let (entered_sleep_tx, entered_sleep_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let saw_sleep = Arc::new(AtomicBool::new(false));
+        let saw_wake = Arc::new(AtomicBool::new(false));
+        let saw_abort = Arc::new(AtomicBool::new(false));
+        let w_sleep = Arc::clone(&saw_sleep);
+        let w_wake = Arc::clone(&saw_wake);
+        let w_abort = Arc::clone(&saw_abort);
+
+        let worker_thread = std::thread::spawn(move || {
+            let mut expected_step = 1u64;
+            loop {
+                if worker.arena.is_aborted().unwrap_or(true) {
+                    w_abort.store(true, Ordering::Release);
+                    break;
+                }
+                write_fresh_heartbeat(&worker);
+                if worker.plan_event.wait(Duration::from_millis(20)).is_err() {
+                    continue;
+                }
+                let _ = worker.plan_event.read();
+                loop {
+                    let slot_idx = (expected_step & 1) as usize;
+                    let sid = {
+                        let s = worker
+                            .arena
+                            .plan_slot(&worker.layout, slot_idx)
+                            .expect("plan ro");
+                        s.published_step_id().expect("sid")
+                    };
+                    if sid < expected_step {
+                        break;
+                    }
+                    let opcode = {
+                        let s = worker
+                            .arena
+                            .plan_slot(&worker.layout, slot_idx)
+                            .expect("plan ro");
+                        s.header().expect("hdr").opcode
+                    };
+                    if opcode == StepOpcode::Wake as u32 {
+                        w_wake.store(true, Ordering::Release);
+                    }
+                    if opcode == StepOpcode::Sleep as u32 {
+                        w_sleep.store(true, Ordering::Release);
+                        let _ = entered_sleep_tx.send(());
+                        // Keep worker alive, READY, error_code=0, and heartbeating until abort.
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while Instant::now() < deadline {
+                            write_fresh_heartbeat(&worker);
+                            if worker.arena.is_aborted().unwrap_or(true) {
+                                w_abort.store(true, Ordering::Release);
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        return;
+                    }
+                    complete_control_step(&mut worker, sid);
+                    expected_step += 1;
+                    if opcode == StepOpcode::Shutdown as u32 {
+                        return;
+                    }
+                }
+            }
+        });
+
+        let handle = spawn(
+            engine,
+            OnlineConfig {
+                eos_token_ids: Vec::new(),
+                max_waiting_requests: 8,
+            },
+        );
+        // Level != 1 is rejected pre-publish and must NOT fault the engine.
+        assert!(handle.sleep(2).is_err());
+        assert!(handle.wake(2).is_err());
+        assert_eq!(handle.state(), EngineState::Ready);
+
+        let h_sleep = handle.clone();
+        let sleep_thread = std::thread::spawn(move || h_sleep.sleep(1));
+        entered_sleep_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("worker entered Sleep step");
+
+        // Enqueue a follow-up wake while Sleep is in-flight; it must fail once Sleep faults.
+        let h_wake = handle.clone();
+        let wake_thread = std::thread::spawn(move || h_wake.wake(1));
+
+        let err = sleep_thread
+            .join()
+            .expect("join sleep thread")
+            .expect_err("live-worker sleep timeout must fail");
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert_eq!(
+            handle.state(),
+            EngineState::Faulted,
+            "post-publish sleep timeout with live worker must immediately fault"
+        );
+        let wake_err = wake_thread
+            .join()
+            .expect("join wake thread")
+            .expect_err("follow-up wake during timed-out sleep must fail without executing");
+        assert!(
+            wake_err.contains("faulted")
+                || wake_err.contains("exited")
+                || wake_err.contains("Faulted"),
+            "unexpected follow-up wake error: {wake_err}"
+        );
+        assert_eq!(
+            handle.submit(dummy_submit_request()),
+            Err(SubmitError::Unavailable(EngineState::Faulted))
+        );
+        assert!(handle.wake(1).is_err());
+        assert!(handle.sleep(1).is_err());
+        assert!(
+            handle.join(Duration::from_secs(3)),
+            "serve loop must terminate after sleep fault without waiting for shutdown"
+        );
+        worker_thread.join().expect("join worker");
+        assert!(saw_sleep.load(Ordering::Acquire));
+        assert!(saw_abort.load(Ordering::Acquire));
+        assert!(
+            !saw_wake.load(Ordering::Acquire),
+            "follow-up Wake must never be published after Sleep times out"
+        );
+    }
+
+    // 2) Wake timeout while worker stays alive, healthy (READY / error_code=0), and heartbeating:
+    //    `wait_all` signals abort, loop MUST transition directly to `Faulted` (never stay `Sleeping`
+    //    or `Ready`), reject subsequent ops, and terminate the loop.
+    {
+        let mut cfg = make_in_memory_engine_config(
+            "wake_timeout_live_worker",
+            SpeculativeConfig::default(),
+            8,
+            0,
+        );
+        cfg.step_timeout = Duration::from_millis(120);
+        cfg.heartbeat_timeout = Duration::from_secs(5);
+        let (engine, mut worker) =
+            ServingEngine::new_for_in_memory_worker_test(cfg).expect("in-memory worker");
+        let saw_wake = Arc::new(AtomicBool::new(false));
+        let saw_abort = Arc::new(AtomicBool::new(false));
+        let w_wake = Arc::clone(&saw_wake);
+        let w_abort = Arc::clone(&saw_abort);
+
+        let worker_thread = std::thread::spawn(move || {
+            let mut expected_step = 1u64;
+            loop {
+                if worker.arena.is_aborted().unwrap_or(true) {
+                    w_abort.store(true, Ordering::Release);
+                    break;
+                }
+                write_fresh_heartbeat(&worker);
+                if worker.plan_event.wait(Duration::from_millis(20)).is_err() {
+                    continue;
+                }
+                let _ = worker.plan_event.read();
+                loop {
+                    let slot_idx = (expected_step & 1) as usize;
+                    let sid = {
+                        let s = worker
+                            .arena
+                            .plan_slot(&worker.layout, slot_idx)
+                            .expect("plan ro");
+                        s.published_step_id().expect("sid")
+                    };
+                    if sid < expected_step {
+                        break;
+                    }
+                    let opcode = {
+                        let s = worker
+                            .arena
+                            .plan_slot(&worker.layout, slot_idx)
+                            .expect("plan ro");
+                        s.header().expect("hdr").opcode
+                    };
+                    if opcode == StepOpcode::Wake as u32 {
+                        w_wake.store(true, Ordering::Release);
+                        let deadline = Instant::now() + Duration::from_secs(5);
+                        while Instant::now() < deadline {
+                            write_fresh_heartbeat(&worker);
+                            if worker.arena.is_aborted().unwrap_or(true) {
+                                w_abort.store(true, Ordering::Release);
+                                return;
+                            }
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        return;
+                    }
+                    complete_control_step(&mut worker, sid);
+                    expected_step += 1;
+                    if opcode == StepOpcode::Shutdown as u32 {
+                        return;
+                    }
+                }
+            }
+        });
+
+        let handle = spawn(
+            engine,
+            OnlineConfig {
+                eos_token_ids: Vec::new(),
+                max_waiting_requests: 8,
+            },
+        );
+        handle.sleep(1).expect("sleep ok before wake timeout");
+        assert_eq!(handle.state(), EngineState::Sleeping);
+
+        let err = handle
+            .wake(1)
+            .expect_err("live-worker wake timeout must fail");
+        assert!(
+            err.contains("timed out"),
+            "expected timeout error, got: {err}"
+        );
+        assert_eq!(
+            handle.state(),
+            EngineState::Faulted,
+            "post-publish wake timeout with live worker must immediately fault"
+        );
+        assert_eq!(
+            handle.submit(dummy_submit_request()),
+            Err(SubmitError::Unavailable(EngineState::Faulted))
+        );
+        assert!(handle.sleep(1).is_err());
+        assert!(handle.wake(1).is_err());
+        assert!(
+            handle.join(Duration::from_secs(3)),
+            "serve loop must terminate after wake fault without waiting for shutdown"
+        );
+        worker_thread.join().expect("join worker");
+        assert!(saw_wake.load(Ordering::Acquire));
+        assert!(saw_abort.load(Ordering::Acquire));
+    }
+}

@@ -14,6 +14,7 @@ use super::{
     EngineActivityState, EngineState, EventSink, LoopCommand, LoopEvent, LoopFinishReason,
     OnlineMetrics, PrefixCacheResetOutcome, QueuedWorkload, QueuedWorkloadTally, SamplingParams,
     ServeLoopHandle, StepLogprob, StepTopLogprob, SubmitError, TokenConstraint,
+    transition_ready_to_sleeping, transition_sleeping_to_ready, transition_to_draining,
 };
 
 // Mock loop (contract tests + Nebula integration harness)
@@ -121,10 +122,15 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                                 || sleep_pending
                                 || cur_state != EngineState::Ready
                             {
-                                let unavailable = if sleeping || sleep_pending {
-                                    EngineState::Sleeping
-                                } else if cur_state == EngineState::Ready {
+                                let unavailable = if cur_state == EngineState::Faulted {
+                                    EngineState::Faulted
+                                } else if draining
+                                    || shutting_down
+                                    || cur_state == EngineState::Draining
+                                {
                                     EngineState::Draining
+                                } else if sleeping || sleep_pending {
+                                    EngineState::Sleeping
                                 } else {
                                     cur_state
                                 };
@@ -156,6 +162,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                         }
                         Ok(LoopCommand::Drain) => {
                             draining = true;
+                            transition_to_draining(&mock_state);
                             metrics.transition_activity(EngineActivityState::Draining);
                         }
                         Ok(LoopCommand::HotReload {
@@ -238,6 +245,7 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                         Ok(LoopCommand::Shutdown) => {
                             draining = true;
                             shutting_down = true;
+                            transition_to_draining(&mock_state);
                             metrics.transition_activity(EngineActivityState::Draining);
                         }
                         Err(std::sync::mpsc::TryRecvError::Empty) => break,
@@ -246,6 +254,12 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
                             shutting_down = true;
                             break;
                         }
+                    }
+                }
+
+                if draining && !shutting_down {
+                    while let Some((_, reply)) = pending_power_ops.pop_front() {
+                        let _ = reply.send(Err("mock engine is draining".to_owned()));
                     }
                 }
 
@@ -263,12 +277,20 @@ pub fn spawn_mock(script: MockScript) -> ServeLoopHandle {
 
                 if !pending_power_ops.is_empty() && active.is_empty() && waiting.is_empty() {
                     while let Some((is_sleep, reply)) = pending_power_ops.pop_front() {
+                        let cur_state = EngineState::from_u8(mock_state.load(Ordering::Acquire));
+                        if draining
+                            || shutting_down
+                            || matches!(cur_state, EngineState::Draining | EngineState::Faulted)
+                        {
+                            let _ = reply.send(Err("mock engine is draining".to_owned()));
+                            continue;
+                        }
                         if is_sleep {
                             sleeping = true;
-                            mock_state.store(EngineState::Sleeping as u8, Ordering::Release);
+                            let _ = transition_ready_to_sleeping(&mock_state);
                         } else {
                             sleeping = false;
-                            mock_state.store(EngineState::Ready as u8, Ordering::Release);
+                            let _ = transition_sleeping_to_ready(&mock_state);
                         }
                         let _ = reply.send(Ok(()));
                     }
