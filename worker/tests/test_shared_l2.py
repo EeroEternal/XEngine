@@ -371,3 +371,160 @@ def test_close_keeps_registration_until_writer_drains(tmp_path, monkeypatch):
     assert client.put_blocks == 1
     assert client._put_queue.empty()
     assert backend._path_for(client._full_key("a")).read_bytes() == bytes([1]) * 8
+
+
+
+def test_multitenant_manifest_isolation_and_fail_closed_default_namespace(tmp_path):
+    import json
+
+    import numpy as np
+
+    torch = pytest.importorskip("torch")
+    from xengine_worker.shared_l2 import (
+        FileMockL2Backend,
+        KV_TRANSFER_DIR_L2_PULL,
+        KV_TRANSFER_DIR_L2_PUT,
+        SharedL2Config,
+        SharedL2KvClient,
+    )
+
+    backend = FileMockL2Backend(tmp_path)
+    layer = torch.zeros((4, 8), dtype=torch.uint8)
+    layer[0].fill_(11)
+    layer[1].fill_(22)
+    client = SharedL2KvClient(
+        [layer],
+        total_hbm_blocks=4,
+        device=torch.device("cpu"),
+        rank=0,
+        world_size=1,
+        config=SharedL2Config(model_key="ds41", multi_tenant=True),
+        backend=backend,
+    )
+    try:
+        # Fail closed when namespaces are omitted, include default namespace 0, or have non-int types.
+        with pytest.raises(ValueError, match="explicit non-zero namespaces"):
+            client.enqueue_put([0], ["samekey"])
+        with pytest.raises(ValueError, match="default namespace 0"):
+            client.enqueue_put([0], ["samekey"], namespaces=[0])
+        with pytest.raises(ValueError, match="default namespace 0"):
+            client.pull_prefix_into_hbm([2], ["samekey"], namespaces=[0])
+        for bad_ns in ([True], [False], [1.5], ["11"], [None]):
+            with pytest.raises(ValueError, match="must be an int"):
+                client.enqueue_put([0], ["samekey"], namespaces=bad_ns)
+            with pytest.raises(ValueError, match="must be an int"):
+                client.pull_prefix_into_hbm([2], ["samekey"], namespaces=bad_ns)
+
+        # Mixed-tenant single put manifest isolates identical keys across namespaces 101 and 202.
+        put_manifest = tmp_path / "put.json"
+        put_manifest.write_text(
+            json.dumps({"op": "put", "keys": ["samekey", "samekey"], "namespaces": [101, 202]}),
+            encoding="utf-8",
+        )
+        assert (
+            client.execute_manifest_op(
+                np.array([0, 1], dtype=np.int32), KV_TRANSFER_DIR_L2_PUT, 2, str(put_manifest)
+            )
+            == 2
+        )
+        client.flush_puts()
+
+        # Pulling for namespace 303 misses; 101 and 202 recover their distinct payloads.
+        for ns, expected in [(303, 0), (101, 11), (202, 22)]:
+            pull_manifest = tmp_path / f"pull_{ns}.json"
+            pull_manifest.write_text(
+                json.dumps({"op": "pull", "keys": ["samekey"], "namespaces": [ns]}),
+                encoding="utf-8",
+            )
+            dst_page = 2 if ns != 202 else 3
+            layer[dst_page].zero_()
+            got = client.execute_manifest_op(
+                np.array([dst_page], dtype=np.int32),
+                KV_TRANSFER_DIR_L2_PULL,
+                1,
+                str(pull_manifest),
+            )
+            if expected == 0:
+                assert got == 0
+                assert torch.all(layer[dst_page] == 0)
+            else:
+                assert got == 1
+                assert torch.all(layer[dst_page] == expected)
+    finally:
+        client.close()
+
+
+def test_multitenant_xcache_scoped_backend_integration():
+    torch = pytest.importorskip("torch")
+    xcache = pytest.importorskip("xcache")
+    if not hasattr(xcache.DramPool, "scoped_backend"):
+        pytest.skip("requires xcache-l2 with DramPool.scoped_backend")
+
+    from xengine_worker.shared_l2 import SharedL2Config, SharedL2KvClient
+
+    pool = xcache.DramPool(capacity_bytes=64, block_bytes=8)
+    layer = torch.zeros((4, 8), dtype=torch.uint8)
+    layer[0].fill_(7)
+    layer[1].fill_(9)
+
+    # Multi-tenant client rejects an allow_default_namespace=True scoped backend fail-closed.
+    with pytest.raises(ValueError, match="allow_default_namespace=False"):
+        SharedL2KvClient(
+            [layer],
+            total_hbm_blocks=4,
+            device=torch.device("cpu"),
+            rank=0,
+            world_size=1,
+            config=SharedL2Config(backend="xcache", multi_tenant=True),
+            backend=pool.scoped_backend(allow_default_namespace=True),
+        )
+
+    scoped = pool.scoped_backend(allow_default_namespace=False)
+    client = SharedL2KvClient(
+        [layer],
+        total_hbm_blocks=4,
+        device=torch.device("cpu"),
+        rank=0,
+        world_size=1,
+        config=SharedL2Config(backend="xcache", multi_tenant=True),
+        backend=scoped,
+    )
+    try:
+        assert client.enqueue_put([0, 1], ["k", "k"], namespaces=[11, 22]) == 2
+        client.flush_puts()
+        assert (pool.used_blocks(11), pool.used_blocks(22), pool.used_blocks(0)) == (1, 1, 0)
+        assert client.pull_prefix_into_hbm([2], ["k"], namespaces=[33]) == 0
+        assert client.pull_prefix_into_hbm([2], ["k"], namespaces=[11]) == 1
+        assert client.pull_prefix_into_hbm([3], ["k"], namespaces=[22]) == 1
+        assert torch.all(layer[2] == 7)
+        assert torch.all(layer[3] == 9)
+    finally:
+        client.close()
+
+
+def test_multitenant_non_owner_rank_validates_namespaces_before_broadcast():
+    torch = pytest.importorskip("torch")
+    from xengine_worker.shared_l2 import SharedL2Config, SharedL2KvClient
+
+    layer = torch.zeros((2, 8), dtype=torch.uint8)
+    non_owner = SharedL2KvClient(
+        [layer],
+        total_hbm_blocks=2,
+        device=torch.device("cpu"),
+        rank=1,
+        world_size=2,
+        kv_replicated_across_tp=True,
+        config=SharedL2Config(backend="xcache", multi_tenant=True),
+    )
+    try:
+        assert not non_owner.is_l2_owner
+        for bad in (None, [0], [True], [1.25], ["9"]):
+            with pytest.raises(ValueError):
+                non_owner.enqueue_put([0], ["k"], namespaces=bad)
+            with pytest.raises(ValueError):
+                non_owner.pull_prefix_into_hbm([0], ["k"], namespaces=bad)
+        # Valid non-zero namespace passes validation cleanly on non-owner rank.
+        assert non_owner.enqueue_put([0], ["k"], namespaces=[55]) == 0
+        assert non_owner.pull_prefix_into_hbm([0], ["k"], namespaces=[55]) == 0
+    finally:
+        non_owner.close()

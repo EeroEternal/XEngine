@@ -2,9 +2,9 @@ use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
 use xe_kv::{
-    DramPrefixCache, DramTierConfig, DramTierStats, KvCacheEvent, KvMedium, KvTransferOp,
-    QuarantineReason, SharedL2Config, SharedL2Stats, XeLedger, chained_block_hashes,
-    shared_l2_key_hex,
+    CacheScope, DramPrefixCache, DramTierConfig, DramTierStats, KvCacheEvent, KvMedium,
+    KvTransferOp, QuarantineReason, SharedL2Config, SharedL2Stats, XeLedger,
+    chained_block_hashes_scoped, shared_l2_key_hex,
 };
 use xe_wire::{
     KV_TRANSFER_DIR_D2H, KV_TRANSFER_DIR_H2D, KV_TRANSFER_DIR_L2_PULL, KV_TRANSFER_DIR_L2_PUT,
@@ -13,6 +13,12 @@ use xe_wire::{
 
 use super::kv_lifecycle::*;
 use super::*;
+
+static NEXT_SHARED_L2_MANIFEST_ID: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_shared_l2_manifest_id() -> u64 {
+    NEXT_SHARED_L2_MANIFEST_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
 
 #[derive(Debug, Default)]
 pub struct RestoreMetrics {
@@ -45,10 +51,10 @@ impl RestoreCounters {
 
 fn account_l2_put<'a>(
     stats: &mut SharedL2Stats,
-    queued: &'a [(i32, [u8; 32])],
+    queued: &'a [(i32, [u8; 32], u64)],
     local_only: bool,
     sink: Option<&xe_kv::KvCacheEventSink>,
-) -> &'a [(i32, [u8; 32])] {
+) -> &'a [(i32, [u8; 32], u64)] {
     stats.put_blocks += queued.len() as u64;
     // A local enqueue neither confirms residency nor advertises a remote source.
     if queued.is_empty() || local_only {
@@ -58,7 +64,7 @@ fn account_l2_put<'a>(
         sink(KvCacheEvent::Stored {
             block_hashes: queued
                 .iter()
-                .map(|(_, hash)| xe_kv::kv_hash::external_hash(hash))
+                .map(|(_, hash, _)| xe_kv::kv_hash::external_hash(hash))
                 .collect(),
             medium: KvMedium::L2,
         });
@@ -160,15 +166,16 @@ impl ServingEngine {
         }
     }
 
-    pub(super) fn shared_l2_manifest_path(tag: &str, step_id: u64) -> std::path::PathBuf {
+    pub(super) fn shared_l2_manifest_path(&self, tag: &str, step_id: u64) -> std::path::PathBuf {
         let base_dir = if std::path::Path::new("/dev/shm").is_dir() {
             std::path::PathBuf::from("/dev/shm")
         } else {
             std::env::temp_dir()
         };
         base_dir.join(format!(
-            "xengine_l2_{}_{}_{}.json",
+            "xengine_l2_{}_{}_{}_{}.json",
             std::process::id(),
+            self.shared_l2_manifest_id,
             tag,
             step_id & 1
         ))
@@ -180,7 +187,7 @@ impl ServingEngine {
         step_id: u64,
         payload: &str,
     ) -> Result<String> {
-        let path = Self::shared_l2_manifest_path(tag, step_id);
+        let path = self.shared_l2_manifest_path(tag, step_id);
         std::fs::write(&path, payload.as_bytes()).map_err(EngineError::Io)?;
         let path_str = path.to_string_lossy().into_owned();
         if path_str.len() > MM_MANIFEST_PATH_BYTES {
@@ -283,31 +290,43 @@ impl ServingEngine {
 
     pub(super) fn publish_shared_l2_blocks(
         &mut self,
-        newly_promoted: &[(i32, [u8; 32])],
+        newly_promoted: &[(i32, [u8; 32], u64)],
     ) -> Result<()> {
         let Some(local_only) = self.shared_l2.as_ref().map(SharedL2Config::is_xcache) else {
             return Ok(());
         };
+        if self.multi_tenant_isolation && newly_promoted.iter().any(|(_, _, ns)| *ns == 0) {
+            return Err(EngineError::Protocol(
+                "multi-tenant Shared L2 put forbids default namespace 0".to_owned(),
+            ));
+        }
         let max_ops = (self.coordinator.config().geometry.max_step_tokens as usize).max(1);
-        let mut pending: Vec<(i32, [u8; 32])> = Vec::new();
-        for &(pid, hash) in newly_promoted {
+        let mut pending: Vec<(i32, [u8; 32], u64)> = Vec::new();
+        for &(pid, hash, ns_id) in newly_promoted {
             if local_only || !self.shared_l2_published.contains(&hash) {
-                pending.push((pid, hash));
+                pending.push((pid, hash, ns_id));
             }
         }
         if pending.is_empty() {
             return Ok(());
         }
         for chunk in pending.chunks(max_ops) {
-            let hbm_ids: Vec<i32> = chunk.iter().map(|(pid, _)| *pid).collect();
+            let hbm_ids: Vec<i32> = chunk.iter().map(|(pid, _, _)| *pid).collect();
             let mut keys_json = String::from("{\"op\":\"put\",\"keys\":[");
-            for (idx, (_, hash)) in chunk.iter().enumerate() {
+            for (idx, (_, hash, _)) in chunk.iter().enumerate() {
                 if idx > 0 {
                     keys_json.push(',');
                 }
                 keys_json.push('"');
                 keys_json.push_str(&shared_l2_key_hex(hash));
                 keys_json.push('"');
+            }
+            keys_json.push_str("],\"namespaces\":[");
+            for (idx, (_, _, ns_id)) in chunk.iter().enumerate() {
+                if idx > 0 {
+                    keys_json.push(',');
+                }
+                keys_json.push_str(&ns_id.to_string());
             }
             keys_json.push_str("]}");
             let manifest_path =
@@ -320,18 +339,33 @@ impl ServingEngine {
                 local_only,
                 self.prefix_event_sink.as_ref(),
             );
-            for &(_, hash) in published {
+            for &(_, hash, _) in published {
                 self.record_shared_l2_published(hash);
             }
         }
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn pull_shared_l2_prefix_into_hbm(
         &mut self,
         request_id: usize,
         prompt_tokens: &[i32],
     ) -> Result<usize> {
+        self.pull_shared_l2_prefix_into_hbm_scoped(request_id, CacheScope::default(), prompt_tokens)
+    }
+
+    pub(super) fn pull_shared_l2_prefix_into_hbm_scoped(
+        &mut self,
+        request_id: usize,
+        cache_scope: CacheScope,
+        prompt_tokens: &[i32],
+    ) -> Result<usize> {
+        if self.multi_tenant_isolation && cache_scope.is_default() {
+            return Err(EngineError::Protocol(
+                "multi-tenant Shared L2 pull forbids default namespace 0".to_owned(),
+            ));
+        }
         let Some(cfg) = self.shared_l2.clone() else {
             return Ok(0);
         };
@@ -346,7 +380,8 @@ impl ServingEngine {
             let tree = self.prefix_tree.as_ref().expect("checked");
             let bt = tree.block_tokens() as usize;
             let max_nodes = (prompt_tokens.len() - 1) / bt;
-            let matched_nodes = tree.peek_full_prefix_bounded(prompt_tokens, max_nodes);
+            let matched_nodes =
+                tree.peek_full_prefix_bounded_scoped(cache_scope, prompt_tokens, max_nodes);
             (bt, matched_nodes, matched_nodes * bt)
         };
         let total_full_blocks = (prompt_tokens.len() - 1) / block_tokens;
@@ -375,7 +410,7 @@ impl ServingEngine {
             .prefix_tree
             .as_ref()
             .expect("checked")
-            .match_full_prefix_bounded(prompt_tokens, hbm_matched_nodes);
+            .match_full_prefix_bounded_scoped(cache_scope, prompt_tokens, hbm_matched_nodes);
         let max_ops = (self.coordinator.config().geometry.max_step_tokens as usize).max(1);
         let max_reclaimable = self.reclaimable_kv_pages().saturating_sub(1);
         let target_pull = uncached_full_blocks.min(max_reclaimable).min(max_ops);
@@ -404,8 +439,9 @@ impl ServingEngine {
             return Ok(0);
         }
         let probe_len = (hbm_matched_nodes + hbm_leases.len()) * block_tokens;
-        let all_hashes = chained_block_hashes(
+        let all_hashes = chained_block_hashes_scoped(
             &self.shared_l2_hash_seed,
+            cache_scope,
             &prompt_tokens[..probe_len],
             block_tokens,
         );
@@ -416,9 +452,10 @@ impl ServingEngine {
             return Ok(0);
         }
         let hbm_ids: Vec<i32> = hbm_leases.iter().map(|l| l.ids()[0]).collect();
+        let ns_id = cache_scope.namespace_id();
         let mut payload = format!(
-            "{{\"op\":\"pull\",\"hbm_matched_blocks\":{},\"swa_skip_replay_blocks\":{},\"keys\":[",
-            hbm_matched_nodes, swa_skip_replay_blocks
+            "{{\"op\":\"pull\",\"hbm_matched_blocks\":{},\"swa_skip_replay_blocks\":{},\"namespace_id\":{},\"keys\":[",
+            hbm_matched_nodes, swa_skip_replay_blocks, ns_id
         );
         for (idx, hash) in suffix_hashes.iter().enumerate() {
             if idx > 0 {
@@ -427,6 +464,13 @@ impl ServingEngine {
             payload.push('"');
             payload.push_str(&shared_l2_key_hex(hash));
             payload.push('"');
+        }
+        payload.push_str("],\"namespaces\":[");
+        for idx in 0..suffix_hashes.len() {
+            if idx > 0 {
+                payload.push(',');
+            }
+            payload.push_str(&ns_id.to_string());
         }
         payload.push_str("]}");
         let manifest_path =
@@ -642,7 +686,21 @@ impl ServingEngine {
     /// Reload contiguous DRAM-resident prefix blocks immediately following the current HBM
     /// prefix match into HBM (drawing from the 10% Loading Area / free HBM pool) and promote
     /// them into `PrefixTree` before staging prefill.
+    #[cfg(test)]
     pub(super) fn reload_dram_prefix_into_hbm(&mut self, prompt_tokens: &[i32]) -> Result<usize> {
+        self.reload_dram_prefix_into_hbm_scoped(CacheScope::default(), prompt_tokens)
+    }
+
+    pub(super) fn reload_dram_prefix_into_hbm_scoped(
+        &mut self,
+        cache_scope: CacheScope,
+        prompt_tokens: &[i32],
+    ) -> Result<usize> {
+        if self.multi_tenant_isolation && cache_scope.is_default() {
+            return Err(EngineError::Protocol(
+                "multi-tenant DRAM reload forbids default namespace 0".to_owned(),
+            ));
+        }
         if self.dram_cache.is_none() || self.prefix_tree.is_none() || prompt_tokens.len() <= 1 {
             return Ok(0);
         }
@@ -650,13 +708,18 @@ impl ServingEngine {
             let tree = self.prefix_tree.as_ref().expect("checked");
             let bt = tree.block_tokens() as usize;
             let max_nodes = (prompt_tokens.len() - 1) / bt;
-            let matched_nodes = tree.peek_full_prefix_bounded(prompt_tokens, max_nodes);
+            let matched_nodes =
+                tree.peek_full_prefix_bounded_scoped(cache_scope, prompt_tokens, max_nodes);
             (bt, matched_nodes, matched_nodes * bt)
         };
         let (avail_dram_blocks, swa_skip_replay_blocks) =
             self.dram_cache.as_ref().map_or((0, 0), |d| {
                 (
-                    d.peek_continuation_blocks(prompt_tokens, hbm_matched_tokens),
+                    d.peek_continuation_blocks_scoped(
+                        cache_scope,
+                        prompt_tokens,
+                        hbm_matched_tokens,
+                    ),
                     d.swa_skip_replay_blocks(),
                 )
             });
@@ -676,7 +739,7 @@ impl ServingEngine {
             .prefix_tree
             .as_ref()
             .expect("checked")
-            .match_full_prefix_bounded(prompt_tokens, hbm_matched_nodes);
+            .match_full_prefix_bounded_scoped(cache_scope, prompt_tokens, hbm_matched_nodes);
         let max_reclaimable = self.reclaimable_kv_pages().saturating_sub(1);
         let target_reload = avail_dram_blocks.min(max_reclaimable);
         if target_reload == 0 {
@@ -704,7 +767,12 @@ impl ServingEngine {
             .dram_cache
             .as_mut()
             .expect("checked")
-            .take_continuation_for_reload(prompt_tokens, hbm_matched_tokens, hbm_leases.len());
+            .take_continuation_for_reload_scoped(
+                cache_scope,
+                prompt_tokens,
+                hbm_matched_tokens,
+                hbm_leases.len(),
+            );
         hbm_leases.truncate(taken.len());
         if taken.is_empty() {
             return Ok(0);
@@ -820,11 +888,13 @@ impl ServingEngine {
             None,
         ) {
             let req_id = waiting_permitted[sel.index].request_id;
+            let cache_scope = waiting_permitted[sel.index].cache_scope;
             let prompt = waiting_permitted[sel.index].apc_key_tokens();
             let target_output_len = waiting_permitted[sel.index].target_output_len;
-            let _ = self.reload_dram_prefix_into_hbm(prompt)?;
-            let _ = self.pull_shared_l2_prefix_into_hbm(req_id, prompt)?;
-            let (_, _, extra_demand, _) = peek_request_admission_with_mode(
+            let _ = self.reload_dram_prefix_into_hbm_scoped(cache_scope, prompt)?;
+            let _ = self.pull_shared_l2_prefix_into_hbm_scoped(req_id, cache_scope, prompt)?;
+            let (_, _, extra_demand, _) = peek_request_admission_with_mode_scoped(
+                cache_scope,
                 prompt,
                 target_output_len,
                 page_block_tokens,
@@ -951,7 +1021,7 @@ mod tests {
 
     #[test]
     fn partial_and_full_ring_receipts_only_account_for_enqueued_pages() {
-        let pages = [(1, [1; 32]), (2, [2; 32])];
+        let pages = [(1, [1; 32], 0u64), (2, [2; 32], 0u64)];
         for backend in ["xcache", "mooncake"] {
             let config = SharedL2Config {
                 backend: backend.to_owned(),

@@ -334,6 +334,7 @@ class WorkerRuntimeConfig:
     shared_l2_local_buffer_mb: int = 512
     shared_l2_model_key: str = "default"
     shared_l2_min_pull_tokens: int = 512
+    shared_l2_multi_tenant: bool = False
     hy4_engram_host_offload: bool = True
     hy4_enable_fused_ihc: bool = True
 
@@ -750,6 +751,9 @@ class WorkerRuntimeConfig:
                 env.get("XENGINE_SHARED_L2_MODEL_KEY", "default").strip() or "default"
             ),
             shared_l2_min_pull_tokens=env_int("XENGINE_SHARED_L2_MIN_PULL_TOKENS", 512, environ=env),
+            shared_l2_multi_tenant=env_flag(
+                "XENGINE_SHARED_L2_MULTI_TENANT", default=False, environ=env
+            ),
             exec_audit_path=exec_audit_path,
             step_trace_path=step_trace_path,
             policy_strict_source=policy_strict_source,

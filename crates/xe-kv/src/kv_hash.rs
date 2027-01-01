@@ -82,6 +82,19 @@ pub fn none_hash_for_seed(seed: &str) -> [u8; 32] {
     out
 }
 
+/// Domain-separated root hash binding a 256-bit `scope_hash` into the seed root:
+/// `sha256(cbor_canonical([none_hash_for_seed(seed), scope_hash]))`.
+pub fn scoped_none_hash(seed: &str, scope_hash: &[u8; 32]) -> [u8; 32] {
+    let base = none_hash_for_seed(seed);
+    let mut h = Sha256::new();
+    update_array_header(&mut h, 2);
+    update_bytes(&mut h, &base);
+    update_bytes(&mut h, scope_hash);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&h.finalize());
+    out
+}
+
 /// Chain one block: `sha256(cbor_canonical([parent_32B, [tok_0..tok_{B-1}], null]))`.
 pub fn block_hash(parent: &[u8; 32], tokens: &[i32]) -> [u8; 32] {
     let mut h = Sha256::new();

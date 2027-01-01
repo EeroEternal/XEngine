@@ -69,6 +69,7 @@ impl ServingEngine {
                 request_id: idx,
                 prompt_tokens: prompt.clone(),
                 cache_key_tokens: None,
+                cache_scope: xe_kv::CacheScope::default(),
                 multimodal: None,
                 target_output_len,
                 sampling: SamplingParams::default(),
@@ -150,6 +151,7 @@ impl ServingEngine {
                     request_id: req_id,
                     prompt_tokens: prompt,
                     cache_key_tokens: None,
+                    cache_scope: xe_kv::CacheScope::default(),
                     multimodal: None,
                     target_output_len: spec.output_len,
                     sampling: SamplingParams::default(),
@@ -230,6 +232,16 @@ impl ServingEngine {
         if self.poisoned {
             return Err(EngineError::Protocol(
                 "serving engine is poisoned after a failed in-flight step".to_owned(),
+            ));
+        }
+        if self.multi_tenant_isolation
+            && (waiting_permitted
+                .iter()
+                .any(|req| req.cache_scope.is_default())
+                || !unpermitted_pool.is_empty())
+        {
+            return Err(EngineError::Protocol(
+                "multi-tenant mode requires a non-default cache scope".to_owned(),
             ));
         }
         let geometry = self.coordinator.config().geometry;
@@ -712,6 +724,7 @@ impl ServingEngine {
                             request_id: req_id,
                             prompt_tokens: prompt,
                             cache_key_tokens: None,
+                            cache_scope: xe_kv::CacheScope::default(),
                             multimodal: None,
                             target_output_len: target_out,
                             sampling: SamplingParams::default(),

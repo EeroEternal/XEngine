@@ -28,6 +28,8 @@ pub struct SubmitRequest {
     pub prompt_tokens: Vec<i32>,
     /// Optional salted APC prefix-cache keys (used for multimodal spans; `None` uses `prompt_tokens`).
     pub cache_key_tokens: Option<Vec<i32>>,
+    /// Domain-separated KV cache isolation scope (tenant/model/adapter/layout/TP binding).
+    pub cache_scope: xe_kv::CacheScope,
     /// Optional RAII-managed staged multimodal payload for vision-enabled checkpoints.
     pub multimodal: Option<MultimodalRequestPayload>,
     pub max_new_tokens: usize,
@@ -195,7 +197,7 @@ pub struct PrefixCacheResetOutcome {
 }
 
 pub(super) enum LoopCommand {
-    Submit(SubmitRequest, SubmitReplySlot),
+    Submit(Box<SubmitRequest>, SubmitReplySlot),
     Cancel(u64),
     CompleteStop(u64),
     Drain,
@@ -280,6 +282,7 @@ pub struct ServeLoopHandle {
     pub(super) page_block_tokens: usize,
     pub(super) max_pages_per_seq: usize,
     pub(super) kv_capacity: usize,
+    pub(super) multi_tenant_isolation: bool,
 }
 
 impl ServeLoopHandle {
@@ -316,6 +319,11 @@ impl ServeLoopHandle {
         if cur_state != EngineState::Ready {
             return Err(SubmitError::Unavailable(cur_state));
         }
+        if self.multi_tenant_isolation && request.cache_scope.is_default() {
+            return Err(SubmitError::InvalidDemand(
+                "multi-tenant mode requires a non-default cache scope".to_owned(),
+            ));
+        }
         let target_output_len = request.max_new_tokens.max(1);
         if let Err(err) = validate_request_kv_demand_with_limits(
             std::iter::once((request.prompt_tokens.len(), target_output_len)),
@@ -344,7 +352,7 @@ impl ServeLoopHandle {
             Ok(g) => g,
             Err(_) => return Err(SubmitError::Unavailable(self.state())),
         };
-        match guard.try_send(LoopCommand::Submit(request, slot)) {
+        match guard.try_send(LoopCommand::Submit(Box::new(request), slot)) {
             Ok(()) => Ok(()),
             Err(TrySendError::Full(_cmd)) => {
                 self.metrics

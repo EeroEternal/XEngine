@@ -1203,9 +1203,18 @@ fn spawn_workers(
                 .env(
                     "XENGINE_SHARED_L2_MIN_PULL_TOKENS",
                     config.launch.shared_l2.min_pull_tokens.to_string(),
+                )
+                .env(
+                    "XENGINE_SHARED_L2_MULTI_TENANT",
+                    if config.launch.shared_l2.multi_tenant {
+                        "1"
+                    } else {
+                        "0"
+                    },
                 );
         } else {
             command.env_remove("XENGINE_SHARED_L2_BACKEND");
+            command.env_remove("XENGINE_SHARED_L2_MULTI_TENANT");
         }
         if std::env::var_os("PYTORCH_CUDA_ALLOC_CONF").is_none() {
             // DTK 26.10 / PyTorch 2.11 HIP 7.2 rejects expandable_segments during HIPGraph

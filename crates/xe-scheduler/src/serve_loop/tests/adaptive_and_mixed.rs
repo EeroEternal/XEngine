@@ -79,6 +79,7 @@ fn worker_kv_transfer_error_prevents_apc_publish_drains_stale_outputs_and_releas
         page_ids: Vec::new(),
         prompt_tokens: vec![5; 16],
         cache_key_tokens: None,
+        cache_scope: xe_kv::CacheScope::default(),
         multimodal: None,
         prefilled_tokens: 16,
         computed_prompt_tokens: 16,
@@ -274,6 +275,7 @@ fn adaptive_draft_policy_json_changes_scheduled_step_plan_draft_tokens_and_falls
                     page_ids: Vec::new(),
                     prompt_tokens: vec![10; seq_len],
                     cache_key_tokens: None,
+                    cache_scope: xe_kv::CacheScope::default(),
                     multimodal: None,
                     prefilled_tokens: seq_len,
                     computed_prompt_tokens: seq_len,
@@ -563,6 +565,7 @@ fn adaptive_draft_policy_r20_step_plan_kv_unit_parity_heterogeneous_and_mixed_st
                     page_ids: Vec::new(),
                     prompt_tokens: vec![7; seq_len],
                     cache_key_tokens: None,
+                    cache_scope: xe_kv::CacheScope::default(),
                     multimodal: None,
                     prefilled_tokens: seq_len,
                     computed_prompt_tokens: seq_len,
@@ -728,6 +731,7 @@ fn mixed_step_with_stochastic_seq_suppresses_multi_row_drafts_and_aligns_samplin
             page_ids,
             prompt_tokens: vec![7; 8],
             cache_key_tokens: None,
+            cache_scope: xe_kv::CacheScope::default(),
             multimodal: None,
             prefilled_tokens: 8,
             computed_prompt_tokens: 8,
@@ -802,6 +806,7 @@ fn mixed_step_with_stochastic_seq_suppresses_multi_row_drafts_and_aligns_samplin
             request_id: 3,
             prompt_tokens: vec![9; prefill_len],
             cache_key_tokens: None,
+            cache_scope: xe_kv::CacheScope::default(),
             multimodal: None,
             target_output_len: 8,
             sampling: SamplingParams {
@@ -878,6 +883,7 @@ fn mixed_step_with_stochastic_seq_suppresses_multi_row_drafts_and_aligns_samplin
         request_id: 2,
         prompt_tokens: vec![9; 4],
         cache_key_tokens: None,
+        cache_scope: xe_kv::CacheScope::default(),
         multimodal: None,
         target_output_len: 8,
         sampling: SamplingParams::default(),
@@ -920,6 +926,7 @@ fn fusion_window_keeps_decode_running_until_wait_deadline() {
         request_id,
         prompt_tokens: vec![9; 4],
         cache_key_tokens: None,
+        cache_scope: xe_kv::CacheScope::default(),
         multimodal: None,
         target_output_len: 8,
         sampling: SamplingParams::default(),
@@ -1017,8 +1024,7 @@ fn check_partial_l2_replay(replay: usize) {
             .store(xe_wire::WORKER_STATUS_READY, Ordering::Release);
         engine.coordinator.signal_rank_done(0).expect("done");
         let result = engine.pull_shared_l2_prefix_into_hbm(step as usize, &prompt);
-        std::fs::remove_file(ServingEngine::shared_l2_manifest_path("pull", step))
-            .expect("manifest");
+        std::fs::remove_file(engine.shared_l2_manifest_path("pull", step)).expect("manifest");
         if step == 3 {
             assert!(
                 result
@@ -1055,4 +1061,161 @@ fn check_partial_l2_replay(replay: usize) {
     assert_eq!(counters.confirmed_blocks.load(Ordering::Relaxed), 2);
     assert_eq!(counters.errors.load(Ordering::Relaxed), 1);
     assert_eq!(engine.shared_l2_stats().expect("l2").pull_hits_tokens, 32);
+}
+
+#[test]
+fn multi_tenant_cache_scope_isolates_apc_and_shared_l2_and_fails_closed() {
+    let cfg = make_in_memory_engine_config("mt-scope", SpeculativeConfig::default(), 16, 0);
+    let mut engine = ServingEngine::new_for_in_memory_test(cfg).expect("engine");
+    engine.enable_prefix_caching(1, 0).expect("apc");
+    engine.set_multi_tenant_isolation(true);
+    engine
+        .enable_shared_l2(xe_kv::SharedL2Config {
+            backend: "xcache".to_owned(),
+            segment_mb: 1,
+            min_pull_tokens: 16,
+            probe_on_miss: true,
+            swa_skip_replay_blocks: 0,
+            multi_tenant: true,
+            ..Default::default()
+        })
+        .expect("shared l2");
+
+    let scope_a =
+        xe_kv::CacheScope::for_tenant("tenant-a", "model-1", "", "bf16:p16", "tp1").expect("a");
+    let scope_b =
+        xe_kv::CacheScope::for_tenant("tenant-b", "model-1", "", "bf16:p16", "tp1").expect("b");
+    let prompt: Vec<i32> = (200..265).collect();
+
+    // Fail closed: multi-tenant mode forbids default namespace 0 on both Shared L2 pull and put.
+    assert!(
+        engine
+            .pull_shared_l2_prefix_into_hbm_scoped(1, xe_kv::CacheScope::default(), &prompt)
+            .expect_err("default pull forbidden")
+            .to_string()
+            .contains("default namespace 0")
+    );
+    assert!(
+        engine
+            .publish_shared_l2_blocks(&[(0, [1u8; 32], 0)])
+            .expect_err("default put forbidden")
+            .to_string()
+            .contains("default namespace 0")
+    );
+
+    // Stage a 2-block Shared L2 pull receipt for Tenant A and inspect the emitted manifest.
+    let mut slot = engine.coordinator.result_slot_mut(1).expect("result");
+    let receipt = &mut slot.outputs_mut().expect("outputs")[0];
+    receipt.req_slot = 0;
+    receipt.num_accepted = 1;
+    receipt.accepted_tokens[0] = 2;
+    let hdr = slot.header_mut().expect("header");
+    hdr.num_seq_results = 1;
+    hdr.status_code = 0;
+    hdr.completed_step_id.store(1, Ordering::Release);
+    let st = engine.coordinator.arena().worker_state(0).expect("rank");
+    st.ready_step_id.store(1, Ordering::Release);
+    st.status_code
+        .store(xe_wire::WORKER_STATUS_READY, Ordering::Release);
+    engine.coordinator.signal_rank_done(0).expect("done");
+
+    let pulled = engine
+        .pull_shared_l2_prefix_into_hbm_scoped(10, scope_a, &prompt)
+        .expect("tenant a pull");
+    assert_eq!(pulled, 2);
+
+    let manifest_path = engine.shared_l2_manifest_path("pull", 1);
+    let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+    std::fs::remove_file(&manifest_path).expect("cleanup manifest");
+    assert!(
+        manifest.contains(&format!("\"namespace_id\":{}", scope_a.namespace_id())),
+        "manifest missing tenant A namespace_id: {manifest}"
+    );
+    assert!(
+        manifest.contains(&format!(
+            "\"namespaces\":[{},{}]",
+            scope_a.namespace_id(),
+            scope_a.namespace_id()
+        )) || manifest.contains(&format!(
+            "\"namespaces\":[{},{},{},{}]",
+            scope_a.namespace_id(),
+            scope_a.namespace_id(),
+            scope_a.namespace_id(),
+            scope_a.namespace_id()
+        )),
+        "manifest missing per-block namespaces: {manifest}"
+    );
+
+    // Tenant A now hits 2 blocks (32 tokens) in local HBM APC; Tenant B and default scope miss completely!
+    let tree = engine.prefix_tree.as_ref().expect("apc");
+    assert_eq!(tree.peek_prefix_bounded_scoped(scope_a, &prompt, 4), (2, 2));
+    assert_eq!(tree.peek_prefix_bounded_scoped(scope_b, &prompt, 4), (0, 0));
+    assert_eq!(tree.peek_prefix_bounded(&prompt, 4), (0, 0));
+
+    // Also verify ServeLoopHandle rejects default scope in multi-tenant mode before queueing.
+    let handle = spawn_with_state(
+        engine,
+        OnlineConfig {
+            eos_token_ids: vec![2],
+            max_waiting_requests: 8,
+        },
+        Arc::new(AtomicU8::new(EngineState::Ready as u8)),
+    );
+    let err = handle
+        .submit(SubmitRequest {
+            prompt_tokens: vec![1, 2, 3],
+            cache_key_tokens: None,
+            cache_scope: xe_kv::CacheScope::default(),
+            multimodal: None,
+            max_new_tokens: 1,
+            sampling: SamplingParams::default(),
+            constraint: None,
+            kv_pull_hint_tokens: 0,
+            sink: Arc::new(|_| {}),
+        })
+        .expect_err("default scope must be rejected");
+    assert!(
+        matches!(err, SubmitError::InvalidDemand(ref msg) if msg.contains("non-default cache scope")),
+        "unexpected error: {err:?}"
+    );
+    handle.shutdown();
+    assert!(handle.join(Duration::from_secs(5)));
+}
+
+#[test]
+fn multi_tenant_isolation_rejects_unscoped_offline_driver_and_dram_without_shared_l2() {
+    let cfg = make_in_memory_engine_config("mt-nol2", SpeculativeConfig::default(), 16, 0);
+    let mut engine = ServingEngine::new_for_in_memory_test(cfg).expect("engine");
+    engine.enable_prefix_caching(1, 0).expect("apc");
+    engine.set_multi_tenant_isolation(true);
+
+    // Offline generate_greedy and benchmark paths build default-scoped PendingRequests and
+    // must fail closed even when Shared L2 is disabled.
+    let err = engine
+        .generate_greedy(&[vec![1, 2, 3, 4]], 1)
+        .expect_err("generate_greedy must reject default scope in multi-tenant mode");
+    assert!(
+        err.to_string().contains("non-default cache scope"),
+        "unexpected error: {err}"
+    );
+    let bench_err = engine
+        .run_benchmark_tier(&BenchmarkTierSpec {
+            label: "mt-nol2".to_owned(),
+            concurrency: 1,
+            num_prompts: 1,
+            input_len: 4,
+            output_len: 1,
+        })
+        .expect_err("run_benchmark_tier must reject default scope in multi-tenant mode");
+    assert!(
+        bench_err.to_string().contains("non-default cache scope"),
+        "unexpected error: {bench_err}"
+    );
+    let dram_err = engine
+        .reload_dram_prefix_into_hbm_scoped(xe_kv::CacheScope::default(), &[1, 2, 3, 4])
+        .expect_err("dram reload must reject default scope in multi-tenant mode");
+    assert!(
+        dram_err.to_string().contains("default namespace 0"),
+        "unexpected error: {dram_err}"
+    );
 }

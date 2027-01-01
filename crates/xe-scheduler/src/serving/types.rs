@@ -134,6 +134,8 @@ pub(crate) struct PendingRequest {
     pub(crate) prompt_tokens: Vec<i32>,
     /// Optional APC prefix-cache key tokens (salted with negative IDs on multimodal spans).
     pub(crate) cache_key_tokens: Option<Vec<i32>>,
+    /// Domain-separated KV cache isolation scope.
+    pub(crate) cache_scope: xe_kv::CacheScope,
     /// Optional RAII-managed staged multimodal payload for vision-enabled models.
     pub(crate) multimodal: Option<MultimodalRequestPayload>,
     pub(crate) target_output_len: usize,
@@ -155,7 +157,11 @@ impl PendingRequest {
         let block = tree.block_tokens() as usize;
         let key = self.apc_key_tokens();
         // Leave the final prompt token for sampling, as in request admission.
-        let (matched, _) = tree.peek_prefix_bounded(key, key.len().saturating_sub(1) / block);
+        let (matched, _) = tree.peek_prefix_bounded_scoped(
+            self.cache_scope,
+            key,
+            key.len().saturating_sub(1) / block,
+        );
         self.prompt_tokens.len().saturating_sub(matched * block)
     }
 }
@@ -171,6 +177,8 @@ pub(crate) struct ActiveSequence {
     pub(crate) prompt_tokens: Vec<i32>,
     /// Optional APC prefix-cache key tokens (salted with negative IDs on multimodal spans).
     pub(crate) cache_key_tokens: Option<Vec<i32>>,
+    /// Domain-separated KV cache isolation scope.
+    pub(crate) cache_scope: xe_kv::CacheScope,
     /// Active staged multimodal payload retained until prompt prefill completes.
     pub(crate) multimodal: Option<MultimodalRequestPayload>,
     pub(crate) prefilled_tokens: usize,

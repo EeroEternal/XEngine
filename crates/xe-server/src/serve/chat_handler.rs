@@ -389,6 +389,7 @@ pub(super) async fn chat_completions_authorized(
             SubmitRequest {
                 prompt_tokens: prompt_ids,
                 cache_key_tokens,
+                cache_scope: xe_kv::CacheScope::default(),
                 multimodal: multimodal_payload,
                 max_new_tokens,
                 sampling,
@@ -727,6 +728,7 @@ pub(super) async fn chat_completions_authorized(
         SubmitRequest {
             prompt_tokens: prompt_ids,
             cache_key_tokens,
+            cache_scope: xe_kv::CacheScope::default(),
             multimodal: multimodal_payload,
             max_new_tokens,
             sampling,

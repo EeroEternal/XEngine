@@ -26,7 +26,11 @@ impl PrefixLease {
     /// Live leases sharing the same non-zero `leaf_node_id` with `!has_retained_blocks()`
     /// pin the same ancestor chain (`pin_count >= 2`), so their `block_ids()` are identical.
     pub fn leaf_node_id(&self) -> usize {
-        self.leaf_node
+        if self.matched_nodes == 0 {
+            0
+        } else {
+            self.leaf_node
+        }
     }
 
     pub fn matched_nodes(&self) -> usize {
@@ -87,13 +91,14 @@ impl Drop for PrefixLease {
         guard.nodes[self.leaf_node].leaf_pin_count =
             guard.nodes[self.leaf_node].leaf_pin_count.saturating_sub(1);
         let mut cursor = self.leaf_node;
-        while cursor != 0 {
+        while !guard.nodes[cursor].is_root {
             let tick = guard.next_tick();
             let parent = guard.nodes[cursor].parent;
             guard.unpin_node(cursor);
             guard.nodes[cursor].last_access_tick = tick;
             cursor = parent;
         }
+        guard.maybe_prune_empty_scope_root(cursor);
         self.leaf_node = 0;
     }
 }

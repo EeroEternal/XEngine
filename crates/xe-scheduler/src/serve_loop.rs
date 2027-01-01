@@ -88,6 +88,7 @@ pub fn spawn_with_state(
         page_block_tokens: geometry.page_block_tokens.max(1) as usize,
         max_pages_per_seq: geometry.max_pages_per_seq.max(1) as usize,
         kv_capacity,
+        multi_tenant_isolation: engine.multi_tenant_isolation(),
     };
     let loop_state = Arc::clone(&state);
     let loop_metrics = Arc::clone(&metrics);
@@ -253,6 +254,7 @@ fn run_loop(
             };
             match next_cmd {
                 Ok(LoopCommand::Submit(request, reply)) => {
+                    let request = *request;
                     let cur_state = EngineState::from_u8(state.load(Ordering::Acquire));
                     let sleep_pending = pending_power_ops
                         .iter()
@@ -273,6 +275,10 @@ fn run_loop(
                             cur_state
                         };
                         Err(SubmitError::Unavailable(unavailable))
+                    } else if engine.multi_tenant_isolation() && request.cache_scope.is_default() {
+                        Err(SubmitError::InvalidDemand(
+                            "multi-tenant mode requires a non-default cache scope".to_owned(),
+                        ))
                     } else if online.waiting.len() >= online.max_waiting {
                         metrics.rejected_overloaded.fetch_add(1, Ordering::Relaxed);
                         Err(SubmitError::Overloaded)
@@ -300,6 +306,7 @@ fn run_loop(
                             request_id: request_id as usize,
                             prompt_tokens: request.prompt_tokens,
                             cache_key_tokens: request.cache_key_tokens,
+                            cache_scope: request.cache_scope,
                             multimodal: request.multimodal,
                             target_output_len: request.max_new_tokens.max(1),
                             sampling: request.sampling,

@@ -29,7 +29,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::retention::{SharedKvRetentionTable, hash_key_u64, now_unix_ms};
 use crate::{
-    BlockLease, BlockPool, CacheGroupKind, HybridBlockAliasTable, kv_hash, plan_bounded_replay,
+    BlockLease, BlockPool, CacheGroupKind, CacheScope, HybridBlockAliasTable, kv_hash,
+    plan_bounded_replay,
 };
 
 /// Storage tier reported in [`KvCacheEvent`] for cross-replica routing (`nebula-router`).
@@ -161,6 +162,8 @@ impl std::error::Error for KvError {}
 
 struct PrefixNode {
     parent: usize,
+    is_root: bool,
+    scope_hash: [u8; 32],
     token_key: Box<[i32]>,
     block_hash: [u8; 32],
     depth_blocks: usize,
@@ -226,6 +229,8 @@ impl SwaSafeLru {
 struct PrefixTreeInner {
     block_tokens: usize,
     pages_per_node: usize,
+    hash_seed: String,
+    scope_roots: HashMap<[u8; 32], usize>,
     nodes: Vec<PrefixNode>,
     free_node_slots: Vec<usize>,
     cached_blocks: usize,
@@ -296,7 +301,7 @@ impl PrefixTreeInner {
     fn reconstruct_token_path(&self, leaf_idx: usize) -> Vec<i32> {
         let mut chain = Vec::new();
         let mut cur = leaf_idx;
-        while cur != 0 {
+        while !self.nodes[cur].is_root {
             chain.push(cur);
             cur = self.nodes[cur].parent;
         }
@@ -310,7 +315,7 @@ impl PrefixTreeInner {
 
     #[inline]
     fn pin_node(&mut self, idx: usize) {
-        debug_assert!(idx != 0);
+        debug_assert!(!self.nodes[idx].is_root);
         let node = &mut self.nodes[idx];
         if !node.evicted && node.pin_count == 0 {
             self.evictable_blocks = self.evictable_blocks.saturating_sub(1);
@@ -320,7 +325,7 @@ impl PrefixTreeInner {
 
     #[inline]
     fn unpin_node(&mut self, idx: usize) {
-        debug_assert!(idx != 0);
+        debug_assert!(!self.nodes[idx].is_root);
         let node = &mut self.nodes[idx];
         if node.pin_count > 0 {
             node.pin_count -= 1;
@@ -357,7 +362,10 @@ impl PrefixTreeInner {
                 .enumerate()
                 .skip(1)
                 .filter(|(_, node)| {
-                    !node.evicted && node.pin_count == 0 && node.children.is_empty()
+                    !node.is_root
+                        && !node.evicted
+                        && node.pin_count == 0
+                        && node.children.is_empty()
                 })
                 .min_by_key(|(idx, node)| {
                     let soft_pinned = self.is_soft_pinned(node);
@@ -396,6 +404,21 @@ impl PrefixTreeInner {
             let soft_pinned = self.is_soft_pinned(&self.nodes[victim_idx]);
             let victim_hit_count = self.nodes[victim_idx].hit_count;
             self.nodes[parent_idx].children.remove(&key);
+            if parent_idx != 0 {
+                let prune_root = {
+                    let parent = &self.nodes[parent_idx];
+                    parent.is_root
+                        && !parent.evicted
+                        && parent.children.is_empty()
+                        && parent.leaf_pin_count == 0
+                };
+                if prune_root {
+                    let scope_hash = self.nodes[parent_idx].scope_hash;
+                    self.scope_roots.remove(&scope_hash);
+                    self.nodes[parent_idx].evicted = true;
+                    self.free_node_slots.push(parent_idx);
+                }
+            }
             let lease = self.nodes[victim_idx].lease.take();
             let aux_lease = self.nodes[victim_idx].aux_lease.take();
             if aux_lease.is_some() {
@@ -499,6 +522,8 @@ impl PrefixTree {
         }
         let root = PrefixNode {
             parent: 0,
+            is_root: true,
+            scope_hash: CacheScope::default().scope_hash(),
             token_key: Box::new([]),
             block_hash: kv_hash::none_hash_for_seed(hash_seed),
             depth_blocks: 0,
@@ -518,6 +543,8 @@ impl PrefixTree {
             inner: Arc::new(Mutex::new(PrefixTreeInner {
                 block_tokens: block_tokens as usize,
                 pages_per_node,
+                hash_seed: hash_seed.to_owned(),
+                scope_roots: HashMap::new(),
                 nodes: vec![root],
                 free_node_slots: Vec::new(),
                 cached_blocks: 0,
@@ -721,93 +748,13 @@ impl PrefixTree {
     /// Inspect raw FULL-KV matched node count (ignoring SWA-window trim) so Host DRAM
     /// continuation lookups start strictly past already-resident HBM FULL blocks.
     pub fn peek_full_prefix_bounded(&self, tokens: &[i32], max_nodes: usize) -> usize {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let block_tokens = guard.block_tokens;
-        let mut current = 0usize;
-        let mut matched_nodes = 0usize;
-        for chunk in tokens.chunks_exact(block_tokens).take(max_nodes) {
-            let Some(&child_idx) = guard.nodes[current].children.get(chunk) else {
-                break;
-            };
-            matched_nodes += 1;
-            current = child_idx;
-        }
-        matched_nodes
+        self.peek_full_prefix_bounded_scoped(CacheScope::default(), tokens, max_nodes)
     }
 
     /// Inspect how many nodes and currently-unpinned nodes match up to `max_nodes` full
     /// `block_tokens` chunks without mutating `pin_count` or `last_access_tick`.
     pub fn peek_prefix_bounded(&self, tokens: &[i32], max_nodes: usize) -> (usize, usize) {
-        let guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let block_tokens = guard.block_tokens;
-        let mut current = 0usize;
-        let mut matched_nodes = 0usize;
-        let mut unpinned_matched_nodes = 0usize;
-        let mut chain: Vec<(usize, bool)> = Vec::new();
-        let mut saw_swa_invalid = false;
-        for chunk in tokens.chunks_exact(block_tokens).take(max_nodes) {
-            let Some(&child_idx) = guard.nodes[current].children.get(chunk) else {
-                break;
-            };
-            let child = &guard.nodes[child_idx];
-            let was_unpinned = child.pin_count == 0;
-            if !child.swa_valid {
-                saw_swa_invalid = true;
-            }
-            matched_nodes += 1;
-            if was_unpinned {
-                unpinned_matched_nodes += 1;
-            }
-            if guard.swa_safe_lru.is_some() || saw_swa_invalid || guard.requires_leaf_aux {
-                chain.push((child_idx, was_unpinned));
-            }
-            current = child_idx;
-        }
-        if let Some(&(leaf_idx, _)) = chain.last() {
-            if !guard.node_has_valid_swa(&guard.nodes[leaf_idx]) {
-                if guard.swa_branch_replay_blocks > 0 {
-                    let drop_n = guard.swa_branch_replay_blocks.min(chain.len());
-                    for _ in 0..drop_n {
-                        if let Some((_, was_unpinned)) = chain.pop() {
-                            matched_nodes -= 1;
-                            if was_unpinned {
-                                unpinned_matched_nodes -= 1;
-                            }
-                        }
-                    }
-                } else {
-                    while let Some(&(idx, was_unpinned)) = chain.last() {
-                        if guard.node_has_valid_swa(&guard.nodes[idx]) {
-                            break;
-                        }
-                        chain.pop();
-                        matched_nodes -= 1;
-                        if was_unpinned {
-                            unpinned_matched_nodes -= 1;
-                        }
-                    }
-                }
-            }
-        }
-        if guard.requires_leaf_aux {
-            while let Some(&(idx, was_unpinned)) = chain.last() {
-                if guard.nodes[idx].aux_lease.is_some() {
-                    break;
-                }
-                chain.pop();
-                matched_nodes -= 1;
-                if was_unpinned {
-                    unpinned_matched_nodes -= 1;
-                }
-            }
-        }
-        (matched_nodes, unpinned_matched_nodes)
+        self.peek_prefix_bounded_scoped(CacheScope::default(), tokens, max_nodes)
     }
 
     /// Match as many full `block_tokens` chunks from the start of `tokens` as exist in the tree,
@@ -819,17 +766,18 @@ impl PrefixTree {
     /// Match up to `max_nodes` full `block_tokens` chunks from the start of `tokens`,
     /// pinning every matched ancestor via the returned RAII [`PrefixLease`].
     pub fn match_prefix_bounded(&self, tokens: &[i32], max_nodes: usize) -> PrefixLease {
-        self.match_prefix_bounded_inner(tokens, max_nodes, true)
+        self.match_prefix_bounded_scoped(CacheScope::default(), tokens, max_nodes)
     }
 
     /// Match up to `max_nodes` full `block_tokens` chunks ignoring SWA window trimming
     /// (used strictly as the base lease when attaching reloaded Host DRAM blocks).
     pub fn match_full_prefix_bounded(&self, tokens: &[i32], max_nodes: usize) -> PrefixLease {
-        self.match_prefix_bounded_inner(tokens, max_nodes, false)
+        self.match_full_prefix_bounded_scoped(CacheScope::default(), tokens, max_nodes)
     }
 
     fn match_prefix_bounded_inner(
         &self,
+        scope: CacheScope,
         tokens: &[i32],
         max_nodes: usize,
         enforce_swa_gate: bool,
@@ -839,7 +787,8 @@ impl PrefixTree {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let block_tokens = guard.block_tokens;
-        let mut current = 0usize;
+        let root_idx = guard.get_or_create_scope_root(scope);
+        let mut current = root_idx;
         let mut block_ids = Vec::new();
         let mut matched_nodes = 0usize;
         let mut leaf_aux_id = None;
@@ -931,7 +880,7 @@ impl PrefixTree {
                             .and_then(|lease| lease.ids().first().copied());
                         leaf_aux_id = node.aux_lease.as_ref().map(|aux| aux.ids()[0]);
                     } else {
-                        current = 0;
+                        current = root_idx;
                         leaf_anchor_block_id = None;
                         leaf_aux_id = None;
                     }
@@ -939,7 +888,10 @@ impl PrefixTree {
             }
         }
 
-        if guard.requires_leaf_aux && current != 0 && guard.nodes[current].aux_lease.is_none() {
+        if guard.requires_leaf_aux
+            && !guard.nodes[current].is_root
+            && guard.nodes[current].aux_lease.is_none()
+        {
             while let Some(&(idx, n_ids)) = matched_chain.last() {
                 if guard.nodes[idx].aux_lease.is_some() {
                     break;
@@ -958,7 +910,7 @@ impl PrefixTree {
                     .and_then(|lease| lease.ids().first().copied());
                 leaf_aux_id = node.aux_lease.as_ref().map(|aux| aux.ids()[0]);
             } else {
-                current = 0;
+                current = root_idx;
                 leaf_anchor_block_id = None;
                 leaf_aux_id = None;
             }
@@ -1226,8 +1178,11 @@ impl PrefixTree {
                     0
                 };
                 let key: Box<[i32]> = chunk.into();
+                let parent_scope_hash = guard.nodes[current].scope_hash;
                 let node = PrefixNode {
                     parent: current,
+                    is_root: false,
+                    scope_hash: parent_scope_hash,
                     token_key: key.clone(),
                     block_hash: node_hash,
                     depth_blocks,
@@ -1246,7 +1201,7 @@ impl PrefixTree {
                 let child_idx = guard.alloc_node(node);
                 let parent_node = &mut guard.nodes[current];
                 parent_node.children.insert(key, child_idx);
-                if current != 0 && parent_node.children.len() > 1 {
+                if !parent_node.is_root && parent_node.children.len() > 1 {
                     parent_node.was_branch = true;
                 }
                 guard.cached_blocks += 1;
@@ -1343,7 +1298,8 @@ impl PrefixTree {
                 .enumerate()
                 .skip(1)
                 .filter(|(_, node)| {
-                    !node.evicted
+                    !node.is_root
+                        && !node.evicted
                         && node.aux_lease.is_some()
                         && node.leaf_pin_count == 0
                         && node.children.len() == 1
@@ -1421,6 +1377,7 @@ impl PrefixTree {
 }
 
 mod manager;
+mod scope_roots;
 pub use self::manager::{KvCacheManager, PrefillSchedule, PrefixLease, RequestKvHandle};
 
 #[cfg(test)]
