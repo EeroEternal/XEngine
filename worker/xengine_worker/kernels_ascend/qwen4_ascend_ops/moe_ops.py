@@ -23,7 +23,9 @@ import torch
 from xengine_worker.kernels_ascend.dsv41_ascend_ops import (
     cast_weight_nz,
     get_ascend_ops_extension,
+    last_ascendc_error,
 )
+from xengine_worker.kernels_ascend.jit_build import ascendc_ops_env_enabled
 
 
 from xengine_worker.kernels_ascend.qwen4_ascend_ops.bridge_qsa_moe import Qwen4AscendOps
@@ -129,23 +131,42 @@ def pack_qwen4_prequant_w8a8_nz(
 
 
 def get_qwen4_ascend_ops(
-    *, force_rebuild: bool = False, aot_ops_lib: str = ""
+    *,
+    force_rebuild: bool = False,
+    aot_ops_lib: str = "",
+    allow_build: bool | None = None,
 ) -> Qwen4AscendOps:
     """Return the singleton `Qwen4AscendOps` bound to `libxengine_ascend_ops.so`."""
     global _QWEN4_OPS_BRIDGE, _QWEN4_OPS_AOT_PATH
     if _QWEN4_OPS_BRIDGE is not None and not force_rebuild:
         if not aot_ops_lib or str(aot_ops_lib) == _QWEN4_OPS_AOT_PATH:
             return _QWEN4_OPS_BRIDGE
-    ext = get_ascend_ops_extension(force_rebuild=force_rebuild, aot_ops_lib=aot_ops_lib)
+    ext = get_ascend_ops_extension(
+        force_rebuild=force_rebuild,
+        aot_ops_lib=aot_ops_lib,
+        allow_build=allow_build,
+    )
     if ext is None:
+        detail = last_ascendc_error()
+        suffix = f": {detail}" if detail else ""
         raise RuntimeError(
-            "Failed to build/load libxengine_ascend_ops.so for Qwen4AscendStepRunner"
+            f"Failed to build/load libxengine_ascend_ops.so for Qwen4AscendStepRunner{suffix}"
         )
     if not aot_ops_lib and not hasattr(ext._lib, "xengine_launch_qwen4_gdn_conv1d_prefill"):
-        ext = get_ascend_ops_extension(force_rebuild=True)
-        if ext is None or not hasattr(ext._lib, "xengine_launch_qwen4_qsa_gather_sparse_kv"):
+        effective_allow_build = (
+            ascendc_ops_env_enabled() if allow_build is None else bool(allow_build)
+        )
+        if not effective_allow_build:
             raise RuntimeError(
-                "libxengine_ascend_ops.so is missing Qwen4 symbols even after rebuild"
+                "libxengine_ascend_ops.so is missing Qwen4 symbols and JIT rebuild is disabled "
+                "(allow_build=False or XENGINE_ASCEND_ENABLE_ASCENDC_OPS=0)"
+            )
+        ext = get_ascend_ops_extension(force_rebuild=True, allow_build=allow_build)
+        if ext is None or not hasattr(ext._lib, "xengine_launch_qwen4_qsa_gather_sparse_kv"):
+            detail = last_ascendc_error()
+            suffix = f": {detail}" if detail else ""
+            raise RuntimeError(
+                f"libxengine_ascend_ops.so is missing Qwen4 symbols even after rebuild{suffix}"
             )
     _QWEN4_OPS_BRIDGE = Qwen4AscendOps(ext._lib)
     _QWEN4_OPS_AOT_PATH = str(aot_ops_lib)

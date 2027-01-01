@@ -147,18 +147,84 @@ echo "[xengine-aot] CANN_ROOT=${CANN_ROOT}"
 echo "[xengine-aot] CANN_VERSION=${CANN_VERSION:-unknown} CANN_MAJOR=${CANN_MAJOR:-none}"
 echo "[xengine-aot] BUILD_DIR=${BUILD_DIR}"
 
-cmake -B "${BUILD_DIR}" -S "${CSRC_DIR}" \
+# Sanitize CC/CXX so nested CANN CMake C-compiler checks never receive a C++ driver (#159).
+RESOLVED_CC=""
+RESOLVED_CXX=""
+while IFS='=' read -r k v; do
+    case "${k}" in
+        CC) RESOLVED_CC="${v}" ;;
+        CXX) RESOLVED_CXX="${v}" ;;
+    esac
+done < <("${PYTHON_BIN}" - "${REPO_ROOT}/worker" <<'PYEOF'
+import sys
+sys.path.insert(0, sys.argv[1])
+from xengine_worker.kernels_ascend.jit_build import resolve_cmake_compilers
+
+c_cc, cxx_cc = resolve_cmake_compilers()
+if c_cc:
+    print(f"CC={c_cc}")
+if cxx_cc:
+    print(f"CXX={cxx_cc}")
+PYEOF
+)
+
+CMAKE_COMPILER_ARGS=()
+if [[ -n "${RESOLVED_CC}" ]]; then
+    export CC="${RESOLVED_CC}"
+    CMAKE_COMPILER_ARGS+=("-DCMAKE_C_COMPILER=${RESOLVED_CC}")
+else
+    unset CC || true
+fi
+if [[ -n "${RESOLVED_CXX}" ]]; then
+    export CXX="${RESOLVED_CXX}"
+    CMAKE_COMPILER_ARGS+=("-DCMAKE_CXX_COMPILER=${RESOLVED_CXX}")
+fi
+
+# Stage csrc into a dot-free directory if resolved source/build path has a dot-prefixed
+# component (CANN Python 3.7 glob.glob('**/*.o', recursive=True) skips dot-dirs -> TooFewObj).
+EFFECTIVE_CSRC="$(readlink -f "${CSRC_DIR}" 2>/dev/null || echo "${CSRC_DIR}")"
+EFFECTIVE_BUILD="$(readlink -f "${BUILD_DIR}" 2>/dev/null || echo "${BUILD_DIR}")"
+STAGE_TMP_ROOT=""
+cleanup_stage() {
+    if [[ -n "${STAGE_TMP_ROOT}" && -d "${STAGE_TMP_ROOT}" ]]; then
+        rm -rf "${STAGE_TMP_ROOT}"
+    fi
+}
+trap cleanup_stage EXIT
+
+if [[ "${EFFECTIVE_CSRC}" == *"/."* || "${EFFECTIVE_BUILD}" == *"/."* ]]; then
+    STAGE_BASE="${TMPDIR:-/tmp}"
+    STAGE_BASE="$(readlink -f "${STAGE_BASE}" 2>/dev/null || echo "${STAGE_BASE}")"
+    if [[ "${STAGE_BASE}" == *"/."* || ! -w "${STAGE_BASE}" ]]; then
+        STAGE_BASE="/tmp"
+    fi
+    STAGE_TMP_ROOT="$(mktemp -d "${STAGE_BASE%/}/xengine-ascend-aot-XXXXXX")"
+    EFFECTIVE_CSRC="${STAGE_TMP_ROOT}/csrc"
+    EFFECTIVE_BUILD="${STAGE_TMP_ROOT}/build"
+    mkdir -p "${EFFECTIVE_CSRC}" "${EFFECTIVE_BUILD}"
+    tar -C "${CSRC_DIR}" --exclude='./build' --exclude='./.*' -cf - . | tar -C "${EFFECTIVE_CSRC}" -xf -
+    echo "[xengine-aot] Staged dot-path csrc -> ${EFFECTIVE_CSRC} (build -> ${EFFECTIVE_BUILD})"
+fi
+
+cmake -B "${EFFECTIVE_BUILD}" -S "${EFFECTIVE_CSRC}" \
     -DCMAKE_BUILD_TYPE=Release \
     -DSOC_VERSION="${SOC_VERSION}" \
     -DASCEND_CANN_PACKAGE_PATH="${CANN_ROOT}" \
-    -DASCEND_PYTHON_EXECUTABLE="${PYTHON_BIN}"
+    -DASCEND_PYTHON_EXECUTABLE="${PYTHON_BIN}" \
+    "${CMAKE_COMPILER_ARGS[@]}"
 
-cmake --build "${BUILD_DIR}" -j "${JOBS}"
+cmake --build "${EFFECTIVE_BUILD}" -j "${JOBS}"
+
+BUILT_SO="${EFFECTIVE_BUILD}/libxengine_ascend_ops.so"
+if [[ ! -f "${BUILT_SO}" ]]; then
+    echo "ERROR: expected output missing: ${BUILT_SO}" >&2
+    exit 1
+fi
 
 SO_PATH="${BUILD_DIR}/libxengine_ascend_ops.so"
-if [[ ! -f "${SO_PATH}" ]]; then
-    echo "ERROR: expected output missing: ${SO_PATH}" >&2
-    exit 1
+if [[ "${EFFECTIVE_BUILD}" != "$(readlink -f "${BUILD_DIR}" 2>/dev/null || echo "${BUILD_DIR}")" ]]; then
+    cp -f "${BUILT_SO}" "${SO_PATH}.tmp"
+    mv -f "${SO_PATH}.tmp" "${SO_PATH}"
 fi
 
 echo "[xengine-aot] Built $(ls -lh "${SO_PATH}" | awk '{print $5}') -> ${SO_PATH}"

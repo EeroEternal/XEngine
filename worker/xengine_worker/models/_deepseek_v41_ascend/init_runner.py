@@ -151,9 +151,14 @@ class _DeepSeekV41InitMixin:
         # Build/load custom Ascend C kernels on rank 0 first if enabled.
         ascend_ops.set_ascend_no_aclnn_mode(self.ascend_cfg.no_aclnn)
         if self.ascend_cfg.enable_ascendc_ops and self.rank == 0:
-            ascend_ops.get_ascend_ops_extension(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
+            ascend_ops.get_ascend_ops_extension(
+                aot_ops_lib=self.ascend_cfg.aot_ops_lib,
+                allow_build=self.ascend_cfg.enable_ascendc_ops,
+            )
             self._op_dispatch = ascend_ops.get_ascend_op_dispatch(
-                refresh=True, aot_ops_lib=self.ascend_cfg.aot_ops_lib
+                refresh=True,
+                aot_ops_lib=self.ascend_cfg.aot_ops_lib,
+                allow_build=self.ascend_cfg.enable_ascendc_ops,
             )
             from xengine_worker.kernels_ascend.aclrt_runtime import probe_ascend_capabilities
 
@@ -174,15 +179,25 @@ class _DeepSeekV41InitMixin:
         )
         if self.world_size > 1 and self.hccl_group is not None:
             dist.barrier(group=self.hccl_group)
+        if self.ascend_cfg.enable_ascendc_ops and self.rank != 0:
+            ascend_ops.get_ascend_ops_extension(
+                aot_ops_lib=self.ascend_cfg.aot_ops_lib,
+                allow_build=False,
+            )
         if (
             self.ascend_cfg.enable_ascendc_ops
-            and not ascend_ops.is_ascendc_available()
+            and not ascend_ops.is_ascendc_available(
+                aot_ops_lib=self.ascend_cfg.aot_ops_lib,
+                allow_build=False,
+            )
             and not ascend_ops.mega_moe_uses_mxfp4()
         ):
+            detail = ascend_ops.last_ascendc_error()
+            cause = f" Cause: {detail}" if detail else ""
             raise RuntimeError(
                 "XENGINE_ASCEND_ENABLE_ASCENDC_OPS is enabled but custom Ascend C kernel library "
                 "failed to load; refusing silent FP32 vector fallback "
-                "(set XENGINE_ASCEND_ENABLE_ASCENDC_OPS=0 to explicitly opt out)."
+                f"(set XENGINE_ASCEND_ENABLE_ASCENDC_OPS=0 to explicitly opt out).{cause}"
             )
         if self.ep_size > 1 and self.hccl_group is not None:
             tp_groups = [
@@ -199,10 +214,10 @@ class _DeepSeekV41InitMixin:
         else:
             self.tp_group = self.hccl_group
             self.dp_group = None
-        if self.ascend_cfg.enable_ascendc_ops and self.rank != 0:
-            ascend_ops.get_ascend_ops_extension(aot_ops_lib=self.ascend_cfg.aot_ops_lib)
         self._op_dispatch = ascend_ops.get_ascend_op_dispatch(
-            refresh=True, aot_ops_lib=self.ascend_cfg.aot_ops_lib
+            refresh=True,
+            aot_ops_lib=self.ascend_cfg.aot_ops_lib,
+            allow_build=False,
         )
 
         # Parse DeepSeek-V4.1 config.json
@@ -884,12 +899,20 @@ class _DeepSeekV41InitMixin:
             free_b, tot_b = torch.npu.mem_get_info(self.device)
             n_dec = len(self.decode_graphs) + len(self.decode_graphs_by_tier)
             n_ver = len(self.verify_graphs_by_tier)
+            ascendc_avail = ascend_ops.is_ascendc_available(
+                aot_ops_lib=self.ascend_cfg.aot_ops_lib,
+                allow_build=False,
+            )
+            ascendc_err = "" if ascendc_avail else ascend_ops.last_ascendc_error()
+            ascendc_err_field = (
+                f", ascendc_err={ascendc_err.splitlines()[0]!r}" if ascendc_err else ""
+            )
             print(
                 f"DeepSeekV41AscendStepRunner ready in {time.monotonic() - t0:.2f}s "
                 f"(world={self.world_size}, tp={self.tp_size}, ep={self.ep_size}, "
                 f"dp_attn={int(self.use_dp_attn)}, hccl={self.ascend_cfg.hccl_op_expansion_mode}, "
                 f"dspark={int(self.dspark_enabled)}, "
-                f"layers={self.num_layers}, ascendc={ascend_ops.is_ascendc_available()}, "
+                f"layers={self.num_layers}, ascendc={ascendc_avail}{ascendc_err_field}, "
                 f"megamoe={int(self._mega_moe_enabled)}, "
                 f"megaw4a8={int(self._mega_w4a8_enabled)}, "
                 f"megamxfp4={int(self._mega_mxfp4_enabled)}, "
