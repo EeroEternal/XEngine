@@ -551,3 +551,141 @@ def test_qwen4_ascend_non_packed_prefill_mtp_reads_back_cpu_slot_and_tts_views()
     assert mtp.row_seq_ids_npu[:8].tolist() == [0, 0, 0, 1, 1, 1, 1, 1]
     assert mtp.tokens_npu[2].item() == 701
     assert mtp.tokens_npu[7].item() == 702
+
+
+def test_all_slot_penalty_state_calls_match_init_signature() -> None:
+    """AST ratchet (#179): every SlotPenaltyState(...) call must match sampler.SlotPenaltyState.__init__."""
+    worker_root = _MODELS_DIR.parent
+    sampler_tree = ast.parse((worker_root / "sampler.py").read_text(encoding="utf-8"))
+    init_node: ast.FunctionDef | None = None
+    for node in sampler_tree.body:
+        if isinstance(node, ast.ClassDef) and node.name == "SlotPenaltyState":
+            for item in node.body:
+                if isinstance(item, ast.FunctionDef) and item.name == "__init__":
+                    init_node = item
+                    break
+    assert init_node is not None, "SlotPenaltyState.__init__ not found in sampler.py"
+
+    # Parameters after `self`
+    pos_params = [a.arg for a in init_node.args.args[1:]]
+    kwonly_params = [a.arg for a in init_node.args.kwonlyargs]
+    kwonly_required = {
+        a.arg
+        for a, default in zip(init_node.args.kwonlyargs, init_node.args.kw_defaults, strict=True)
+        if default is None
+    }
+    valid_names = set(pos_params) | set(kwonly_params)
+
+    checked_calls = 0
+    violations: list[str] = []
+    for py_path in sorted(worker_root.rglob("*.py")):
+        tree = ast.parse(py_path.read_text(encoding="utf-8"), filename=str(py_path))
+        rel = py_path.relative_to(worker_root)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn = node.func
+            is_target = (isinstance(fn, ast.Name) and fn.id == "SlotPenaltyState") or (
+                isinstance(fn, ast.Attribute) and fn.attr == "SlotPenaltyState"
+            )
+            if not is_target:
+                continue
+            checked_calls += 1
+            if any(isinstance(a, ast.Starred) for a in node.args) or any(
+                kw.arg is None for kw in node.keywords
+            ):
+                continue
+            kw_names = [kw.arg for kw in node.keywords if kw.arg is not None]
+            if len(node.args) > len(pos_params):
+                violations.append(
+                    f"{rel}:{node.lineno} passes {len(node.args)} positional args "
+                    f"(max {len(pos_params)}: {pos_params})"
+                )
+            unknown = [k for k in kw_names if k not in valid_names]
+            if unknown:
+                violations.append(f"{rel}:{node.lineno} passes unknown kwargs {unknown}")
+            missing_kwonly = sorted(kwonly_required - set(kw_names))
+            if missing_kwonly:
+                violations.append(
+                    f"{rel}:{node.lineno} missing required keyword-only args {missing_kwonly}"
+                )
+
+    assert checked_calls >= 10, f"expected >=10 SlotPenaltyState call sites, found {checked_calls}"
+    assert not violations, (
+        "[XEngine-PenaltyState-01] SlotPenaltyState constructor call mismatch "
+        "| passing stale positional args (e.g. vocab_size) crashes worker steps on first penalty request "
+        "| Fix: call `SlotPenaltyState(self.max_seqs, device=self.device)`.\n"
+        + "\n".join(f"  - {v}" for v in violations)
+    )
+
+
+def test_qwen4_ascend_apply_stochastic_sampling_lazy_initializes_penalty_state() -> None:
+    """Runtime regression (#179): lazy SlotPenaltyState init on first penalty step must not raise TypeError."""
+    torch = pytest.importorskip("torch")
+    from xengine_worker.models.qwen4_ascend import Qwen4AscendStepRunner
+    from xengine_worker.sampler import SlotPenaltyState
+
+    runner = object.__new__(Qwen4AscendStepRunner)
+    sc = 8
+    runner.device = torch.device("cpu")
+    runner.max_seqs = 4
+    runner.cfg = SimpleNamespace(vocab_size=16)
+    runner.world_size = 1
+    runner.hccl_group = None
+    runner._penalty_state = None
+    runner._samp_temp_cpu = torch.zeros(sc, dtype=torch.float32)
+    runner._samp_top_p_cpu = torch.ones(sc, dtype=torch.float32)
+    runner._samp_top_k_cpu = torch.zeros(sc, dtype=torch.int32)
+    runner._samp_seed_cpu = torch.zeros(sc, dtype=torch.int64)
+    runner._samp_temp_np = runner._samp_temp_cpu.numpy()
+    runner._samp_top_p_np = runner._samp_top_p_cpu.numpy()
+    runner._samp_top_k_np = runner._samp_top_k_cpu.numpy()
+    runner._samp_seed_np = runner._samp_seed_cpu.numpy()
+    runner._samp_temp_npu = torch.zeros(sc, dtype=torch.float32)
+    runner._samp_top_p_npu = torch.ones(sc, dtype=torch.float32)
+    runner._samp_top_k_npu = torch.zeros(sc, dtype=torch.int32)
+    runner._samp_seed_npu = torch.zeros(sc, dtype=torch.int64)
+    runner._samp_slots_cpu = torch.zeros(sc, dtype=torch.int64)
+    runner._samp_pres_cpu = torch.zeros(sc, dtype=torch.float32)
+    runner._samp_freq_cpu = torch.zeros(sc, dtype=torch.float32)
+    runner._samp_reset_cpu = torch.zeros(sc, dtype=torch.uint8)
+    runner._samp_slots_np = runner._samp_slots_cpu.numpy()
+    runner._samp_pres_np = runner._samp_pres_cpu.numpy()
+    runner._samp_freq_np = runner._samp_freq_cpu.numpy()
+    runner._samp_reset_np = runner._samp_reset_cpu.numpy()
+    runner._samp_slots_npu = torch.zeros(sc, dtype=torch.int64)
+    runner._samp_pres_npu = torch.zeros(sc, dtype=torch.float32)
+    runner._samp_freq_npu = torch.zeros(sc, dtype=torch.float32)
+    runner._samp_reset_npu = torch.zeros(sc, dtype=torch.uint8)
+    runner.out_tokens_npu = torch.zeros((sc, 2), dtype=torch.int32)
+    runner.out_logprobs_npu = torch.zeros((sc, 2), dtype=torch.int32)
+
+    plan = SimpleNamespace(
+        parity=0,
+        temperatures=lambda n: np.array([0.0], dtype=np.float32)[:n],
+        top_p=lambda n: np.array([1.0], dtype=np.float32)[:n],
+        top_k=lambda n: np.array([0], dtype=np.int32)[:n],
+        rng_seeds=lambda n: np.array([42], dtype=np.int64)[:n],
+        presence_penalties=lambda n: np.array([5.0], dtype=np.float32)[:n],
+        frequency_penalties=lambda n: np.array([1.0], dtype=np.float32)[:n],
+        penalty_reset_mask=lambda n: np.array([0], dtype=np.uint8)[:n],
+        admission_ids=lambda: np.array([101, 0, 0, 0], dtype=np.int64),
+    )
+    logits = torch.zeros((1, 16), dtype=torch.float32)
+    logits[0, 3] = 4.0
+    logits[0, 5] = 3.5
+    sample_slots = np.array([0], dtype=np.int32)
+
+    # First step lazily initializes SlotPenaltyState and picks token 3.
+    runner._apply_stochastic_sampling(
+        plan, logits.clone(), 1, use_penalty=True, use_logit_mask=False, sample_slots_np=sample_slots
+    )
+    assert isinstance(runner._penalty_state, SlotPenaltyState)
+    assert runner._penalty_state.max_seqs == 4
+    assert int(runner.out_tokens_npu[0, 0].item()) == 3
+
+    # Second step with strong presence+frequency penalty demotes token 3 and picks token 5.
+    runner._apply_stochastic_sampling(
+        plan, logits.clone(), 1, use_penalty=True, use_logit_mask=False, sample_slots_np=sample_slots
+    )
+    assert int(runner.out_tokens_npu[0, 0].item()) == 5
