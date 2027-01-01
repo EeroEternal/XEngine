@@ -1193,6 +1193,110 @@ async fn admin_drain_keeps_health_200_and_metrics_live() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn request_drain_cas_preserves_terminal_faulted_and_handles_starting_and_sleeping() {
+    // 1) Deterministic TOCTOU race: `ServeLoop` flips shared phase to `Faulted` after
+    //    `request_drain` observes `Ready` and before CAS commits -> `Faulted` MUST win.
+    {
+        let phase = AtomicU8::new(EngineState::Ready as u8);
+        let mut injected = false;
+        let result = transition_phase_to_draining_with(&phase, |observed| {
+            if !injected {
+                assert_eq!(observed, EngineState::Ready);
+                injected = true;
+                phase.store(EngineState::Faulted as u8, Ordering::Release);
+            }
+        });
+        assert_eq!(result, EngineState::Faulted);
+        assert_eq!(
+            EngineState::from_u8(phase.load(Ordering::Acquire)),
+            EngineState::Faulted
+        );
+    }
+
+    // 2) Deterministic CAS retry: concurrent `Wake` flips `Sleeping -> Ready` before CAS
+    //    commits -> loop retries and cleanly transitions `Ready -> Draining`.
+    {
+        let phase = AtomicU8::new(EngineState::Sleeping as u8);
+        let mut injected = false;
+        let result = transition_phase_to_draining_with(&phase, |observed| {
+            if !injected {
+                assert_eq!(observed, EngineState::Sleeping);
+                injected = true;
+                phase.store(EngineState::Ready as u8, Ordering::Release);
+            }
+        });
+        assert_eq!(result, EngineState::Draining);
+        assert_eq!(
+            EngineState::from_u8(phase.load(Ordering::Acquire)),
+            EngineState::Draining
+        );
+    }
+
+    // 3) End-to-end HTTP: once a launched engine faults, `POST /admin/drain` MUST NOT
+    //    overwrite `Faulted` to `Draining` and `/health` MUST stay `503 faulted`.
+    {
+        let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript {
+            tokens: vec![1, 2],
+            fail_after: Some(1),
+            ..Default::default()
+        });
+        let state = test_state(EngineState::Ready, Some(handle.clone()));
+        let addr = spawn_server(state.clone()).await;
+
+        let req_body = chat_body("hi", false, r#","max_tokens":4"#);
+        let (chat_code, _, _) = tokio::task::spawn_blocking(move || {
+            http(addr, "POST", "/v1/chat/completions", Some(&req_body), &[])
+        })
+        .await
+        .expect("join");
+        assert_eq!(chat_code, 503);
+        assert_eq!(state.phase(), EngineState::Faulted);
+
+        let (drain_code, _, drain_body) =
+            tokio::task::spawn_blocking(move || http(addr, "POST", "/admin/drain", None, &[]))
+                .await
+                .expect("join");
+        assert_eq!(drain_code, 503);
+        assert!(drain_body.contains("engine_faulted"), "{drain_body}");
+        assert_eq!(state.phase(), EngineState::Faulted);
+        assert_eq!(request_drain(&state), EngineState::Faulted);
+
+        let (health_code, _, health_body) =
+            tokio::task::spawn_blocking(move || http(addr, "GET", "/health", None, &[]))
+                .await
+                .expect("join");
+        assert_eq!(health_code, 503);
+        assert!(health_body.contains("faulted"), "{health_body}");
+
+        handle.shutdown();
+        let _ = handle.join(Duration::from_secs(2));
+    }
+
+    // 4) Startup `Starting` drain (`handle == None`) + `Sleeping` drain both transition cleanly.
+    {
+        let starting_state = test_state(EngineState::Starting, None);
+        assert_eq!(request_drain(&starting_state), EngineState::Draining);
+        assert_eq!(starting_state.phase(), EngineState::Draining);
+        let launched = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+        publish_launched_handle(&starting_state, launched.clone());
+        assert_eq!(starting_state.phase(), EngineState::Draining);
+        assert_eq!(launched.state(), EngineState::Draining);
+        launched.shutdown();
+        let _ = launched.join(Duration::from_secs(2));
+
+        let sleeping_handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript::default());
+        sleeping_handle.sleep(1).expect("sleep ok");
+        assert_eq!(sleeping_handle.state(), EngineState::Sleeping);
+        let sleeping_state = test_state(EngineState::Sleeping, Some(sleeping_handle.clone()));
+        assert_eq!(request_drain(&sleeping_state), EngineState::Draining);
+        assert_eq!(sleeping_state.phase(), EngineState::Draining);
+        assert_eq!(sleeping_handle.state(), EngineState::Draining);
+        sleeping_handle.shutdown();
+        let _ = sleeping_handle.join(Duration::from_secs(2));
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_stream_and_stream_stop_string_cancels_backend_and_emits_choices_empty_usage() {
     let handle = xe_scheduler::spawn_mock(xe_scheduler::MockScript {
         tokens: vec![1, 2, 3], // decodes to "hello world !"
