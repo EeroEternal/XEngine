@@ -179,9 +179,17 @@ class _DeepSeekV41InitMixin:
         )
         if self.world_size > 1 and self.hccl_group is not None:
             dist.barrier(group=self.hccl_group)
+        if self.ascend_cfg.enable_ascendc_ops and self.rank != 0:
+            ascend_ops.get_ascend_ops_extension(
+                aot_ops_lib=self.ascend_cfg.aot_ops_lib,
+                allow_build=False,
+            )
         if (
             self.ascend_cfg.enable_ascendc_ops
-            and not ascend_ops.is_ascendc_available(allow_build=False)
+            and not ascend_ops.is_ascendc_available(
+                aot_ops_lib=self.ascend_cfg.aot_ops_lib,
+                allow_build=False,
+            )
             and not ascend_ops.mega_moe_uses_mxfp4()
         ):
             detail = ascend_ops.last_ascendc_error()
@@ -206,15 +214,10 @@ class _DeepSeekV41InitMixin:
         else:
             self.tp_group = self.hccl_group
             self.dp_group = None
-        if self.ascend_cfg.enable_ascendc_ops and self.rank != 0:
-            ascend_ops.get_ascend_ops_extension(
-                aot_ops_lib=self.ascend_cfg.aot_ops_lib,
-                allow_build=self.ascend_cfg.enable_ascendc_ops,
-            )
         self._op_dispatch = ascend_ops.get_ascend_op_dispatch(
             refresh=True,
             aot_ops_lib=self.ascend_cfg.aot_ops_lib,
-            allow_build=self.ascend_cfg.enable_ascendc_ops,
+            allow_build=False,
         )
 
         # Parse DeepSeek-V4.1 config.json
@@ -896,7 +899,10 @@ class _DeepSeekV41InitMixin:
             free_b, tot_b = torch.npu.mem_get_info(self.device)
             n_dec = len(self.decode_graphs) + len(self.decode_graphs_by_tier)
             n_ver = len(self.verify_graphs_by_tier)
-            ascendc_avail = ascend_ops.is_ascendc_available(allow_build=False)
+            ascendc_avail = ascend_ops.is_ascendc_available(
+                aot_ops_lib=self.ascend_cfg.aot_ops_lib,
+                allow_build=False,
+            )
             ascendc_err = "" if ascendc_avail else ascend_ops.last_ascendc_error()
             ascendc_err_field = (
                 f", ascendc_err={ascendc_err.splitlines()[0]!r}" if ascendc_err else ""

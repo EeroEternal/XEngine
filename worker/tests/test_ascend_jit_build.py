@@ -142,6 +142,7 @@ def test_enable_ascendc_ops_false_never_invokes_subprocess_run(
     ext_mod = _import_ext_and_gemm_with_mock_torch(monkeypatch)
     monkeypatch.setattr(ext_mod, "_ASCEND_EXT", None)
     monkeypatch.setattr(ext_mod, "_ASCEND_EXT_TRIED", False)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_FAILED_PROBE", None)
     monkeypatch.setattr(ext_mod, "_ASCEND_EXT_ERROR", "")
     monkeypatch.setattr(ext_mod, "_ASCEND_EXT_PATH", "")
     monkeypatch.setattr(ext_mod, "_ASCEND_OP_DISPATCH", None)
@@ -173,9 +174,133 @@ def test_enable_ascendc_ops_false_never_invokes_subprocess_run(
     # 2) Explicit allow_build=False suppresses build even when env switch is enabled.
     monkeypatch.setenv("XENGINE_ASCEND_ENABLE_ASCENDC_OPS", "1")
     monkeypatch.setattr(ext_mod, "_ASCEND_EXT_TRIED", False)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_FAILED_PROBE", None)
     assert ext_mod.get_ascend_ops_extension(allow_build=False) is None
     assert ext_mod.get_ascend_op_dispatch(refresh=True, allow_build=False).has_aot_ext is False
     assert ext_mod.is_ascendc_available(allow_build=False) is False
+    assert calls == []
+
+
+def test_disabled_build_caches_negative_probe_and_supports_custom_aot_multi_rank(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ext_mod = _import_ext_and_gemm_with_mock_torch(monkeypatch)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT", None)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_TRIED", False)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_FAILED_PROBE", None)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_ERROR", "")
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_PATH", "")
+    monkeypatch.setattr(ext_mod, "_ASCEND_OP_DISPATCH", None)
+    monkeypatch.delenv("XENGINE_ASCEND_ENABLE_ASCENDC_OPS", raising=False)
+
+    custom_so = tmp_path / "custom_aot" / "libxengine_ascend_ops.so"
+    custom_so.parent.mkdir(parents=True)
+    custom_so.write_bytes(b"fake-so")
+
+    import xengine_worker.kernels_ascend.aclrt_runtime as aclrt_mod
+
+    probe_calls: list[str] = []
+
+    def _resolve(*, explicit_path: str = "", **_kw):
+        probe_calls.append(explicit_path)
+        if explicit_path and Path(explicit_path) == custom_so:
+            return custom_so
+        return None
+
+    class _FakeBridge:
+        def __init__(self, so_path: Path) -> None:
+            self.so_path = so_path
+            self._lib = types.SimpleNamespace()
+
+    monkeypatch.setattr(aclrt_mod, "resolve_aot_ops_library", _resolve)
+    monkeypatch.setattr(aclrt_mod, "detect_cann_version", lambda: "9.0.1")
+    monkeypatch.setattr(ext_mod, "_AscendCOpsBridge", _FakeBridge)
+    monkeypatch.setattr(ext_mod, "_detect_soc_version", lambda: "Ascend910_9362")
+    monkeypatch.setattr(
+        ext_mod.subprocess,
+        "run",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("unexpected subprocess.run")),
+    )
+
+    # 1) Repeated hot-path allow_build=False calls with no default .so probe disk only once.
+    for _ in range(10):
+        assert ext_mod.get_ascend_ops_extension(allow_build=False) is None
+    assert probe_calls == [""]
+
+    # 2) Explicit custom aot_ops_lib bypasses the empty-path negative cache and loads cleanly
+    #    (simulating non-zero rank loading custom AOT after barrier when no default .so exists).
+    assert ext_mod.is_ascendc_available(aot_ops_lib=str(custom_so), allow_build=False) is True
+    assert ext_mod._ASCEND_EXT_PATH == str(custom_so)
+    assert probe_calls == ["", str(custom_so)]
+
+    # 3) Fresh non-zero rank sequence: explicit load then availability check with custom AOT only.
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT", None)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_TRIED", False)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_FAILED_PROBE", None)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_PATH", "")
+    ext_r1 = ext_mod.get_ascend_ops_extension(aot_ops_lib=str(custom_so), allow_build=False)
+    assert ext_r1 is not None
+    assert ext_mod.is_ascendc_available(aot_ops_lib=str(custom_so), allow_build=False) is True
+
+
+def test_qwen4_ascend_ops_respects_allow_build_false_with_default_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Explicit allow_build=False with env unset must make 0 subprocess.run calls on missing .so or symbols."""
+    ext_mod = _import_ext_and_gemm_with_mock_torch(monkeypatch)
+    before = set(sys.modules)
+    moe_mod = importlib.import_module("xengine_worker.kernels_ascend.qwen4_ascend_ops.moe_ops")
+    for name in list(sys.modules):
+        if name not in before and name.startswith(
+            "xengine_worker.kernels_ascend.qwen4_ascend_ops"
+        ):
+            monkeypatch.setitem(sys.modules, name, sys.modules[name])
+
+    monkeypatch.delenv("XENGINE_ASCEND_ENABLE_ASCENDC_OPS", raising=False)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT", None)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_TRIED", False)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_FAILED_PROBE", None)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_ERROR", "")
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_PATH", "")
+    monkeypatch.setattr(moe_mod, "_QWEN4_OPS_BRIDGE", None)
+    monkeypatch.setattr(moe_mod, "_QWEN4_OPS_AOT_PATH", "")
+
+    import xengine_worker.kernels_ascend.aclrt_runtime as aclrt_mod
+
+    monkeypatch.setattr(aclrt_mod, "detect_cann_version", lambda: "9.0.1")
+    monkeypatch.setattr(ext_mod, "_find_cann_root", lambda: tmp_path / "cann")
+    monkeypatch.setattr(ext_mod, "_detect_soc_version", lambda: "Ascend910_9362")
+
+    calls: list[object] = []
+
+    def _forbid_subprocess(*args, **kwargs):
+        calls.append((args, kwargs))
+        raise AssertionError("subprocess.run must not be called when allow_build=False")
+
+    monkeypatch.setattr(ext_mod.subprocess, "run", _forbid_subprocess)
+
+    # Path A: no prebuilt .so exists -> raises RuntimeError with 0 subprocess calls.
+    monkeypatch.setattr(aclrt_mod, "resolve_aot_ops_library", lambda **_kw: None)
+    with pytest.raises(RuntimeError, match="Failed to build/load libxengine_ascend_ops.so"):
+        moe_mod.get_qwen4_ascend_ops(allow_build=False)
+    assert calls == []
+
+    # Path B: prebuilt .so exists but lacks Qwen4 symbols -> refuses force_rebuild with 0 subprocess calls.
+    stale_so = tmp_path / "stale_libxengine_ascend_ops.so"
+    stale_so.write_bytes(b"stale-so")
+
+    class _StaleBridge:
+        def __init__(self, so_path: Path) -> None:
+            self.so_path = so_path
+            self._lib = types.SimpleNamespace()
+
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT", None)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_TRIED", False)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_FAILED_PROBE", None)
+    monkeypatch.setattr(ext_mod, "_AscendCOpsBridge", _StaleBridge)
+    monkeypatch.setattr(aclrt_mod, "resolve_aot_ops_library", lambda **_kw: stale_so)
+    with pytest.raises(RuntimeError, match="JIT rebuild is disabled"):
+        moe_mod.get_qwen4_ascend_ops(allow_build=False)
     assert calls == []
 
 
@@ -185,6 +310,7 @@ def test_jit_build_sanitizes_cc_stages_dot_csrc_captures_stderr_and_caches_failu
     ext_mod = _import_ext_and_gemm_with_mock_torch(monkeypatch)
     monkeypatch.setattr(ext_mod, "_ASCEND_EXT", None)
     monkeypatch.setattr(ext_mod, "_ASCEND_EXT_TRIED", False)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_FAILED_PROBE", None)
     monkeypatch.setattr(ext_mod, "_ASCEND_EXT_ERROR", "")
     monkeypatch.setattr(ext_mod, "_ASCEND_EXT_PATH", "")
     monkeypatch.setattr(ext_mod, "_ASCEND_OP_DISPATCH", None)
@@ -254,6 +380,7 @@ def test_jit_build_sanitizes_cc_stages_dot_csrc_captures_stderr_and_caches_failu
 
     # Simulate a fresh worker process start: sentinel skips doomed retry automatically.
     monkeypatch.setattr(ext_mod, "_ASCEND_EXT_TRIED", False)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_FAILED_PROBE", None)
     monkeypatch.setattr(ext_mod, "_ASCEND_EXT_ERROR", "")
     assert ext_mod.get_ascend_ops_extension() is None
     assert len(seen_calls) == 1
@@ -264,6 +391,7 @@ def test_jit_build_sanitizes_cc_stages_dot_csrc_captures_stderr_and_caches_failu
     (dot_csrc / "CMakeLists.txt").write_text("project(xengine_ascend_ops_v2)\n", encoding="utf-8")
     os.utime(dot_csrc / "CMakeLists.txt", None)
     monkeypatch.setattr(ext_mod, "_ASCEND_EXT_TRIED", False)
+    monkeypatch.setattr(ext_mod, "_ASCEND_EXT_FAILED_PROBE", None)
     assert ext_mod.get_ascend_ops_extension() is None
     assert len(seen_calls) == 2
 
@@ -278,11 +406,18 @@ def test_ascend_runners_and_aot_script_wire_allow_build_and_error_visibility() -
     )
     assert "allow_build=self.ascend_cfg.enable_ascendc_ops" in init_runner
     assert "ascend_ops.last_ascendc_error()" in init_runner
+    # Non-zero ranks must load configured aot_ops_lib before checking availability.
+    nonzero_load_idx = init_runner.index("if self.ascend_cfg.enable_ascendc_ops and self.rank != 0:")
+    avail_check_idx = init_runner.index("and not ascend_ops.is_ascendc_available(")
+    assert nonzero_load_idx < avail_check_idx
+    assert "aot_ops_lib=self.ascend_cfg.aot_ops_lib" in init_runner[avail_check_idx : avail_check_idx + 120]
 
     qwen4_init = (WORKER_DIR / "models" / "_qwen4_ascend" / "init_alloc.py").read_text(
         encoding="utf-8"
     )
     assert "allow_build=self.ascend_cfg.enable_ascendc_ops" in qwen4_init
+    assert qwen4_init.count("get_qwen4_ascend_ops(") == 2
+    assert "get_qwen4_ascend_ops(aot_ops_lib=self.ascend_cfg.aot_ops_lib)" not in qwen4_init
 
     aot_script = REPO_ROOT / "scripts" / "build_ascend_aot.sh"
     res = subprocess.run(["bash", "-n", str(aot_script)], capture_output=True, text=True)

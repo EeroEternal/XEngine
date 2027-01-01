@@ -41,6 +41,7 @@ from xengine_worker.kernels_ascend.jit_build import (
 
 _ASCEND_EXT: _AscendCOpsBridge | None = None
 _ASCEND_EXT_TRIED: bool = False
+_ASCEND_EXT_FAILED_PROBE: tuple[str, bool] | None = None
 _ASCEND_EXT_ERROR: str = ""
 _ASCEND_EXT_PATH: str = ""
 _ASCEND_NO_ACLNN: bool = False
@@ -252,15 +253,22 @@ def get_ascend_ops_extension(
     Does not require `torch_npu` to load a pre-compiled AOT binary; compatible with both
     `torch.Tensor` (`torch_npu`) and standalone `NpuBuffer` (`aclrt_runtime`).
     """
-    global _ASCEND_EXT, _ASCEND_EXT_TRIED, _ASCEND_EXT_ERROR, _ASCEND_EXT_PATH, _ASCEND_OP_DISPATCH
+    global _ASCEND_EXT, _ASCEND_EXT_TRIED, _ASCEND_EXT_FAILED_PROBE, _ASCEND_EXT_ERROR, _ASCEND_EXT_PATH, _ASCEND_OP_DISPATCH
     if _ASCEND_EXT is not None and not force_rebuild:
         if not aot_ops_lib or str(aot_ops_lib) == _ASCEND_EXT_PATH:
             return _ASCEND_EXT
     effective_allow_build = (
         ascendc_ops_env_enabled() if allow_build is None else bool(allow_build)
     )
-    if _ASCEND_EXT_TRIED and not force_rebuild and not aot_ops_lib:
-        return None
+    if not force_rebuild:
+        if _ASCEND_EXT_TRIED and not aot_ops_lib:
+            return None
+        if _ASCEND_EXT_FAILED_PROBE is not None:
+            failed_path, failed_allow_build = _ASCEND_EXT_FAILED_PROBE
+            if failed_path == aot_ops_lib and (
+                failed_allow_build or not effective_allow_build
+            ):
+                return None
 
     from xengine_worker.kernels_ascend.aclrt_runtime import (
         detect_cann_version,
@@ -289,17 +297,20 @@ def get_ascend_ops_extension(
                     "(XENGINE_ASCEND_ENABLE_ASCENDC_OPS=0 or allow_build=False) "
                     "and no prebuilt AOT .so found"
                 )
+                _ASCEND_EXT_FAILED_PROBE = (aot_ops_lib, False)
                 return None
             _ASCEND_EXT_TRIED = True
             cann_root = _find_cann_root()
             if cann_root is None:
                 _ASCEND_EXT_ERROR = "CANN ascendc.cmake not found and no prebuilt AOT .so present"
+                _ASCEND_EXT_FAILED_PROBE = (aot_ops_lib, True)
                 return None
             soc_version = _resolve_cmake_soc_version(_detect_soc_version(), cann_root)
             if not force_rebuild and soc_version.startswith("Ascend950"):
                 _ASCEND_EXT_ERROR = (
                     f"No prebuilt Ascend C AOT .so for {soc_version}; skipping JIT CMake"
                 )
+                _ASCEND_EXT_FAILED_PROBE = (aot_ops_lib, True)
                 return None
 
             c_compiler, cxx_compiler = resolve_cmake_compilers()
@@ -323,6 +334,7 @@ def get_ascend_ops_extension(
                         f"cached JIT build failure ({sentinel_path_for(sentinel_dir)}): "
                         f"{cached_err}"
                     )
+                    _ASCEND_EXT_FAILED_PROBE = (aot_ops_lib, True)
                     print(
                         f"[xengine-ascendc] skipping cached failed JIT build: {_ASCEND_EXT_ERROR}",
                         file=sys.stderr,
@@ -375,10 +387,12 @@ def get_ascend_ops_extension(
         _ASCEND_EXT_PATH = str(so_path)
         _ASCEND_EXT_ERROR = ""
         _ASCEND_EXT_TRIED = True
+        _ASCEND_EXT_FAILED_PROBE = None
         _ASCEND_OP_DISPATCH = None
         return _ASCEND_EXT
     except subprocess.CalledProcessError as exc:
         _ASCEND_EXT_ERROR = format_subprocess_error(exc)
+        _ASCEND_EXT_FAILED_PROBE = (aot_ops_lib, effective_allow_build)
         if sentinel_dir is not None and build_fingerprint is not None:
             write_build_failure_sentinel(sentinel_dir, build_fingerprint, _ASCEND_EXT_ERROR)
         print(
@@ -390,6 +404,7 @@ def get_ascend_ops_extension(
         return None
     except Exception as exc:
         _ASCEND_EXT_ERROR = f"{type(exc).__name__}: {exc}"
+        _ASCEND_EXT_FAILED_PROBE = (aot_ops_lib, effective_allow_build)
         if sentinel_dir is not None and build_fingerprint is not None:
             write_build_failure_sentinel(sentinel_dir, build_fingerprint, _ASCEND_EXT_ERROR)
         print(
@@ -401,8 +416,13 @@ def get_ascend_ops_extension(
         return None
 
 
-def is_ascendc_available(*, allow_build: bool | None = None) -> bool:
-    return get_ascend_ops_extension(allow_build=allow_build) is not None
+def is_ascendc_available(
+    *, aot_ops_lib: str = "", allow_build: bool | None = None
+) -> bool:
+    return (
+        get_ascend_ops_extension(aot_ops_lib=aot_ops_lib, allow_build=allow_build)
+        is not None
+    )
 
 
 def last_ascendc_error() -> str:
