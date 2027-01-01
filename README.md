@@ -83,6 +83,21 @@ admission. Gauges update independently on the scheduler loop.
 pool. The `xengine:dram_kv_blocks_*` gauges describe the local DRAM tier
 only and exclude shared L2 storage such as XCache.
 
+#### Prefix restore cost
+
+`xengine:kv_restore_seconds_total` measures scheduler wall time inside prefix
+transfer calls for each `tier` (`dram` or `shared_l2`). It includes worker
+waits, zero-block replies and errors. It excludes lookup, manifest creation,
+APC promotion and subsequent prefill. A DRAM call can span several worker
+steps. This measures host-side cost and does not time GPU DMA completion.
+
+Divide the rate of this counter by the rate of `xengine:kv_restore_calls_total`
+for mean seconds per call when traffic is present. Compare
+`xengine:kv_restore_requested_blocks_total` with
+`xengine:kv_restore_confirmed_blocks_total` and check
+`xengine:kv_restore_errors_total` separately. A failed call confirms no blocks.
+Probes that skip the transfer do not increment these counters.
+
 #### Optional local XCache for DeepSeek-V4.1 on SM120
 
 Install the trusted `xcache-l2` 0.2 wheel in the worker Python environment.

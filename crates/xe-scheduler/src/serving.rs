@@ -52,6 +52,7 @@ mod speculative;
 
 mod driver;
 mod kv_tiers;
+pub use kv_tiers::{RestoreCounters, RestoreMetrics};
 mod types;
 use self::admission::*;
 pub use self::admission::{
@@ -89,6 +90,7 @@ pub struct ServingEngine {
     prefix_tree: Option<PrefixTree>,
     dram_cache: Option<DramPrefixCache>,
     shared_l2: Option<SharedL2Config>,
+    restore_metrics: std::sync::Arc<RestoreMetrics>,
     shared_l2_stats: SharedL2Stats,
     shared_l2_hash_seed: String,
     shared_l2_published: HashSet<[u8; 32]>,
@@ -242,6 +244,7 @@ impl ServingEngine {
             prefix_tree: None,
             dram_cache: None,
             shared_l2: None,
+            restore_metrics: Default::default(),
             shared_l2_stats: SharedL2Stats::default(),
             shared_l2_hash_seed: xe_kv::kv_hash::env_kv_hash_seed(),
             shared_l2_published: HashSet::new(),
@@ -332,6 +335,7 @@ impl ServingEngine {
             prefix_tree: None,
             dram_cache: None,
             shared_l2: None,
+            restore_metrics: Default::default(),
             shared_l2_stats: SharedL2Stats::default(),
             shared_l2_hash_seed: String::new(),
             shared_l2_published: HashSet::new(),
@@ -412,6 +416,7 @@ impl ServingEngine {
             prefix_tree: None,
             dram_cache: None,
             shared_l2: None,
+            restore_metrics: Default::default(),
             shared_l2_stats: SharedL2Stats::default(),
             shared_l2_hash_seed: String::new(),
             shared_l2_published: HashSet::new(),

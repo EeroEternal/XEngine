@@ -140,6 +140,11 @@ fn worker_kv_transfer_error_prevents_apc_publish_drains_stale_outputs_and_releas
         err.to_string().contains("reported worker error"),
         "unexpected error: {err}"
     );
+    let counters = &engine.restore_metrics.dram;
+    assert_eq!(counters.calls.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.requested_blocks.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.confirmed_blocks.load(Ordering::Relaxed), 0);
+    assert_eq!(counters.errors.load(Ordering::Relaxed), 1);
     // Failed H2D page MUST NOT be promoted into APC PrefixTree or Shared L2!
     assert_eq!(
         engine
@@ -972,4 +977,70 @@ fn fusion_window_keeps_decode_running_until_wait_deadline() {
     assert!(waiting.is_empty());
     assert_eq!(active.len(), 2);
     assert_eq!(active[0].current_seq_len, before + 2);
+}
+
+#[test]
+fn shared_l2_only_promotes_confirmed_prefix_and_releases_missing_suffix() {
+    let cfg = make_in_memory_engine_config("restore", SpeculativeConfig::default(), 16, 0);
+    let mut engine = ServingEngine::new_for_in_memory_test(cfg).expect("engine");
+    engine.enable_prefix_caching(1, 0).expect("apc");
+    engine
+        .enable_shared_l2(xe_kv::SharedL2Config {
+            backend: "xcache".to_owned(),
+            segment_mb: 1,
+            min_pull_tokens: 16,
+            probe_on_miss: true,
+            swa_skip_replay_blocks: 0,
+            ..Default::default()
+        })
+        .expect("shared l2");
+    let prompt: Vec<i32> = (100..149).collect();
+    for (step, count) in [(1, 1), (2, 0), (3, 3)] {
+        let mut slot = engine.coordinator.result_slot_mut(step).expect("result");
+        let receipt = &mut slot.outputs_mut().expect("outputs")[0];
+        receipt.req_slot = 0;
+        receipt.num_accepted = 1;
+        receipt.accepted_tokens[0] = count;
+        let hdr = slot.header_mut().expect("header");
+        hdr.num_seq_results = 1;
+        hdr.status_code = 0;
+        hdr.completed_step_id.store(step, Ordering::Release);
+        let st = engine.coordinator.arena().worker_state(0).expect("rank");
+        st.ready_step_id.store(step, Ordering::Release);
+        st.status_code
+            .store(xe_wire::WORKER_STATUS_READY, Ordering::Release);
+        engine.coordinator.signal_rank_done(0).expect("done");
+        let result = engine.pull_shared_l2_prefix_into_hbm(step as usize, &prompt);
+        std::fs::remove_file(ServingEngine::shared_l2_manifest_path("pull", step))
+            .expect("manifest");
+        if step == 3 {
+            assert!(
+                result
+                    .expect_err("oversized receipt")
+                    .to_string()
+                    .contains("malformed")
+            );
+        } else {
+            assert_eq!(result.expect("pull"), count as usize);
+            assert_eq!(
+                engine
+                    .pull_shared_l2_prefix_into_hbm(step as usize, &prompt)
+                    .expect("already probed"),
+                0
+            );
+        }
+        let tree = engine.prefix_tree.as_ref().expect("apc");
+        let (_, cached, extra, _) =
+            crate::serving::peek_request_admission(&prompt, 1, 16, &engine.kv_pool, Some(tree));
+        assert_eq!((cached, extra), (16, 3));
+        assert_eq!(engine.kv_pool.available(), 15);
+        assert_eq!(engine.ledger_counts().private, 0);
+        assert_eq!(engine.ledger_counts().shared, 1);
+    }
+    let counters = &engine.restore_metrics.shared_l2;
+    assert_eq!(counters.calls.load(Ordering::Relaxed), 3);
+    assert_eq!(counters.requested_blocks.load(Ordering::Relaxed), 7);
+    assert_eq!(counters.confirmed_blocks.load(Ordering::Relaxed), 1);
+    assert_eq!(counters.errors.load(Ordering::Relaxed), 1);
+    assert_eq!(engine.shared_l2_stats().expect("l2").pull_hits_tokens, 16);
 }

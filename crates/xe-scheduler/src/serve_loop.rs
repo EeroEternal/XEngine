@@ -74,7 +74,9 @@ pub fn spawn_with_state(
         .saturating_sub(engine.loading_area_pages());
     let cmd_capacity = (max_seqs + max_waiting).saturating_mul(2).max(32);
     let (tx, rx) = std::sync::mpsc::sync_channel::<LoopCommand>(cmd_capacity);
-    let metrics = Arc::new(OnlineMetrics::configured());
+    let mut metrics = OnlineMetrics::configured();
+    metrics.restore = Arc::clone(&engine.restore_metrics);
+    let metrics = Arc::new(metrics);
     let pending = Arc::new(AtomicU64::new(0));
     let handle = ServeLoopHandle {
         tx: Arc::new(Mutex::new(tx)),
