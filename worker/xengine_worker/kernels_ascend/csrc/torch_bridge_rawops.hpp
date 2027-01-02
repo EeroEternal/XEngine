@@ -285,6 +285,54 @@ inline bool can_use_moe_w8a8(
     return aiv_cores * 8LL >= worst_slots;
 }
 
+inline bool can_use_moe_w4a8(
+    const void* x,
+    const void* topk_ids,
+    const void* topk_w,
+    const void* shared_partial,
+    const void* shared_gate,
+    const void* w13_nz,
+    const void* w13_sc,
+    const void* w2_nz,
+    const void* w2_sc,
+    const void* num_act,
+    const void* slot_eid,
+    const void* slot_cnt,
+    const void* slot_xsc,
+    const void* tok_map,
+    const void* a13_zz,
+    const void* c13_i32,
+    const void* a2_zz,
+    const void* a2_sc,
+    const void* c2_i32,
+    const void* out,
+    int32_t T,
+    int32_t H,
+    int32_t I,
+    int32_t E_loc,
+    int32_t top_k,
+    int32_t max_slots,
+    int32_t scale_planes,
+    int32_t has_shared,
+    int32_t max_aic,
+    int32_t build_aic = kBuildAicCores)
+{
+    if (!x || !topk_ids || !topk_w || !w13_nz || !w13_sc || !w2_nz || !w2_sc || !out) return false;
+    if (!num_act || !slot_eid || !slot_cnt || !slot_xsc || !tok_map) return false;
+    if (!a13_zz || !c13_i32 || !a2_zz || !a2_sc || !c2_i32) return false;
+    if (has_shared != 0 && (!shared_partial || !shared_gate)) return false;
+    if (T <= 0 || T > 128 || E_loc <= 0 || E_loc > 128 || top_k <= 0 || top_k > 16) return false;
+    if (H <= 0 || H > 5120 || (H & 255) != 0) return false;
+    if (I <= 0 || I > 2560 || (I & 255) != 0) return false;
+    if (scale_planes != 1 && scale_planes != 2) return false;
+    if (max_slots < 256 || max_slots > 1024 || (max_slots & 7) != 0 || max_aic < 0) return false;
+    if (effective_aic_cap(max_aic, build_aic) <= 0) return false;
+    const int64_t n_hits = static_cast<int64_t>(T) * static_cast<int64_t>(top_k);
+    const int64_t worst_slots = std::min<int64_t>(
+        n_hits, static_cast<int64_t>(E_loc) + (n_hits - 1) / 8);
+    return static_cast<int64_t>(max_slots) >= worst_slots;
+}
+
 inline bool can_use_bf16_gemm(
     const void* a,
     const void* b,

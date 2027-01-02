@@ -135,6 +135,44 @@ class _AscendCOpsBridge(_AscendCOpsBridgeMlaMixin):
         )
         return qx_out, sx_out
 
+    def has_hccs_p2p_bf16_topk(self) -> bool:
+        return hasattr(self._lib, "xengine_launch_hccs_p2p_allgather_bf16_topk")
+
+    def hccs_p2p_allgather_bf16_topk(
+        self,
+        x_in: torch.Tensor,
+        ids_in: torch.Tensor,
+        w_in: torch.Tensor,
+        x_out: torch.Tensor,
+        ids_out: torch.Tensor,
+        w_out: torch.Tensor,
+        peer_ptrs: torch.Tensor,
+        epoch: torch.Tensor,
+        *,
+        rank: int,
+        world_size: int,
+        meta_elems: int,
+        x_chunk_bytes: int,
+        use_mc_layout: bool,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self._lib.xengine_launch_hccs_p2p_allgather_bf16_topk(
+            x_in.data_ptr(),
+            ids_in.data_ptr(),
+            w_in.data_ptr(),
+            x_out.data_ptr(),
+            ids_out.data_ptr(),
+            w_out.data_ptr(),
+            peer_ptrs.data_ptr(),
+            epoch.data_ptr(),
+            int(rank),
+            int(world_size),
+            int(meta_elems),
+            int(x_chunk_bytes),
+            1 if use_mc_layout else 0,
+            self._async_stream_ptr(x_in.device),
+        )
+        return x_out, ids_out, w_out
+
     def hccs_p2p_allgather_mc(
         self,
         local_in: torch.Tensor,
@@ -214,6 +252,83 @@ class _AscendCOpsBridge(_AscendCOpsBridgeMlaMixin):
             self._mix_w4a8 is not None
             and not _detect_soc_version().startswith("Ascend950")
         )
+
+    def has_rawops_bf16_gemm(self) -> bool:
+        return self._has_rawops_bf16_gemm
+
+    def has_rawops_w4a8_moe(self) -> bool:
+        return self._has_rawops_w4a8_moe
+
+    def rawops_w4a8_moe(
+        self,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_w: torch.Tensor,
+        w13_nz: torch.Tensor,
+        w13_sc: torch.Tensor,
+        w2_nz: torch.Tensor,
+        w2_sc: torch.Tensor,
+        num_act: torch.Tensor,
+        slot_eid: torch.Tensor,
+        slot_cnt: torch.Tensor,
+        slot_xsc: torch.Tensor,
+        tok_map: torch.Tensor,
+        a13_zz: torch.Tensor,
+        c13_i32: torch.Tensor,
+        a2_zz: torch.Tensor,
+        a2_sc: torch.Tensor,
+        c2_i32: torch.Tensor,
+        out: torch.Tensor,
+        *,
+        hidden_size: int,
+        inter_dim: int,
+        e_lo: int,
+        e_loc: int,
+        top_k: int,
+        max_slots: int,
+        swiglu_limit: float = 10.0,
+        shared_partial: torch.Tensor | None = None,
+        shared_gate: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        planes = 2 if w13_sc.ndim == 3 else 1
+        has_shared = 1 if (shared_partial is not None and shared_gate is not None) else 0
+        sh_p = shared_partial.data_ptr() if has_shared and shared_partial is not None else 0
+        sh_g = shared_gate.data_ptr() if has_shared and shared_gate is not None else 0
+        T = int(x.shape[0])
+        self._lib.xengine_launch_rawops_moe_w4a8(
+            x.data_ptr(),
+            topk_ids.data_ptr(),
+            topk_w.data_ptr(),
+            sh_p,
+            sh_g,
+            w13_nz.data_ptr(),
+            w13_sc.data_ptr(),
+            w2_nz.data_ptr(),
+            w2_sc.data_ptr(),
+            num_act.data_ptr(),
+            slot_eid.data_ptr(),
+            slot_cnt.data_ptr(),
+            slot_xsc.data_ptr(),
+            tok_map.data_ptr(),
+            a13_zz.data_ptr(),
+            c13_i32.data_ptr(),
+            a2_zz.data_ptr(),
+            a2_sc.data_ptr(),
+            c2_i32.data_ptr(),
+            out.data_ptr(),
+            T,
+            int(hidden_size),
+            int(inter_dim),
+            int(e_lo),
+            int(e_loc),
+            int(top_k),
+            int(max_slots),
+            int(planes),
+            has_shared,
+            float(swiglu_limit),
+            self._async_stream_ptr(x.device),
+        )
+        return out
 
     def mix_w4a8_moe(
         self,
@@ -709,10 +824,17 @@ class _AscendCOpsBridge(_AscendCOpsBridgeMlaMixin):
         n: int,
         k: int,
         trans_b: bool = False,
+        b_is_nz: bool = False,
         out_f32: bool = False,
         stream_ptr: int | None = None,
     ) -> Any:
-        s = self._stream_ptr(a.device) if stream_ptr is None else int(stream_ptr)
+        if stream_ptr is not None:
+            s = int(stream_ptr)
+        elif self._cube_gemm_async_safe:
+            s = self._async_stream_ptr(a.device)
+        else:
+            s = self._stream_ptr(a.device)
+        tb_flags = (1 if trans_b else 0) | (2 if b_is_nz else 0)
         self._lib.xengine_launch_cube_bf16_gemm(
             a.data_ptr(),
             b.data_ptr(),
@@ -721,7 +843,7 @@ class _AscendCOpsBridge(_AscendCOpsBridgeMlaMixin):
             int(m),
             int(n),
             int(k),
-            1 if trans_b else 0,
+            tb_flags,
             1 if out_f32 else 0,
             s,
         )

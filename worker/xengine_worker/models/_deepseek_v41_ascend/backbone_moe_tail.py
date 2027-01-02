@@ -20,6 +20,7 @@ class _DeepSeekV41BackboneMoeTailMixin(_DeepSeekV41BackboneMlaPrefillMixin):
         *,
         lw: _AscendLayerWeights,
         rows: int,
+        is_prefill: bool = False,
         use_sp8: bool,
         use_sp8_ep8: bool,
         can_aux_overlap_ffn: bool,
@@ -202,6 +203,9 @@ class _DeepSeekV41BackboneMoeTailMixin(_DeepSeekV41BackboneMlaPrefillMixin):
                     if self._cube_moe_enabled:
                         topk_ids_s = torch.where(sp_tok_mask > 0, topk_ids_s, -1)
             if self._cube_moe_enabled:
+                if can_aux_overlap_ffn:
+                    assert self._aux_ev_done is not None
+                    torch.npu.current_stream(self.device).wait_event(self._aux_ev_done)
                 cube_ext = ascend_ops.get_ascend_ops_extension()
                 assert (
                     cube_ext is not None
@@ -230,6 +234,77 @@ class _DeepSeekV41BackboneMoeTailMixin(_DeepSeekV41BackboneMlaPrefillMixin):
                 moe_slice = self._cube_moe_out_buf[:m_chunk]
 
                 if (
+                    self._rawops_w4a8_moe_enabled
+                    and not is_prefill
+                    and self._cube_ep_comm is not None
+                    and self._cube_ep_comm.has_p2p_bf16_topk
+                    and self._cube_x_all_bf16_buf is not None
+                    and self._cube_topk_ids_all_buf is not None
+                    and self._cube_topk_w_all_buf is not None
+                    and lw.cube_moe_w13_sc_f32.ndim in (2, 3)
+                    and lw.top_k <= self.num_experts_per_tok
+                ):
+                    max_m_raw = min(
+                        128 // self.world_size,
+                        512 // lw.top_k,
+                        2048 // (self.world_size * lw.top_k),
+                        max(
+                            1,
+                            (8 * max(0, self._cube_moe_max_slots - self.local_num_experts) + 8)
+                            // (self.world_size * lw.top_k),
+                        ),
+                        (8 * 1024 * 1024) // (self.world_size * self.hidden_size * 2 + 8192),
+                    )
+                    for m0 in range(0, m_chunk, max_m_raw):
+                        m1 = min(m_chunk, m0 + max_m_raw)
+                        mc = m1 - m0
+                        t_sub = mc * self.world_size
+                        k_loc = lw.top_k
+                        x_all = self._cube_x_all_bf16_buf[:t_sub]
+                        ids_all = self._cube_topk_ids_all_buf.view(-1)[: t_sub * k_loc].view(
+                            t_sub, k_loc
+                        )
+                        w_all = self._cube_topk_w_all_buf.view(-1)[: t_sub * k_loc].view(
+                            t_sub, k_loc
+                        )
+                        self._cube_ep_comm.all_gather_bf16_topk(
+                            x_slice[m0:m1].contiguous(),
+                            topk_ids_s[m0:m1].contiguous(),
+                            topk_w_s[m0:m1].contiguous(),
+                            out_x=x_all,
+                            out_ids=ids_all,
+                            out_w=w_all,
+                        )
+                        y_all = self._cube_y_all_buf[:t_sub]
+                        cube_ext.rawops_w4a8_moe(
+                            x_all,
+                            ids_all,
+                            w_all,
+                            lw.cube_moe_w13_nz,
+                            lw.cube_moe_w13_sc_f32,
+                            lw.cube_moe_w2_nz,
+                            lw.cube_moe_w2_sc_f32,
+                            self._cube_num_act_buf,
+                            self._cube_slot_eid_buf,
+                            self._cube_slot_cnt_buf,
+                            self._cube_slot_xsc_buf,
+                            self._cube_tok_map_buf[:t_sub],
+                            self._cube_a13_zz_buf,
+                            self._cube_c13_i32_buf,
+                            self._cube_a2_zz_buf,
+                            self._cube_a2_sc_buf,
+                            self._cube_c2_i32_buf,
+                            y_all,
+                            hidden_size=self.hidden_size,
+                            inter_dim=self.moe_inter_size,
+                            e_lo=self.expert_start_id,
+                            e_loc=self.local_num_experts,
+                            top_k=lw.top_k,
+                            max_slots=self._cube_moe_max_slots,
+                            swiglu_limit=self.swiglu_limit,
+                        )
+                        self._cube_ep_comm.reduce_scatter_bf16(y_all, output=moe_slice[m0:m1])
+                elif (
                     (
                         (self._cube_w4a8_enabled and cube_ext.has_mix_w4a8_moe())
                         or (not self._cube_w4a8_enabled and cube_ext.has_mix_w8a8_moe())
@@ -248,6 +323,7 @@ class _DeepSeekV41BackboneMoeTailMixin(_DeepSeekV41BackboneMlaPrefillMixin):
                         (8 * 1024 * 1024) // (self.world_size * self.hidden_size * 2),
                         (8 * 1024 * 1024) // (self.world_size * (self.hidden_size + 64)),
                     )
+                    _mix_max_slots = min(128, self._cube_moe_max_slots)
                     if self._cube_w4a8_enabled:
                         max_m_p2p = min(
                             max_m_p2p,
@@ -256,7 +332,7 @@ class _DeepSeekV41BackboneMoeTailMixin(_DeepSeekV41BackboneMlaPrefillMixin):
                                 local_experts=self.local_num_experts,
                                 max_e_loc=cube_ext.mix_w4a8_max_e_loc,
                                 top_k=lw.top_k,
-                                max_slots=self._cube_moe_max_slots,
+                                max_slots=_mix_max_slots,
                             ),
                         )
                     else:
@@ -267,7 +343,7 @@ class _DeepSeekV41BackboneMoeTailMixin(_DeepSeekV41BackboneMlaPrefillMixin):
                                 local_experts=self.local_num_experts,
                                 max_e_loc=cube_ext.mix_w8a8_max_e_loc,
                                 top_k=lw.top_k,
-                                max_slots=self._cube_moe_max_slots,
+                                max_slots=_mix_max_slots,
                             ),
                         )
                     for m0 in range(0, m_chunk, max_m_p2p):
@@ -307,16 +383,17 @@ class _DeepSeekV41BackboneMoeTailMixin(_DeepSeekV41BackboneMlaPrefillMixin):
                             e_lo=self.expert_start_id,
                             e_loc=self.local_num_experts,
                             top_k=lw.top_k,
-                            max_slots=self._cube_moe_max_slots,
+                            max_slots=_mix_max_slots,
                             swiglu_limit=self.swiglu_limit,
                         )
                 else:
+                    _mix_max_slots = min(128, self._cube_moe_max_slots)
                     max_m_route = w8a8_route_chunk_limit(
                         world_size=self.world_size,
                         local_experts=self.local_num_experts,
                         max_e_loc=cube_ext.mix_w8a8_max_e_loc,
                         top_k=lw.top_k,
-                        max_slots=self._cube_moe_max_slots,
+                        max_slots=_mix_max_slots,
                     )
                     for m0 in range(0, m_chunk, max_m_route):
                         m1 = min(m_chunk, m0 + max_m_route)
@@ -346,7 +423,7 @@ class _DeepSeekV41BackboneMoeTailMixin(_DeepSeekV41BackboneMlaPrefillMixin):
                             e_lo=self.expert_start_id,
                             e_loc=self.local_num_experts,
                             top_k=lw.top_k,
-                            max_slots=self._cube_moe_max_slots,
+                            max_slots=_mix_max_slots,
                         )
                         cube_ext.cube_moe_gather_a_zz(
                             x_ag,

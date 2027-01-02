@@ -29,6 +29,40 @@ class _DeepSeekV41BackboneMixin(_DeepSeekV41BackboneMoeTailMixin):
         allow_flash_on_demand: bool = False,
     ) -> torch.Tensor:
         """Run all 40 DeepSeek-V4.1-Flash layers on Ascend 910C and return `final_hidden`."""
+        from xengine_worker.kernels_ascend.dsv41_ascend_ops import ext_and_gemm as _gemm_mod
+
+        _prev_rawops_gemm = _gemm_mod._RAWOPS_GEMM_ACTIVE
+        _gemm_mod._RAWOPS_GEMM_ACTIVE = qsl_np is None
+        try:
+            return self._forward_backbone_impl(
+                rows=rows,
+                num_seqs=num_seqs,
+                max_seq_len_bound=max_seq_len_bound,
+                uniform_width=uniform_width,
+                qsl_np=qsl_np,
+                pos_np=pos_np,
+                slot_np=slot_np,
+                is_multimodal=is_multimodal,
+                mixed_spec=mixed_spec,
+                allow_flash_on_demand=allow_flash_on_demand,
+            )
+        finally:
+            _gemm_mod._RAWOPS_GEMM_ACTIVE = _prev_rawops_gemm
+
+    def _forward_backbone_impl(
+        self,
+        *,
+        rows: int,
+        num_seqs: int = 0,
+        max_seq_len_bound: int = 128,
+        uniform_width: int = 1,
+        qsl_np: np.ndarray | None = None,
+        pos_np: np.ndarray | None = None,
+        slot_np: np.ndarray | None = None,
+        is_multimodal: bool = False,
+        mixed_spec: tuple[int, int, int, int] | None = None,
+        allow_flash_on_demand: bool = False,
+    ) -> torch.Tensor:
         eff_num_seqs = rows if num_seqs <= 0 else num_seqs
         if self.use_dp_attn and self.has_engram and not self._has_cpu_engram:
             assert (
@@ -440,9 +474,13 @@ class _DeepSeekV41BackboneMixin(_DeepSeekV41BackboneMoeTailMixin):
         # Attention mHC Sinkhorn runs on _aux_stream strictly between tp_comm.all_gather_bf16
         # and tp_comm.reduce_scatter_bf16/all_reduce_bf16, so it never overlaps 40-AIV HCCS P2P.
         can_aux_overlap_attn = has_aux_stream
-        # FFN mHC Sinkhorn overlaps with MegaMoE on _aux_stream while shared_experts runs
-        # serially on the main stream (eliminates cross-die Cube contention on MegaMoE).
-        can_aux_overlap_ffn = has_aux_stream and not self._cube_moe_enabled
+        # FFN mHC Sinkhorn overlaps with shared_experts on _aux_stream and joins before
+        # MegaMoE / CubeMoE (zero cross-die Cube contention during routed MoE).
+        # Restrict CubeMoE overlap to graph-captured steps on >=48-AIV chips (910C)
+        # to avoid eager-prefill event overhead and 40-AIV contention on 910B4.
+        can_aux_overlap_ffn = has_aux_stream and (
+            not self._cube_moe_enabled or (qsl_np is None and self._aiv_cores >= 48)
+        )
         # Hoist SP8 trailing pad-zeroing, partial-rank router mask, and MegaMoE x_active_mask
         if use_sp8 and rows < pad_rows:
             assert self._mm_x_pad_buf is not None
@@ -942,7 +980,10 @@ class _DeepSeekV41BackboneMixin(_DeepSeekV41BackboneMoeTailMixin):
                 and ext_attn is not None
                 and ext_attn.has_mix_seq_shared_mla_v2()
                 and not (use_mixed_shared and mixed_regions)
-                and (use_seq_shared or prefill_seq_specs is not None)
+                and (
+                    (use_seq_shared and eff_num_seqs <= self._mix_mla_max_b)
+                    or prefill_seq_specs is not None
+                )
             )
             if not defer_q_rope:
                 ascend_ops.apply_rope_inplace(
@@ -1274,6 +1315,7 @@ class _DeepSeekV41BackboneMixin(_DeepSeekV41BackboneMoeTailMixin):
             moe_red, moe_sub2 = self._forward_layer_moe(
                 lw=lw,
                 rows=rows,
+                is_prefill=(qsl_np is not None),
                 use_sp8=use_sp8,
                 use_sp8_ep8=use_sp8_ep8,
                 can_aux_overlap_ffn=can_aux_overlap_ffn,
