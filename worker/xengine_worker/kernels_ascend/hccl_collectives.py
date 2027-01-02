@@ -534,6 +534,100 @@ class AscendHcclCollectives:
         dist.all_gather_into_tensor(out_sx, local_sx, group=self.hccl_group)
         return out_qx, out_sx
 
+    @property
+    def has_p2p_bf16_topk(self) -> bool:
+        return bool(
+            self._p2p_enabled
+            and self._p2p_ext is not None
+            and self._p2p_ext.has_hccs_p2p_bf16_topk()
+        )
+
+    def all_gather_bf16_topk(
+        self,
+        local_x: torch.Tensor,
+        local_ids: torch.Tensor,
+        local_w: torch.Tensor,
+        *,
+        out_x: torch.Tensor,
+        out_ids: torch.Tensor,
+        out_w: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fused 1-barrier HCCS P2P AllGather of `(x bf16, topk_ids i32, topk_w f32)`."""
+        if self._is_local_only():
+            out_x.copy_(local_x)
+            out_ids.copy_(local_ids)
+            out_w.copy_(local_w)
+            return out_x, out_ids, out_w
+        meta_elems = int(local_ids.numel())
+        x_chunk_bytes = int(local_x.numel() * local_x.element_size())
+        ids_base_off = ((self.world_size * x_chunk_bytes + 31) // 32) * 32
+        meta_stride_b = ((meta_elems * 4 + 31) // 32) * 32
+        total_sym_need = ids_base_off + 2 * self.world_size * meta_stride_b
+        if (
+            self._p2p_ext is not None
+            and self._p2p_ext.has_hccs_p2p_bf16_topk()
+            and 0 < meta_elems <= 512
+            and self.world_size * meta_elems <= 2048
+            and x_chunk_bytes > 0
+            and (x_chunk_bytes & 31) == 0
+            and local_x.is_contiguous()
+            and local_ids.is_contiguous()
+            and local_w.is_contiguous()
+            and out_x.is_contiguous()
+            and out_ids.is_contiguous()
+            and out_w.is_contiguous()
+        ):
+            if (
+                self._p2p_mc_enabled
+                and self._p2p_mc_peer_ptrs is not None
+                and self._p2p_mc_epoch is not None
+                and x_chunk_bytes > _P2P_SMALL_AG_CHUNK_BYTES
+                and total_sym_need <= _P2P_MC_SYM_SLOT_BYTES
+            ):
+                self._p2p_ext.hccs_p2p_allgather_bf16_topk(
+                    local_x,
+                    local_ids,
+                    local_w,
+                    out_x,
+                    out_ids,
+                    out_w,
+                    self._p2p_mc_peer_ptrs,
+                    self._p2p_mc_epoch,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    meta_elems=meta_elems,
+                    x_chunk_bytes=x_chunk_bytes,
+                    use_mc_layout=True,
+                )
+                return out_x, out_ids, out_w
+            if (
+                self._p2p_enabled
+                and self._p2p_peer_ptrs is not None
+                and self._p2p_epoch is not None
+                and x_chunk_bytes <= _P2P_MAX_AG_CHUNK_BYTES
+                and total_sym_need <= _P2P_SYM_SLOT_BYTES
+            ):
+                self._p2p_ext.hccs_p2p_allgather_bf16_topk(
+                    local_x,
+                    local_ids,
+                    local_w,
+                    out_x,
+                    out_ids,
+                    out_w,
+                    self._p2p_peer_ptrs,
+                    self._p2p_epoch,
+                    rank=self.rank,
+                    world_size=self.world_size,
+                    meta_elems=meta_elems,
+                    x_chunk_bytes=x_chunk_bytes,
+                    use_mc_layout=False,
+                )
+                return out_x, out_ids, out_w
+        dist.all_gather_into_tensor(out_x, local_x, group=self.hccl_group)
+        dist.all_gather_into_tensor(out_ids, local_ids, group=self.hccl_group)
+        dist.all_gather_into_tensor(out_w, local_w, group=self.hccl_group)
+        return out_x, out_ids, out_w
+
     def all_gather_i32(
         self,
         local_tensor: torch.Tensor,

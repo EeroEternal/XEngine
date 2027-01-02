@@ -38,6 +38,7 @@
 #include "aclrtlaunch_dsv41_hccs_p2p_allgather_mc.h"
 #include "aclrtlaunch_dsv41_hccs_p2p_reducescatter_bf16_mc.h"
 #include "aclrtlaunch_dsv41_hccs_p2p_allgather_qx_sx.h"
+#include "aclrtlaunch_dsv41_hccs_p2p_allgather_bf16_topk.h"
 #include "aclrtlaunch_dsv41_mix_w8a8_moe.h"
 #include "aclrtlaunch_dsv41_mix_w4a8_moe.h"
 #include "aclrtlaunch_dsv41_swa_mla_kv_gather.h"
@@ -1254,6 +1255,123 @@ uint32_t xengine_launch_hccs_p2p_allgather_qx_sx(
             qx_chunk_bytes,
             use_mc_layout));
 });
+}
+
+uint32_t xengine_launch_hccs_p2p_allgather_bf16_topk(
+    void* x_in,
+    void* ids_in,
+    void* w_in,
+    void* x_out,
+    void* ids_out,
+    void* w_out,
+    void* peer_ptrs,
+    void* epoch,
+    int32_t rank,
+    int32_t world_size,
+    int32_t meta_elems,
+    int32_t x_chunk_bytes,
+    int32_t use_mc_layout,
+    void* stream)
+{
+    if (world_size <= 1 || meta_elems <= 0 || meta_elems > 512 || world_size * meta_elems > 2048
+        || x_chunk_bytes <= 0 || (x_chunk_bytes & 31) != 0) {
+        return 0u;
+    }
+    int32_t k_sub = (use_mc_layout != 0) ? xengine_p2p_mc_k_sub(world_size) : 1;
+    return XENGINE_DISPATCH_STREAM(stream, "xe_p2p_agbt", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_hccs_p2p_allgather_bf16_topk)(
+            static_cast<uint32_t>(world_size * k_sub),
+            _xe_s,
+            x_in,
+            ids_in,
+            w_in,
+            x_out,
+            ids_out,
+            w_out,
+            peer_ptrs,
+            epoch,
+            rank,
+            world_size,
+            k_sub,
+            meta_elems,
+            x_chunk_bytes,
+            use_mc_layout));
+    });
+}
+
+uint32_t xengine_launch_rawops_moe_w4a8(
+    void* x,
+    void* topk_ids,
+    void* topk_w,
+    void* shared_partial,
+    void* shared_gate,
+    void* w13_nz,
+    void* w13_sc,
+    void* w2_nz,
+    void* w2_sc,
+    void* num_act,
+    void* slot_eid,
+    void* slot_cnt,
+    void* slot_xsc,
+    void* tok_map,
+    void* a13_zz,
+    void* c13_i32,
+    void* a2_zz,
+    void* a2_sc,
+    void* c2_i32,
+    void* out,
+    int32_t T,
+    int32_t H,
+    int32_t I,
+    int32_t e_lo,
+    int32_t E_loc,
+    int32_t top_k,
+    int32_t max_slots,
+    int32_t scale_planes,
+    int32_t has_shared,
+    float swiglu_limit,
+    void* stream)
+{
+    if (T <= 0 || H <= 0 || I <= 0 || E_loc <= 0 || top_k <= 0) {
+        return 0u;
+    }
+    int32_t max_aic = g_max_aiv_cores / 2;
+    if (max_aic <= 0) {
+        max_aic = 20;
+    }
+#if defined(XENGINE_HAS_RAWOPS)
+    if (!xengine_ascend_rawops::can_use_moe_w4a8(
+            x, topk_ids, topk_w, shared_partial, shared_gate,
+            w13_nz, w13_sc, w2_nz, w2_sc,
+            num_act, slot_eid, slot_cnt, slot_xsc, tok_map,
+            a13_zz, c13_i32, a2_zz, a2_sc, c2_i32, out,
+            T, H, I, E_loc, top_k, max_slots, scale_planes, has_shared, max_aic)) {
+        return xengine_ascend_status::finalize_launch_rc(
+            xengine_ascend_rawops::kErrRawopsLaunchFailed);
+    }
+    return XENGINE_DISPATCH_STREAM(stream, "xe_raw_w4_moe", [=](aclrtStream _xe_s) -> uint32_t {
+        return xengine_ascend_rawops::invoke_rawops_checked(
+            xengine_ascend_status::finalize_launch_rc,
+            [=]() {
+                return rawops_910c_moe_w4a8(
+                    x, topk_ids, topk_w, shared_partial, shared_gate,
+                    w13_nz, w13_sc, w2_nz, w2_sc,
+                    num_act, slot_eid, slot_cnt, slot_xsc, tok_map,
+                    a13_zz, c13_i32, a2_zz, a2_sc, c2_i32, out,
+                    T, H, I, e_lo, E_loc, top_k, max_slots,
+                    scale_planes, has_shared, swiglu_limit, max_aic, _xe_s);
+            });
+    });
+#else
+    (void)x; (void)topk_ids; (void)topk_w; (void)shared_partial; (void)shared_gate;
+    (void)w13_nz; (void)w13_sc; (void)w2_nz; (void)w2_sc; (void)num_act;
+    (void)slot_eid; (void)slot_cnt; (void)slot_xsc; (void)tok_map;
+    (void)a13_zz; (void)c13_i32; (void)a2_zz; (void)a2_sc; (void)c2_i32; (void)out;
+    (void)e_lo; (void)max_slots; (void)scale_planes; (void)has_shared; (void)swiglu_limit;
+    (void)stream;
+    return xengine_ascend_status::finalize_launch_rc(
+        xengine_ascend_rawops::kErrRawopsLaunchFailed);
+#endif
 }
 
 uint32_t xengine_launch_mix_w8a8_moe(
@@ -4215,31 +4333,35 @@ uint32_t xengine_launch_cube_bf16_gemm(
     if (k_rawops_gemm
         && xengine_ascend_rawops::can_use_bf16_gemm(
             a, b, c, batch, M, N, K, is_trans_b, b_is_nz, out_f32)) {
-        return xengine_ascend_rawops::invoke_rawops_checked(
-            xengine_ascend_status::finalize_launch_rc,
-            [&]() {
-                return rawops_910c_bf16_gemm_ex(
-                    a, b, c, M, N, K, is_trans_b, b_is_nz, out_f32,
-                    static_cast<int32_t>(max_aic), stream);
-            });
+        return XENGINE_DISPATCH_STREAM(stream, "xe_raw_gemm", [=](aclrtStream _xe_s) -> uint32_t {
+            return xengine_ascend_rawops::invoke_rawops_checked(
+                xengine_ascend_status::finalize_launch_rc,
+                [=]() {
+                    return rawops_910c_bf16_gemm_ex(
+                        a, b, c, M, N, K, is_trans_b, b_is_nz, out_f32,
+                        static_cast<int32_t>(max_aic), _xe_s);
+                });
+        });
     }
 #endif
     if (b_is_nz != 0) {
         return xengine_ascend_rawops::reject_unsupported_nz(
             xengine_ascend_status::finalize_launch_rc);
     }
-    XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_cube_bf16_gemm)(
-        block_dim,
-        reinterpret_cast<aclrtStream>(stream),
-        a,
-        b,
-        c,
-        batch,
-        M,
-        N,
-        K,
-        is_trans_b,
-        out_f32));
+    return XENGINE_DISPATCH_STREAM(stream, "xe_cube_gemm", [=](aclrtStream _xe_s) -> uint32_t {
+        XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_cube_bf16_gemm)(
+            block_dim,
+            _xe_s,
+            a,
+            b,
+            c,
+            batch,
+            M,
+            N,
+            K,
+            is_trans_b,
+            out_f32));
+    });
 }
 
 uint32_t xengine_launch_mix_w8a8_gemm(

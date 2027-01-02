@@ -85,14 +85,29 @@ def test_torch_bridge_rawops_guards_and_kill_switches() -> None:
     assert len(re.findall(r"rawops_910c_qsa_idx_score_cube\(", src)) == 1
     assert len(re.findall(r"rawops_910c_qsa_paged_gqa_cube\(", src)) == 1
     assert len(re.findall(r"rawops_910c_moe_w8a8\(", src)) == 2
+    assert len(re.findall(r"rawops_910c_moe_w4a8\(", src)) == 1
     assert len(re.findall(r"rawops_910c_bf16_gemm_ex\(", src)) == 1
-    assert len(re.findall(r"invoke_rawops_checked\(", src)) == 6
+    assert len(re.findall(r"invoke_rawops_checked\(", src)) == 7
+
+    # W4A8 MoE & fused BF16+TopK P2P AllGather dispatch asynchronously via XENGINE_DISPATCH_STREAM
+    w4_fn = src.split("uint32_t xengine_launch_rawops_moe_w4a8(")[1].split(
+        "uint32_t xengine_launch_mix_w8a8_moe("
+    )[0]
+    assert "XENGINE_DISPATCH_STREAM(" in w4_fn
+    assert "can_use_moe_w4a8(" in w4_fn
+    assert "invoke_rawops_checked(" in w4_fn
+
+    p2p_bt_fn = src.split("uint32_t xengine_launch_hccs_p2p_allgather_bf16_topk(")[1].split(
+        "uint32_t xengine_launch_rawops_moe_w4a8("
+    )[0]
+    assert "XENGINE_DISPATCH_STREAM(" in p2p_bt_fn
 
     # NZ BF16 GEMM rejection routes through finalize_launch_rc
     gemm_fn = src.split("uint32_t xengine_launch_cube_bf16_gemm(")[1].split(
         "uint32_t xengine_launch_mix_w8a8_gemm("
     )[0]
     assert "reject_unsupported_nz(" in gemm_fn
+    assert "XENGINE_DISPATCH_STREAM(" in gemm_fn
 
 
 def test_rawops_stream_isolation_eligibility_and_error_propagation(tmp_path: Path) -> None:
@@ -215,6 +230,26 @@ int main() {
     assert(!can_use_moe_w8a8(
         p, p, p, nullptr, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p,
         16, 64, 2048, 512, 48, 8, 256, /*has_shared=*/1, 24, 24));
+
+    // MoE W4A8 eligibility (DeepSeek-V4.1 8-die E_loc=48 & 16-die E_loc=24, H=5120, I=2304)
+    assert(can_use_moe_w4a8(
+        p, p, p, nullptr, nullptr, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p,
+        48, 5120, 2304, 48, 6, 256, /*scale_planes=*/2, /*has_shared=*/0, 24, 24));
+    assert(can_use_moe_w4a8(
+        p, p, p, nullptr, nullptr, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p,
+        96, 5120, 2304, 24, 6, 256, /*scale_planes=*/2, /*has_shared=*/0, 20, 20));
+    assert(!can_use_moe_w4a8(
+        p, p, p, nullptr, nullptr, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p,
+        129, 5120, 2304, 48, 6, 256, 2, 0, 24, 24));  // T > 128
+    assert(!can_use_moe_w4a8(
+        p, p, p, nullptr, nullptr, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p,
+        48, 5120, 2304, 48, 6, 256, /*scale_planes=*/3, 0, 24, 24));
+    assert(!can_use_moe_w4a8(
+        p, p, p, nullptr, nullptr, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p,
+        48, 5120, 2304, 48, 6, /*max_slots=*/128, 2, 0, 24, 24));
+    assert(!can_use_moe_w4a8(
+        p, p, p, nullptr, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p, p,
+        48, 5120, 2304, 48, 6, 256, 2, /*has_shared=*/1, 24, 24));
 
     // BF16 GEMM eligibility
     assert(can_use_bf16_gemm(p, p, p, 1, 16, 2048, 2048, 1, 0, 0));

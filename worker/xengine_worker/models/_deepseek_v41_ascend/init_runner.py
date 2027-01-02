@@ -467,7 +467,12 @@ class _DeepSeekV41InitMixin:
         self._mega_moe_call_chunk: int = 512
         self._cube_moe_enabled: bool = False
         self._cube_w4a8_enabled: bool = False
+        self._rawops_w4a8_moe_enabled: bool = False
+        self._mix_mla_max_b: int = int(os.environ.get("XENGINE_ASCEND_MIX_MLA_MAX_B", "2"))
         self._cube_moe_max_slots: int = 128
+        self._cube_x_all_bf16_buf: torch.Tensor | None = None
+        self._cube_topk_ids_all_buf: torch.Tensor | None = None
+        self._cube_topk_w_all_buf: torch.Tensor | None = None
         self._cube_x_pack_buf: torch.Tensor | None = None
         self._cube_x_ag_buf: torch.Tensor | None = None
         self._cube_slot_eid_buf: torch.Tensor | None = None
@@ -523,7 +528,6 @@ class _DeepSeekV41InitMixin:
         ):
             max_tok_per_die = max(128, (self._local_max_r + self.tp_size - 1) // self.tp_size)
             max_t_all = max_tok_per_die * self.world_size
-            max_slots = self._cube_moe_max_slots
             self._cube_moe_enabled = True
             self._cube_w4a8_enabled = bool(
                 (
@@ -532,6 +536,18 @@ class _DeepSeekV41InitMixin:
                 )
                 and _cube_ext.has_mix_w4a8_moe()
             )
+            self._rawops_w4a8_moe_enabled = bool(
+                self._cube_w4a8_enabled
+                and os.environ.get("XENGINE_RAWOPS_W4A8_MOE", "1") != "0"
+                and _cube_ext.has_rawops_w4a8_moe()
+                and self.hidden_size <= 5120
+                and self.moe_inter_size <= 2560
+                and self.local_num_experts <= 128
+                and self.num_experts_per_tok <= 16
+            )
+            if self._rawops_w4a8_moe_enabled:
+                self._cube_moe_max_slots = 256
+            max_slots = self._cube_moe_max_slots
             self._mega_moe_max_tok_per_die = max_tok_per_die
             pad_cap = max_tok_per_die * self.tp_size
             self._mm_x_pad_buf = torch.zeros(
@@ -549,7 +565,9 @@ class _DeepSeekV41InitMixin:
             self._cube_x_ag_buf = torch.empty(
                 (max_t_all, self.hidden_size + 64), dtype=torch.int8, device=self.device
             )
-            self._cube_slot_eid_buf = torch.empty((256,), dtype=torch.int32, device=self.device)
+            self._cube_slot_eid_buf = torch.empty(
+                (2 * max_slots,), dtype=torch.int32, device=self.device
+            )
             self._cube_slot_cnt_buf = torch.empty(
                 (max_slots,), dtype=torch.int32, device=self.device
             )
@@ -559,9 +577,24 @@ class _DeepSeekV41InitMixin:
             self._cube_slot_xsc_buf = torch.empty(
                 (max_slots, 16), dtype=torch.float32, device=self.device
             )
+            tok_map_cols = 16 if self._rawops_w4a8_moe_enabled else 8
             self._cube_tok_map_buf = torch.empty(
-                (max_t_all, 8), dtype=torch.int32, device=self.device
+                (max_t_all, tok_map_cols), dtype=torch.int32, device=self.device
             )
+            if self._rawops_w4a8_moe_enabled:
+                self._cube_x_all_bf16_buf = torch.empty(
+                    (max_t_all, self.hidden_size), dtype=torch.bfloat16, device=self.device
+                )
+                self._cube_topk_ids_all_buf = torch.empty(
+                    (max_t_all, self.num_experts_per_tok),
+                    dtype=torch.int32,
+                    device=self.device,
+                )
+                self._cube_topk_w_all_buf = torch.empty(
+                    (max_t_all, self.num_experts_per_tok),
+                    dtype=torch.float32,
+                    device=self.device,
+                )
             self._cube_num_act_buf = torch.empty((8,), dtype=torch.int32, device=self.device)
             _route_ws_cap = max(
                 64,

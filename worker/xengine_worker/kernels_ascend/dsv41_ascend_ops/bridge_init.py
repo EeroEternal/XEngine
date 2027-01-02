@@ -486,6 +486,28 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_void_p,
             ]
             bind_launch_restype(lib.xengine_launch_hccs_p2p_allgather_qx_sx, "xengine_launch_hccs_p2p_allgather_qx_sx", abi_version=abi_version)
+        if hasattr(lib, "xengine_launch_hccs_p2p_allgather_bf16_topk"):
+            lib.xengine_launch_hccs_p2p_allgather_bf16_topk.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_void_p,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_int32,
+                ctypes.c_void_p,
+            ]
+            bind_launch_restype(
+                lib.xengine_launch_hccs_p2p_allgather_bf16_topk,
+                "xengine_launch_hccs_p2p_allgather_bf16_topk",
+                abi_version=abi_version,
+            )
 
         if hasattr(lib, "xengine_launch_mix_w8a8_moe"):
             lib.xengine_launch_mix_w8a8_moe.argtypes = (
@@ -870,6 +892,40 @@ class _AscendCOpsBridgeInit:
                 ctypes.c_void_p,
             ]
             bind_launch_restype(lib.xengine_launch_mix_w8a8_gemm, "xengine_launch_mix_w8a8_gemm", abi_version=abi_version)
+        self._rawops_abi: int = 0
+        if hasattr(lib, "xengine_rawops_abi_version"):
+            lib.xengine_rawops_abi_version.argtypes = []
+            lib.xengine_rawops_abi_version.restype = ctypes.c_int32
+            self._rawops_abi = int(lib.xengine_rawops_abi_version())
+        elif hasattr(lib, "rawops_910c_abi_version"):
+            lib.rawops_910c_abi_version.argtypes = []
+            lib.rawops_910c_abi_version.restype = ctypes.c_int32
+            self._rawops_abi = int(lib.rawops_910c_abi_version())
+        if hasattr(lib, "xengine_launch_rawops_moe_w4a8"):
+            lib.xengine_launch_rawops_moe_w4a8.argtypes = (
+                [ctypes.c_void_p] * 20
+                + [ctypes.c_int32] * 9
+                + [ctypes.c_float, ctypes.c_void_p]
+            )
+            bind_launch_restype(
+                lib.xengine_launch_rawops_moe_w4a8,
+                "xengine_launch_rawops_moe_w4a8",
+                abi_version=abi_version,
+            )
+        from xengine_worker.kernels_ascend.dsv41_ascend_ops.ext_and_gemm import _detect_soc_version
+
+        _is_950 = _detect_soc_version().startswith("Ascend950")
+        self._has_rawops_bf16_gemm: bool = (
+            self._rawops_abi >= 5
+            and hasattr(lib, "xengine_launch_cube_bf16_gemm")
+            and not _is_950
+        )
+        self._has_rawops_w4a8_moe: bool = (
+            self._rawops_abi >= 5
+            and hasattr(lib, "xengine_launch_rawops_moe_w4a8")
+            and not _is_950
+        )
+        self._cube_gemm_async_safe: bool = hasattr(lib, "xengine_launch_rawops_moe_w4a8")
         self._aiv_cores: int = 40
         if hasattr(lib, "xengine_set_max_aiv_cores"):
             lib.xengine_set_max_aiv_cores.argtypes = [ctypes.c_int32]

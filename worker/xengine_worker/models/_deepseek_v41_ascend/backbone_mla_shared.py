@@ -486,6 +486,7 @@ class _DeepSeekV41BackboneMlaSharedMixin(_DeepSeekV41EngramIndexerMixin):
                     and self._mla_mix_ws_buf is not None
                     and seq_swa_rel_i32 is not None
                     and self.local_heads <= 16
+                    and int(seq_all_valid_c.shape[0]) <= self._mix_mla_max_b
                     and int(seq_all_valid_c.shape[2]) <= 640
                 )
                 if use_mix_ss:

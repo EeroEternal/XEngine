@@ -453,6 +453,40 @@ def _get_w8a8_gemm_ws(device: torch.device, max_aic: int = 24) -> torch.Tensor:
     return ws
 
 
+_TORCH_NPU_MOD: Any = None
+_TORCH_NPU_CHECKED: bool = False
+_NZ_FORMAT_CACHE: dict[tuple[int, int], bool] = {}
+
+
+def _is_npu_fractal_nz(t: torch.Tensor) -> bool:
+    global _TORCH_NPU_MOD, _TORCH_NPU_CHECKED
+    if t.device.type != "npu":
+        return False
+    key = (id(t), t.data_ptr())
+    cached = _NZ_FORMAT_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if not _TORCH_NPU_CHECKED:
+        _TORCH_NPU_CHECKED = True
+        with suppress(Exception):
+            import torch_npu as _tnpu
+
+            _TORCH_NPU_MOD = _tnpu
+    if _TORCH_NPU_MOD is None:
+        return False
+    with suppress(Exception):
+        is_nz = int(_TORCH_NPU_MOD.get_npu_format(t)) == 29
+        if len(_NZ_FORMAT_CACHE) > 4096:
+            _NZ_FORMAT_CACHE.clear()
+        _NZ_FORMAT_CACHE[key] = is_nz
+        return is_nz
+    return False
+
+
+_RAWOPS_BF16_GEMM_ENV: bool = os.environ.get("XENGINE_RAWOPS_GEMM", "1") != "0"
+_RAWOPS_GEMM_ACTIVE: bool = True
+
+
 def dense_bf16_gemm(
     a: torch.Tensor,
     b: torch.Tensor,
@@ -461,22 +495,37 @@ def dense_bf16_gemm(
     out_f32: bool = False,
     no_aclnn: bool | None = None,
 ) -> torch.Tensor:
-    """Dense BF16 GEMM (`[M, K] @ [K, N]` or `[B, M, K] @ [B, K, N]`) with zero-`aclnn` Ascend C path."""
+    """Dense BF16 GEMM (`[M, K] @ [K, N]` or `[B, M, K] @ [B, K, N]`) with rawops/Ascend C fast path."""
     use_standalone = (
         (get_ascend_op_dispatch().dense_bf16_gemm == "ascendc")
         if no_aclnn is None
         else bool(no_aclnn)
     )
     if (
-        use_standalone
-        and a.device.type == "npu"
+        a.device.type == "npu"
         and a.dtype == torch.bfloat16
         and b.dtype == torch.bfloat16
         and a.dim() in (2, 3)
         and b.dim() == a.dim()
     ):
         ext = get_ascend_ops_extension()
-        if ext is not None and ext.has_cube_bf16_gemm():
+        use_rawops_fast = (
+            not use_standalone
+            and _RAWOPS_BF16_GEMM_ENV
+            and _RAWOPS_GEMM_ACTIVE
+            and a.dim() == 2
+            and not out_f32
+            and ext is not None
+            and ext.has_rawops_bf16_gemm()
+            and 1 <= int(a.shape[0]) <= 64
+            and (int(a.shape[1]) & 15) == 0
+            and (int(b.shape[1]) & 15) == 0
+            and 16 <= int(a.shape[1]) <= 65535
+            and 16 <= int(b.shape[1]) <= 8192
+            and (b.is_contiguous() or b.transpose(0, 1).is_contiguous())
+        )
+        if (use_standalone and ext is not None and ext.has_cube_bf16_gemm()) or use_rawops_fast:
+            assert ext is not None
             a_c = a if a.is_contiguous() else a.contiguous()
             if a_c.dim() == 2:
                 batch = 1
@@ -492,6 +541,22 @@ def dense_bf16_gemm(
                     b_raw = b.contiguous()
                     trans_b = False
                 out_shape: tuple[int, ...] = (m, n)
+                b_is_nz = (
+                    _is_npu_fractal_nz(b_raw)
+                    if (
+                        use_rawops_fast
+                        or (
+                            _RAWOPS_BF16_GEMM_ENV
+                            and ext.has_rawops_bf16_gemm()
+                            and not out_f32
+                            and (k & 15) == 0
+                            and (n & 15) == 0
+                            and k <= 65535
+                            and n <= 65535
+                        )
+                    )
+                    else False
+                )
             else:
                 batch, m, k = int(a_c.shape[0]), int(a_c.shape[1]), int(a_c.shape[2])
                 n = int(b.shape[2])
@@ -505,6 +570,7 @@ def dense_bf16_gemm(
                     b_raw = b.contiguous()
                     trans_b = False
                 out_shape = (batch, m, n)
+                b_is_nz = False
             out_dtype = torch.float32 if out_f32 else torch.bfloat16
             if out is not None and out.is_contiguous() and out.dtype == out_dtype:
                 c = out
@@ -519,6 +585,7 @@ def dense_bf16_gemm(
                 n=n,
                 k=k,
                 trans_b=trans_b,
+                b_is_nz=b_is_nz,
                 out_f32=out_f32,
             )
             if out is not None and c is not out:
