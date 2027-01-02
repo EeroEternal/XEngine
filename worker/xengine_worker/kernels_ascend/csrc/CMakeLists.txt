@@ -80,3 +80,23 @@ target_link_libraries(xengine_ascend_ops PRIVATE
 )
 target_compile_options(xengine_ascend_ops PRIVATE -O3 -fPIC)
 target_link_options(xengine_ascend_ops PRIVATE "-Wl,--wrap=RegisterAscendBinary")
+
+# Optional external rawops library (deps/rawops git submodule):
+# Imports Zero-SyncAll Cube W8A8 MoE (decode + large-T prefill), BF16 GEMM, and
+# Cube GDN/Indexer/QSA Ascend C kernels without duplicating kernel sources in XEngine.
+option(XENGINE_USE_RAWOPS "Link external rawops operator library from deps/rawops when present" ON)
+set(XENGINE_RAWOPS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../deps/rawops/ascend910c" CACHE PATH "Path to rawops/ascend910c")
+if(XENGINE_USE_RAWOPS AND EXISTS "${XENGINE_RAWOPS_DIR}/CMakeLists.txt" AND NOT SOC_VERSION MATCHES "^Ascend950")
+    set(RAWOPS_BUILD_BENCH OFF CACHE BOOL "" FORCE)
+    set(RAWOPS_BUILD_QWEN4 OFF CACHE BOOL "" FORCE)
+    set(RAWOPS_BUILD_Q4_CUBE_STATIC ON CACHE BOOL "" FORCE)
+    add_subdirectory("${XENGINE_RAWOPS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/rawops_910c")
+    target_link_libraries(xengine_ascend_ops PRIVATE rawops_910c_static)
+    target_compile_definitions(xengine_ascend_ops PRIVATE XENGINE_HAS_RAWOPS=1)
+    if(TARGET rawops_910c_q4_cube_static)
+        target_link_libraries(xengine_ascend_ops PRIVATE rawops_910c_q4_cube_static)
+        target_compile_definitions(xengine_ascend_ops PRIVATE XENGINE_HAS_RAWOPS_Q4_CUBE=1)
+        message(STATUS "XEngine Ascend ops: linked rawops Cube GDN/Indexer/QSA library")
+    endif()
+    message(STATUS "XEngine Ascend ops: linked external rawops library from ${XENGINE_RAWOPS_DIR}")
+endif()
