@@ -1,0 +1,3 @@
+[submodule "deps/rawops"]
+	path = deps/rawops
+	url = https://github.com/EeroEternal/rawops.git

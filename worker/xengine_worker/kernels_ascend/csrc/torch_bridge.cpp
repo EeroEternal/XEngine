@@ -128,6 +128,41 @@
 #include "aclrtlaunch_dsv41_dynamic_quant_i8.h"
 #include "aclrtlaunch_dsv41_cube_bf16_gemm.h"
 #include "aclrtlaunch_dsv41_mix_w8a8_gemm.h"
+#include "torch_bridge_rawops.hpp"
+#if defined(XENGINE_HAS_RAWOPS)
+#include <cstdlib>
+#include "rawops/rawops_910c.h"
+#endif
+
+#if defined(XENGINE_HAS_RAWOPS_Q4_CUBE)
+namespace {
+xengine_ascend_rawops::RawopsQ4WsManager g_rawops_q4_ws_mgr;
+
+void xengine_prealloc_rawops_q4_ws() {
+    int32_t dev = -1;
+    if (aclrtGetDevice(&dev) != ACL_SUCCESS || dev < 0) {
+        return;
+    }
+    (void)g_rawops_q4_ws_mgr.preallocate(dev, [](uint64_t bytes) -> void* {
+        void* mem = nullptr;
+        if (aclrtMalloc(&mem, bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+            return nullptr;
+        }
+        return mem;
+    });
+}
+
+void* xengine_acquire_rawops_q4_ws_for_stream(int32_t caller_dev, aclrtStream s) {
+    int32_t dev = caller_dev;
+    if (dev < 0) {
+        if (aclrtGetDevice(&dev) != ACL_SUCCESS || dev < 0) {
+            return nullptr;
+        }
+    }
+    return g_rawops_q4_ws_mgr.acquire_for_stream(dev, reinterpret_cast<void*>(s));
+}
+}  // namespace
+#endif
 
 extern "C" {
 
@@ -161,6 +196,19 @@ void xengine_set_max_aiv_cores(int32_t num_cores)
     if (num_cores > 0 && num_cores <= 256) {
         g_max_aiv_cores = num_cores;
     }
+#if defined(XENGINE_HAS_RAWOPS_Q4_CUBE)
+    // Pre-allocate 9 MiB L2-resident Cube workspace once at init (zero malloc in launch paths).
+    xengine_prealloc_rawops_q4_ws();
+#endif
+}
+
+int32_t xengine_rawops_abi_version(void)
+{
+#if defined(XENGINE_HAS_RAWOPS)
+    return rawops_910c_abi_version();
+#else
+    return 0;
+#endif
 }
 
 static inline uint32_t xengine_clamp_block_dim(int64_t total)
@@ -2346,7 +2394,44 @@ uint32_t xengine_launch_qwen4_gdn_delta_recurrence_splitv_gated_norm(
     uint32_t aiv_needed = xengine_clamp_block_dim(p1 > p2 ? p1 : p2);
     uint32_t block_dim = (aiv_needed + 1U) / 2U;
     if (block_dim == 0U) block_dim = 1U;
+#if defined(XENGINE_HAS_RAWOPS_Q4_CUBE)
+    static const int32_t k_rawops_gdn_cube = []() -> int32_t {
+        const char* v = std::getenv("XENGINE_RAWOPS_GDN_CUBE");
+        return (v && v[0] == '0' && v[1] == '\0') ? 0 : 1;
+    }();
+    int32_t max_aic = g_max_aiv_cores / 2;
+    if (max_aic <= 0) max_aic = 20;
+    uint32_t rn_blocks = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_v);
+    int32_t caller_dev = -1;
+    (void)aclrtGetDevice(&caller_dev);
+#endif
     return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gdn_sv", [=](aclrtStream _xe_s) -> uint32_t {
+#if defined(XENGINE_HAS_RAWOPS_Q4_CUBE)
+        if (k_rawops_gdn_cube) {
+            void* q4_ws = xengine_acquire_rawops_q4_ws_for_stream(caller_dev, _xe_s);
+            if (xengine_ascend_rawops::can_use_gdn_prefill_cube(
+                    qkv_conv, qkvzba, ssm_states, a_log, dt_bias, y_raw,
+                    qsl, req_slots, positions, q4_ws, xengine_ascend_rawops::kQ4CubeWsBytes,
+                    num_rows, num_seqs, n_k, n_v, conv_dim, proj_dim,
+                    is_decode, has_save, max_aic)) {
+                uint32_t raw_rc = xengine_ascend_rawops::invoke_rawops_checked(
+                    xengine_ascend_status::finalize_launch_rc,
+                    [&]() {
+                        return rawops_910c_gdn_prefill_cube(
+                            qkv_conv, qkvzba, ssm_states, a_log, dt_bias, y_raw,
+                            qsl, req_slots, positions, q4_ws, xengine_ascend_rawops::kQ4CubeWsBytes,
+                            num_seqs, n_k, n_v, conv_dim, proj_dim, max_aic, _xe_s);
+                    });
+                if (raw_rc != 0u) {
+                    return raw_rc;
+                }
+                XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_rmsnorm_gated)(
+                    rn_blocks, _xe_s,
+                    y_raw, qkvzba, norm_w, out, num_rows, n_v, conv_dim, proj_dim,
+                    eps, gate_is_sigmoid));
+            }
+        }
+#endif
         XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_gdn_delta_recurrence_splitv_gated_norm)(
             block_dim, _xe_s,
             qkv_conv, qkvzba, ssm_states, save_ssm_states, nullptr, a_log, dt_bias, norm_w,
@@ -2934,7 +3019,36 @@ uint32_t xengine_launch_qwen4_qsa_idx_score(
     if (num_rows <= 0 || max_blks <= 0) return 0u;
     int32_t n_tiles = (max_blks + 63) / 64;
     uint32_t block_dim = xengine_clamp_block_dim(static_cast<int64_t>(num_rows) * n_tiles);
+#if defined(XENGINE_HAS_RAWOPS_Q4_CUBE)
+    static const int32_t k_rawops_idx_cube = []() -> int32_t {
+        const char* v = std::getenv("XENGINE_RAWOPS_IDX_CUBE");
+        return (v && v[0] == '0' && v[1] == '\0') ? 0 : 1;
+    }();
+    int32_t max_aic = g_max_aiv_cores / 2;
+    if (max_aic <= 0) max_aic = 20;
+    int32_t group_q = (num_rows >= 32) ? 1 : 0;
+    int32_t caller_dev = -1;
+    (void)aclrtGetDevice(&caller_dev);
+#endif
     return XENGINE_DISPATCH_STREAM(stream, "xe_q4_idx_sc", [=](aclrtStream _xe_s) -> uint32_t {
+#if defined(XENGINE_HAS_RAWOPS_Q4_CUBE)
+        if (k_rawops_idx_cube) {
+            void* q4_ws = xengine_acquire_rawops_q4_ws_for_stream(caller_dev, _xe_s);
+            if (xengine_ascend_rawops::can_use_idx_score_cube(
+                    idx_q, idx_k_comp, block_table, positions, tok_to_seq, scores_out,
+                    q4_ws, xengine_ascend_rawops::kQ4CubeWsBytes,
+                    num_rows, max_pages, max_blks, has_min_pos, group_q, max_aic)) {
+                return xengine_ascend_rawops::invoke_rawops_checked(
+                    xengine_ascend_status::finalize_launch_rc,
+                    [&]() {
+                        return rawops_910c_qsa_idx_score_cube(
+                            idx_q, idx_k_comp, block_table, positions, tok_to_seq, scores_out,
+                            q4_ws, xengine_ascend_rawops::kQ4CubeWsBytes, num_rows, max_pages, max_blks,
+                            group_q, max_aic, _xe_s);
+                    });
+            }
+        }
+#endif
         XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_idx_score)(
             block_dim, _xe_s,
             idx_q, idx_k_comp, block_table, positions, tok_to_seq, min_pos, scores_out,
@@ -3047,7 +3161,37 @@ uint32_t xengine_launch_qwen4_qsa_paged_gqa_fwd(
 {
     if (num_rows <= 0 || Hq <= 0) return 0u;
     uint32_t block_dim = xengine_clamp_block_dim(num_rows);
+#if defined(XENGINE_HAS_RAWOPS_Q4_CUBE)
+    static const int32_t k_rawops_qsa_cube = []() -> int32_t {
+        const char* v = std::getenv("XENGINE_RAWOPS_QSA_CUBE");
+        return (v && v[0] == '0' && v[1] == '\0') ? 0 : 1;
+    }();
+    int32_t max_aic = g_max_aiv_cores / 2;
+    if (max_aic <= 0) max_aic = 20;
+    int32_t group_q = (num_rows >= 32 && max_sparse_blks == 0) ? 1 : 0;
+    int32_t caller_dev = -1;
+    (void)aclrtGetDevice(&caller_dev);
+#endif
     return XENGINE_DISPATCH_STREAM(stream, "xe_q4_gqa_fw", [=](aclrtStream _xe_s) -> uint32_t {
+#if defined(XENGINE_HAS_RAWOPS_Q4_CUBE)
+        if (k_rawops_qsa_cube) {
+            void* q4_ws = xengine_acquire_rawops_q4_ws_for_stream(caller_dev, _xe_s);
+            if (xengine_ascend_rawops::can_use_qsa_paged_gqa_cube(
+                    q, gate, k_cache, v_cache, block_table, positions, tok_to_seq, sparse_blks,
+                    out, q4_ws, xengine_ascend_rawops::kQ4CubeWsBytes,
+                    num_rows, Hq, max_pages, max_sparse_blks, group_q, max_aic)) {
+                return xengine_ascend_rawops::invoke_rawops_checked(
+                    xengine_ascend_status::finalize_launch_rc,
+                    [&]() {
+                        return rawops_910c_qsa_paged_gqa_cube(
+                            q, gate, k_cache, v_cache, block_table, positions, tok_to_seq, sparse_blks,
+                            nullptr, nullptr, nullptr, out, q4_ws, xengine_ascend_rawops::kQ4CubeWsBytes,
+                            num_rows, Hq, max_pages, max_sparse_blks, 1, group_q, sm_scale,
+                            max_aic, _xe_s);
+                    });
+            }
+        }
+#endif
         XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_qsa_paged_gqa_fwd)(
             block_dim, _xe_s,
             q, gate, k_cache, v_cache, block_table, positions, tok_to_seq, sparse_blks, out,
@@ -3628,6 +3772,49 @@ uint32_t xengine_launch_qwen4_mix_w8a8_moe(
     if (T <= 0 || H <= 0 || I <= 0) return 0u;
     uint32_t cube_blocks = static_cast<uint32_t>(g_max_aiv_cores / 2);
     if (cube_blocks == 0) cube_blocks = 20;
+#if defined(XENGINE_HAS_RAWOPS)
+    static const int32_t k_rawops_moe_enabled = []() -> int32_t {
+        const char* v = std::getenv("XENGINE_RAWOPS_MOE");
+        return (v && v[0] == '0' && v[1] == '\0') ? 0 : 1;
+    }();
+    const bool run_p2p = (do_p2p_ar != 0 && world_size > 1 && peer_ptrs != nullptr && epoch != nullptr);
+    void* moe_dst = run_p2p ? y_local : moe_out;
+    if (k_rawops_moe_enabled && use_mc_p2p == 0
+        && (!run_p2p || (hyper != nullptr && inj != nullptr))
+        && xengine_ascend_rawops::can_use_moe_w8a8(
+            x, topk_ids, topk_w, shared_partial, shared_gate,
+            w13_nz, w13_sc, w2_nz, w2_sc,
+            num_act, slot_eid, slot_cnt, slot_xsc, tok_map,
+            a13_zz, c13_i32, a2_zz, a2_sc, c2_i32, moe_dst,
+            T, /*T_max=*/64, H, I, E_loc, top_k, max_slots, has_shared,
+            static_cast<int32_t>(cube_blocks))) {
+        return XENGINE_DISPATCH_STREAM(stream, "xe_raw_moe", [=](aclrtStream _xe_s) -> uint32_t {
+            uint32_t raw_rc = xengine_ascend_rawops::invoke_rawops_checked(
+                xengine_ascend_status::finalize_launch_rc,
+                [&]() {
+                    return rawops_910c_moe_w8a8(
+                        x, topk_ids, topk_w, shared_partial, shared_gate,
+                        w13_nz, w13_sc, w2_nz, w2_sc,
+                        num_act, slot_eid, slot_cnt, slot_xsc, tok_map,
+                        a13_zz, c13_i32, a2_zz, a2_sc, c2_i32,
+                        moe_dst,
+                        T, H, I, e_lo, E_loc, top_k, max_slots, has_shared,
+                        static_cast<int32_t>(cube_blocks), _xe_s);
+                });
+            if (raw_rc != 0u) {
+                return raw_rc;
+            }
+            if (run_p2p) {
+                XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_p2p_ar_hc_combine_rmsnorm)(
+                    static_cast<uint32_t>(world_size),
+                    _xe_s,
+                    y_local, peer_ptrs, epoch, hyper, inj, next_w, next_h_norm,
+                    T, H, rank, world_size, eps));
+            }
+            return 0u;
+        });
+    }
+#endif
     return XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe", [=](aclrtStream _xe_s) -> uint32_t {
         XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_mix_w8a8_moe)(
             cube_blocks,
@@ -3716,6 +3903,35 @@ uint32_t xengine_launch_qwen4_mix_w8a8_moe_prefill(
     if (T <= 0 || H <= 0 || I <= 0) return 0u;
     uint32_t cube_blocks = static_cast<uint32_t>(g_max_aiv_cores / 2);
     if (cube_blocks == 0) cube_blocks = 20;
+#if defined(XENGINE_HAS_RAWOPS)
+    static const int32_t k_rawops_moe_pf = []() -> int32_t {
+        const char* v = std::getenv("XENGINE_RAWOPS_MOE_PF");
+        return (v && v[0] == '0' && v[1] == '\0') ? 0 : 1;
+    }();
+    if (k_rawops_moe_pf
+        && xengine_ascend_rawops::can_use_moe_w8a8(
+            x, topk_ids, topk_w, shared_partial, shared_gate,
+            w13_nz, w13_sc, w2_nz, w2_sc,
+            num_act, slot_eid, slot_cnt, slot_xsc, tok_map,
+            a13_zz, c13_i32, a2_zz, a2_sc, c2_i32, moe_out,
+            T, /*T_max=*/2048, H, I, E_loc, top_k, max_slots, has_shared,
+            static_cast<int32_t>(cube_blocks))) {
+        return XENGINE_DISPATCH_STREAM(stream, "xe_raw_moe_pf", [=](aclrtStream _xe_s) -> uint32_t {
+            return xengine_ascend_rawops::invoke_rawops_checked(
+                xengine_ascend_status::finalize_launch_rc,
+                [&]() {
+                    return rawops_910c_moe_w8a8(
+                        x, topk_ids, topk_w, shared_partial, shared_gate,
+                        w13_nz, w13_sc, w2_nz, w2_sc,
+                        num_act, slot_eid, slot_cnt, slot_xsc, tok_map,
+                        a13_zz, c13_i32, a2_zz, a2_sc, c2_i32,
+                        moe_out,
+                        T, H, I, e_lo, E_loc, top_k, max_slots, has_shared,
+                        static_cast<int32_t>(cube_blocks), _xe_s);
+                });
+        });
+    }
+#endif
     return XENGINE_DISPATCH_STREAM(stream, "xe_q4_moe_pf", [=](aclrtStream _xe_s) -> uint32_t {
         XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(qwen4_mix_w8a8_moe_prefill)(
             cube_blocks,
@@ -3981,6 +4197,8 @@ uint32_t xengine_launch_cube_bf16_gemm(
     if (batch <= 0 || M <= 0 || N <= 0 || K <= 0) {
         return 0u;
     }
+    int32_t is_trans_b = (trans_b & 1);
+    int32_t b_is_nz = (trans_b & 2) ? 1 : 0;
     int64_t m_tiles = (static_cast<int64_t>(M) + 127) / 128;
     int64_t n_tiles = (static_cast<int64_t>(N) + 127) / 128;
     int64_t total_tasks = static_cast<int64_t>(batch) * m_tiles * n_tiles;
@@ -3989,6 +4207,27 @@ uint32_t xengine_launch_cube_bf16_gemm(
         max_aic = 20;
     }
     uint32_t block_dim = static_cast<uint32_t>(total_tasks < max_aic ? total_tasks : max_aic);
+#if defined(XENGINE_HAS_RAWOPS)
+    static const int32_t k_rawops_gemm = []() -> int32_t {
+        const char* v = std::getenv("XENGINE_RAWOPS_GEMM");
+        return (v && v[0] == '0' && v[1] == '\0') ? 0 : 1;
+    }();
+    if (k_rawops_gemm
+        && xengine_ascend_rawops::can_use_bf16_gemm(
+            a, b, c, batch, M, N, K, is_trans_b, b_is_nz, out_f32)) {
+        return xengine_ascend_rawops::invoke_rawops_checked(
+            xengine_ascend_status::finalize_launch_rc,
+            [&]() {
+                return rawops_910c_bf16_gemm_ex(
+                    a, b, c, M, N, K, is_trans_b, b_is_nz, out_f32,
+                    static_cast<int32_t>(max_aic), stream);
+            });
+    }
+#endif
+    if (b_is_nz != 0) {
+        return xengine_ascend_rawops::reject_unsupported_nz(
+            xengine_ascend_status::finalize_launch_rc);
+    }
     XENGINE_RETURN_LAUNCH(ACLRT_LAUNCH_KERNEL(dsv41_cube_bf16_gemm)(
         block_dim,
         reinterpret_cast<aclrtStream>(stream),
@@ -3999,7 +4238,7 @@ uint32_t xengine_launch_cube_bf16_gemm(
         M,
         N,
         K,
-        trans_b,
+        is_trans_b,
         out_f32));
 }
 
