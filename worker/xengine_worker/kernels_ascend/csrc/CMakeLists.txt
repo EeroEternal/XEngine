@@ -90,9 +90,16 @@ if(XENGINE_USE_RAWOPS AND EXISTS "${XENGINE_RAWOPS_DIR}/CMakeLists.txt" AND NOT 
     set(RAWOPS_BUILD_BENCH OFF CACHE BOOL "" FORCE)
     set(RAWOPS_BUILD_QWEN4 OFF CACHE BOOL "" FORCE)
     set(RAWOPS_BUILD_Q4_CUBE_STATIC ON CACHE BOOL "" FORCE)
+    set(XENGINE_RAWOPS_AIC_CORES 24)
+    if(SOC_VERSION MATCHES "^Ascend910B[34]")
+        set(XENGINE_RAWOPS_AIC_CORES 20)
+    endif()
     add_subdirectory("${XENGINE_RAWOPS_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/rawops_910c")
     target_link_libraries(xengine_ascend_ops PRIVATE rawops_910c_static)
-    target_compile_definitions(xengine_ascend_ops PRIVATE XENGINE_HAS_RAWOPS=1)
+    target_compile_definitions(xengine_ascend_ops PRIVATE
+        XENGINE_HAS_RAWOPS=1
+        XENGINE_RAWOPS_BUILD_AIC_CORES=${XENGINE_RAWOPS_AIC_CORES}
+    )
     if(TARGET rawops_910c_q4_cube_static)
         target_link_libraries(xengine_ascend_ops PRIVATE rawops_910c_q4_cube_static)
         target_compile_definitions(xengine_ascend_ops PRIVATE XENGINE_HAS_RAWOPS_Q4_CUBE=1)
